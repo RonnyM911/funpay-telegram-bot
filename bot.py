@@ -45,6 +45,19 @@ from telethon.errors import MessageNotModifiedError
 from telethon.network.connection import ConnectionTcpMTProxyRandomizedIntermediate
 from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.types import BotCommand, BotCommandScopeDefault
+try:
+    from telethon.tl.functions.bots import SetBotMenuButtonRequest
+    from telethon.tl.types import BotMenuButton
+except ImportError:
+    SetBotMenuButtonRequest = None
+    BotMenuButton = None
+try:
+    from telethon.tl.types import KeyboardButtonWebView
+except ImportError:
+    try:
+        from telethon.tl.types import KeyboardButtonSimpleWebView as KeyboardButtonWebView
+    except ImportError:
+        KeyboardButtonWebView = None
 from TelethonFakeTLS import ConnectionTcpMTProxyFakeTLS
 
 from FunPayAPI import Account, Runner, enums, types
@@ -93,7 +106,29 @@ SUPPORT_CONFIRM_HOURS = float(os.getenv("SUPPORT_CONFIRM_HOURS", "24"))
 # Как часто (в минутах) проверять: не перевалил ли какой-то заказ за срок
 SUPPORT_CHECK_MINUTES = float(os.getenv("SUPPORT_CHECK_MINUTES", "10"))
 PURGE_INTERVAL_MINUTES = float(os.getenv("PURGE_INTERVAL_MINUTES", "60"))
+PURGE_ENABLED = int(os.getenv("PURGE_ENABLED", "1"))
 TG_REMOTE_DEDUP = int(os.getenv("TG_REMOTE_DEDUP", "0"))
+
+# Telegram Mini App (встроенный HTTP/TLS API для полного веб-клиента FunPay)
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+WEBAPP_PORT = int(os.getenv("WEBAPP_PORT") or os.getenv("SERVER_PORT") or "20348")
+WEBAPP_PROXY_SECRET = os.getenv("WEBAPP_PROXY_SECRET", "").strip()
+WEBAPP_TLS_CERT = os.getenv("WEBAPP_TLS_CERT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp_cert.pem")).strip()
+WEBAPP_TLS_KEY = os.getenv("WEBAPP_TLS_KEY", os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp_key.pem")).strip()
+WEBAPP_ENABLED = int(os.getenv("WEBAPP_ENABLED", "1"))
+_webapp_server = None
+
+
+def _webapp_btn(text: str, query: str = ""):
+    """Создаёт WebApp-кнопку с deep-link, если задан WEBAPP_URL (безопасно для тестов и старых версий Telethon)."""
+    url = globals().get("WEBAPP_URL", "")
+    if not url:
+        return None
+    full = f"{url}?{query}" if query else url
+    kb_cls = globals().get("KeyboardButtonWebView")
+    if kb_cls is not None:
+        return kb_cls(text=text, url=full)
+    return Button.url(text, full)
 
 # Автоподнятие лотов («Поднять» на FunPay): раз в RAISE_INTERVAL_MINUTES минут
 # бот поднимает все лоты, у которых вышел кулдаун площадки (~4 ч на лот,
@@ -881,7 +916,7 @@ def funpay_session_refresher():
 # ---------------------------------------------------------------------------- #
 
 def _load_reminders(force: bool = False):
-    global reminders_last, LLM_ENABLED, _reminders_loaded
+    global reminders_last, LLM_ENABLED, PURGE_ENABLED, _reminders_loaded
     with _reminders_lock:
         if _reminders_loaded and not force:
             return
@@ -893,7 +928,13 @@ def _load_reminders(force: bool = False):
                 loaded = {}
                 for k, v in data.items():
                     ks = str(k)
-                    fv = float(v)
+                    if ks.startswith("__") and isinstance(v, (dict, list, str, bool)):
+                        loaded[ks] = v
+                        continue
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
                     ttl = 30 * 24 * 3600 if ":support" in ks else 7 * 24 * 3600
                     if ks.startswith("__") or now - fv < ttl:
                         loaded[ks] = fv
@@ -907,6 +948,11 @@ def _load_reminders(force: bool = False):
                     break
                 except Exception:
                     pass
+        if "__purge_enabled__" in reminders_last:
+            try:
+                PURGE_ENABLED = 1 if int(reminders_last["__purge_enabled__"]) else 0
+            except Exception:
+                pass
         _reminders_loaded = True
 
 
@@ -1527,7 +1573,10 @@ async def purge_loop():
     await asyncio.sleep(45.0)
     while True:
         try:
-            if _purge_full_requested:
+            if not PURGE_ENABLED:
+                _purge_pending_nodes.clear()
+                removed = []
+            elif _purge_full_requested:
                 _purge_full_requested = False
                 _purge_pending_nodes.clear()
                 removed = await asyncio.to_thread(purge_empty_lots, None)
@@ -1562,17 +1611,102 @@ async def purge_loop():
             _purge_full_requested = True
 
 
+def _check_support_inbox_alerts() -> list[tuple[int, str]]:
+    """Отслеживает новые тикеты (арбитраж/жалобы) и новые ответы поддержки на support.funpay.com.
+    Возвращает [(ticket_id, html_alert_text)]. Первый проход только запоминает baseline."""
+    try:
+        import webapp_server as _ws_mod
+    except Exception:
+        return []
+    s, isolate = _support_session()
+    isolate("support.funpay.com")
+    r = s.get("https://support.funpay.com/tickets", timeout=15)
+    tlist = _ws_mod.parse_tickets_list_html(r.content.decode("utf-8", "replace"))
+    if not tlist:
+        return []
+    state = reminders_last.get("__support_inbox__")
+    first_run = not isinstance(state, dict)
+    if first_run:
+        state = {}
+    alerts: list[tuple[int, str]] = []
+    changed = False
+    for t in tlist[:15]:
+        tid = int(t["id"])
+        key = str(tid)
+        status = t.get("status") or ""
+        updated = t.get("updated") or ""
+        subj = t.get("subject") or f"Заявка #{tid}"
+        prev = state.get(key)
+        # Если тикет не закрыт/не решён или обновился — смотрим число комментариев
+        is_closed = any(w in status.lower() for w in ("решен", "закрыт"))
+        if first_run:
+            state[key] = {"status": status, "updated": updated, "comments": 0}
+            changed = True
+            continue
+        if prev is None:
+            # Новый тикет! Проверим детали, чтобы не спамить на только что созданный нашим ботом
+            last_bot_ts = float(reminders_last.get("__last_support_ticket__", 0) or 0)
+            is_auto_201 = "забыл подтвердить" in subj.lower() and (time.time() - last_bot_ts < 900)
+            state[key] = {"status": status, "updated": updated, "comments": 1}
+            changed = True
+            if not is_auto_201:
+                alerts.append((
+                    tid,
+                    f"🎫 <b>Новая заявка в поддержке #{tid}</b>\n"
+                    f"📌 Тема: {esc(subj)}\n"
+                    f"📊 Статус: <b>{esc(status)}</b>",
+                ))
+            continue
+        # Существующий тикет обновился или сменил статус (например, ответил арбитр/поддержка)
+        if not is_closed or prev.get("status") != status:
+            if prev.get("updated") != updated or prev.get("status") != status:
+                try:
+                    isolate("support.funpay.com")
+                    rt = s.get(f"https://support.funpay.com/tickets/{tid}", timeout=15)
+                    det = _ws_mod.parse_ticket_detail_html(tid, rt.content.decode("utf-8", "replace"))
+                    c_list = det.get("comments") or []
+                    c_cnt = len(c_list)
+                    prev_cnt = int(prev.get("comments") or 0)
+                    last_c = c_list[-1] if c_list else {}
+                    last_auth = str(last_c.get("author") or "")
+                    my_name = (getattr(acc, "username", "") or "").lower()
+                    from_support = bool(last_c) and (not my_name or my_name not in last_auth.lower())
+                    state[key] = {"status": status, "updated": updated, "comments": c_cnt}
+                    changed = True
+                    if (c_cnt > prev_cnt and from_support) or (prev.get("status") != status and prev_cnt > 0):
+                        preview = short(str(last_c.get("text") or ""), 280)
+                        alerts.append((
+                            tid,
+                            f"🎫 <b>Обновление в тикете #{tid}</b> ({esc(status)})\n"
+                            f"📌 {esc(subj)}\n"
+                            + (f"💬 <i>{esc(preview)}</i>" if preview else ""),
+                        ))
+                except Exception as e:
+                    log.debug("Не удалось проверить детали тикета #%s: %s", tid, e)
+    if changed:
+        # Оставляем последние 40 тикетов в состоянии
+        if len(state) > 40:
+            keep = sorted(state.keys(), key=lambda x: int(x) if x.isdigit() else 0)[-40:]
+            state = {k: state[k] for k in keep}
+        reminders_last["__support_inbox__"] = state
+        _save_reminders()
+    return alerts
+
+
 async def support_loop():
-    """Каждые SUPPORT_CHECK_MINUTES минут проверяет неподтверждённые заказы для тикетов в поддержку."""
-    if not SUPPORT_TEXT:
-        log.info("Тикеты в поддержку отключены (пустой SUPPORT_TEXT)")
-        return
+    """Каждые SUPPORT_CHECK_MINUTES минут проверяет неподтверждённые заказы и входящие ответы поддержки."""
     await asyncio.to_thread(_load_reminders)
     while True:
         try:
-            done = await asyncio.to_thread(check_support_tickets)
-            for item in done:
-                await notify(item, buttons=Button.clear())
+            if SUPPORT_TEXT:
+                done = await asyncio.to_thread(check_support_tickets)
+                for item in done:
+                    await notify(item, buttons=Button.clear())
+            inbox_alerts = await asyncio.to_thread(_check_support_inbox_alerts)
+            for tid, alert_txt in inbox_alerts:
+                wb = _webapp_btn("📱 Открыть тикет", f"tab=ticket&ticket_id={tid}")
+                btns = [[wb]] if wb else [[Button.url("🎫 Открыть на FunPay", f"https://support.funpay.com/tickets/{tid}")]]
+                await notify(alert_txt, buttons=btns)
         except Exception:
             log.exception("Ошибка цикла заявок в поддержку")
             await asyncio.sleep(60)
@@ -2818,7 +2952,11 @@ def _build_order_buttons(oid_s: str, chat_id: int | None) -> list:
             Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
         ])
     if oid_s:
-        rows.append([Button.url("🛒 Открыть заказ на FunPay", f"https://funpay.com/orders/{oid_s}/")])
+        wb = _webapp_btn("📱 Заказ в Mini App", f"tab=order&order_id={oid_s}") if callable(globals().get("_webapp_btn")) else None
+        if wb:
+            rows.append([wb, Button.url("🛒 FunPay", f"https://funpay.com/orders/{oid_s}/")])
+        else:
+            rows.append([Button.url("🛒 Открыть заказ на FunPay", f"https://funpay.com/orders/{oid_s}/")])
     return rows
 
 
@@ -4601,13 +4739,18 @@ async def safe_edit(event, text: str, buttons: list | None = None):
 
 
 def ui_row(offline_count: int = 0) -> list:
-    """Компактный ряд кнопок: меню товаров + FunPay (+ пропущенные сообщения)."""
-    rows = [[
+    """Компактный ряд кнопок: Mini App + меню товаров + FunPay (+ пропущенные сообщения)."""
+    rows = []
+    wb = _webapp_btn("📱 Открыть FunPay Mini App") if callable(globals().get("_webapp_btn")) else None
+    if wb:
+        rows.append([wb])
+    rows.append([
         Button.inline("📦 Мои товары", b"lot:menu"),
         Button.url("🔗 Открыть FunPay", "https://funpay.com/"),
-    ], [
+    ])
+    rows.append([
         Button.inline("📨 Проверить непрочитанные", b"offline:msgs"),
-    ]]
+    ])
     if offline_count:
         rows.append([Button.inline(
             f"📨 Сообщения за время простоя ({offline_count})", b"offline:msgs")])
@@ -4698,6 +4841,16 @@ def _set_ai_enabled(enabled: int):
             if t is not None and not t.done():
                 t.cancel()
         _ai_pending.clear()
+    return LLM_ENABLED
+
+
+def _set_purge_enabled(enabled: int):
+    """Переключает автоудаление пустых лотов (сохраняется в reminders.json)."""
+    global PURGE_ENABLED
+    PURGE_ENABLED = 1 if enabled else 0
+    reminders_last["__purge_enabled__"] = PURGE_ENABLED
+    _save_reminders()
+    return PURGE_ENABLED
     log.info("AI-автоответчик %s", "включён" if LLM_ENABLED else "выключен")
 
 
@@ -5638,6 +5791,37 @@ async def set_bot_commands(client: TelegramClient):
         log.info("Список команд для меню «/» обновлён")
     except Exception as e:
         log.warning("Не удалось установить список команд: %s", e)
+    if WEBAPP_URL:
+        set_ok = False
+        if SetBotMenuButtonRequest is not None and BotMenuButton is not None:
+            try:
+                peer = await client.get_input_entity(TG_USER_ID)
+                await client(SetBotMenuButtonRequest(
+                    user_id=peer,
+                    button=BotMenuButton(text="📱 FunPay", url=WEBAPP_URL),
+                ))
+                set_ok = True
+                log.info("Кнопка Mini App «📱 FunPay» установлена (MTProto) -> %s", WEBAPP_URL)
+            except Exception as e:
+                log.warning("Не удалось установить MenuButton через MTProto: %s", e)
+        if not set_ok and BOT_TOKEN:
+            try:
+                def _set_menu_http():
+                    return _requests.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/setChatMenuButton",
+                        json={
+                            "chat_id": TG_USER_ID,
+                            "menu_button": {"type": "web_app", "text": "📱 FunPay", "web_app": {"url": WEBAPP_URL}},
+                        },
+                        timeout=12,
+                    )
+                rm = await asyncio.to_thread(_set_menu_http)
+                if rm.ok:
+                    log.info("Кнопка Mini App «📱 FunPay» установлена (Bot API) -> %s", WEBAPP_URL)
+                else:
+                    log.warning("setChatMenuButton HTTP %s: %s", rm.status_code, rm.text[:200])
+            except Exception as e:
+                log.warning("Не удалось установить MenuButton через Bot API: %s", e)
 
 
 async def connect_telegram() -> bool:
@@ -6968,12 +7152,14 @@ async def handle_event(event):
 
         if mtype is enums.MessageTypes.NON_SYSTEM:
             remember_chat(m.chat_id, chat_name(m))
+            wb_chat = _webapp_btn("📱 В Mini App", f"tab=chat&chat_id={m.chat_id}") if callable(globals().get("_webapp_btn")) else None
+            row2 = [Button.inline("🚫 Забанить", f"ban:{m.chat_id}".encode())]
+            if wb_chat:
+                row2.insert(0, wb_chat)
             buttons = [[
                 Button.inline("✉️ Ответить", f"reply:{m.chat_id}".encode()),
                 Button.url("🔗 Открыть на FunPay", chat_url(m.chat_id)),
-            ], [
-                Button.inline("🚫 Забанить", f"ban:{m.chat_id}".encode()),
-            ]]
+            ], row2]
             header = (
                 "💬 <b>Новое сообщение на FunPay</b>\n"
                 f"👤 От: <b>{esc(author_name(m))}</b>\n"
@@ -7272,6 +7458,69 @@ async def main():
 
     # Автоподнятие лотов (кнопка «Поднять» по кулдауну)
     asyncio.create_task(raise_loop())
+
+    # Встроенный HTTP/TLS API-сервер для Telegram Mini App (нефатальный)
+    if WEBAPP_ENABLED and WEBAPP_PROXY_SECRET:
+        try:
+            import webapp_server as _ws_mod
+            global _webapp_server
+            _wa_ctx = {
+                "WEBAPP_PROXY_SECRET": WEBAPP_PROXY_SECRET,
+                "BOT_TOKEN": BOT_TOKEN,
+                "TG_USER_ID": TG_USER_ID,
+                "get_acc": lambda: acc,
+                "PRESETS": [p for _, p in QUICK_REPLIES] if "QUICK_REPLIES" in globals() else [],
+                "chat_names": chat_names,
+                "remember_chat": remember_chat,
+                "orders_acc_cache": orders_acc_cache,
+                "_orders_acc_lock": _orders_acc_lock,
+                "_cache_sold_order_by_id": _cache_sold_order_by_id,
+                "_parse_sold_order_html": _parse_sold_order_html,
+                "_find_chat_id_by_name": _find_chat_id_by_name,
+                "_ai_escalated": _ai_escalated,
+                "_ai_manual_pause_until": _ai_manual_pause_until,
+                "_ai_muted_until": _ai_muted_until,
+                "AI_ESCALATION_PAUSE": AI_ESCALATION_PAUSE,
+                "_ai_reset_chat_limits": _ai_reset_chat_limits,
+                "_ai_pause_on_manual_reply": _ai_pause_on_manual_reply,
+                "_send_manual_reply_resilient": _send_manual_reply_resilient,
+                "send_funpay_message": send_funpay_message,
+                "is_banned": is_banned,
+                "bans": banned_users,
+                "set_chat_ban": lambda cid, b, nm="": ban_user(cid, nm) if b else unban_user(cid),
+                "_get_balance_safe": _get_balance_safe,
+                "_known_trade_nodes": _known_trade_nodes,
+                "_raise_node_unlock": _raise_node_unlock,
+                "raise_all_lots": raise_all_lots,
+                "apply_prices": apply_prices,
+                "_invalidate_find_cache": _invalidate_find_cache,
+                "_support_session": _support_session,
+                "_ticket_list_ids": _ticket_list_ids,
+                "send_support_ticket": send_support_ticket,
+                "html_escape_basic": html_escape_basic,
+                "collect_stats": collect_stats,
+                "collect_top": collect_top,
+                "_bot_start_ts": _bot_start_ts,
+                "get_llm_enabled": lambda: bool(LLM_ENABLED),
+                "set_llm_enabled": lambda v: _set_ai_enabled(1 if v else 0),
+                "get_purge_enabled": lambda: bool(PURGE_ENABLED),
+                "set_purge_enabled": lambda v: _set_purge_enabled(1 if v else 0),
+                "purge_empty_lots": purge_empty_lots,
+                "_ai_route_by_rules": _ai_route_by_rules,
+                "_llm_request": _llm_request,
+                "_parse_ai_reply": _parse_ai_reply,
+                "AI_SYSTEM_PROMPT": AI_SYSTEM_PROMPT,
+                "LOG_FILE": LOG_FILE,
+            }
+            _webapp_server = _ws_mod.MiniAppServer(_wa_ctx)
+            await _webapp_server.start(
+                host="0.0.0.0",
+                port=WEBAPP_PORT,
+                tls_cert=WEBAPP_TLS_CERT,
+                tls_key=WEBAPP_TLS_KEY,
+            )
+        except Exception as e:
+            log.warning("MiniApp API не удалось запустить (бот продолжает работать): %s", e)
 
     log.info("Подключаюсь к Telegram (MTProto)...")
     sweep_task = None

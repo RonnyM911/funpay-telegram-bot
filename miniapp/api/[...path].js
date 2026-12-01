@@ -1,0 +1,116 @@
+const http = require("http");
+const https = require("https");
+
+module.exports.config = {
+  api: {
+    bodyParser: false,
+  },
+};
+
+function readRawBody(req, maxBytes = 4.4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error("PAYLOAD_TOO_LARGE"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+module.exports = async function handler(req, res) {
+  const backendRaw = (process.env.BACKEND_URL || "").trim().replace(/\/+$/, "");
+  const proxySecret = (process.env.PROXY_SECRET || "").trim();
+  const tlsCaB64 = (process.env.BACKEND_TLS_CA || "").trim();
+
+  if (!backendRaw || !proxySecret) {
+    res.statusCode = 500;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify({ ok: false, error: "Proxy env vars (BACKEND_URL / PROXY_SECRET) not configured" }));
+    return;
+  }
+
+  let bodyBuf = Buffer.alloc(0);
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    try {
+      bodyBuf = await readRawBody(req);
+    } catch (err) {
+      res.statusCode = err.message === "PAYLOAD_TOO_LARGE" ? 413 : 400;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+      return;
+    }
+  }
+
+  const targetUrl = new URL(req.url, backendRaw);
+  const isHttps = targetUrl.protocol === "https:";
+  const transport = isHttps ? https : http;
+
+  const outHeaders = {
+    "x-proxy-secret": proxySecret,
+    "content-type": req.headers["content-type"] || "application/json",
+    "content-length": String(bodyBuf.length),
+  };
+  if (req.headers["x-telegram-init-data"]) {
+    outHeaders["x-telegram-init-data"] = req.headers["x-telegram-init-data"];
+  }
+
+  const options = {
+    protocol: targetUrl.protocol,
+    hostname: targetUrl.hostname,
+    port: targetUrl.port || (isHttps ? 443 : 80),
+    path: targetUrl.pathname + targetUrl.search,
+    method: req.method,
+    headers: outHeaders,
+    timeout: 26000,
+  };
+
+  if (isHttps && tlsCaB64) {
+    options.ca = Buffer.from(tlsCaB64, "base64");
+    options.rejectUnauthorized = true;
+    options.checkServerIdentity = () => undefined;
+  }
+
+  await new Promise((resolve) => {
+    const upstream = transport.request(options, (upRes) => {
+      const respChunks = [];
+      upRes.on("data", (c) => respChunks.push(c));
+      upRes.on("end", () => {
+        res.statusCode = upRes.statusCode || 502;
+        res.setHeader("Content-Type", upRes.headers["content-type"] || "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.end(Buffer.concat(respChunks));
+        resolve();
+      });
+    });
+
+    upstream.on("timeout", () => {
+      upstream.destroy(new Error("UPSTREAM_TIMEOUT"));
+    });
+
+    upstream.on("error", (err) => {
+      res.statusCode = 502;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: `Сервер бота недоступен (${err.code || err.message})`,
+          retryable: true,
+        })
+      );
+      resolve();
+    });
+
+    if (bodyBuf.length > 0) {
+      upstream.write(bodyBuf);
+    }
+    upstream.end();
+  });
+};

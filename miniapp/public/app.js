@@ -1,0 +1,1229 @@
+(() => {
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) {
+    tg.ready();
+    tg.expand();
+  }
+
+  const state = {
+    tab: "chats",
+    subView: null, // { type: 'chat'|'order'|'lot'|'ticket'|'more_sub', ... }
+    bootstrap: null,
+    chats: [],
+    chatFilter: "all",
+    chatQuery: "",
+    activeChatId: null,
+    activeChatName: "",
+    activeChatMsgs: [],
+    ordersType: "sales",
+    ordersState: "",
+    ordersQuery: "",
+    ordersList: [],
+    lotsData: { lots: [], nodes: [], raise_due_count: 0, raise_next_ts: 0 },
+    lotsState: "all",
+    lotsNode: "",
+    lotsQuery: "",
+    lotsSelected: new Set(),
+    tickets: [],
+    profile: null,
+    finance: null,
+    botStatus: null,
+    moreSub: "overview",
+    pollTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const view = $("view");
+  const topTitle = $("topbar-title");
+  const topSub = $("topbar-sub");
+  const topActions = $("topbar-actions");
+  const btnBack = $("btn-back");
+  const tabbar = $("tabbar");
+
+  function haptic(kind = "light") {
+    try {
+      if (!tg || !tg.HapticFeedback) return;
+      if (kind === "ok" || kind === "err") tg.HapticFeedback.notificationOccurred(kind === "ok" ? "success" : "error");
+      else tg.HapticFeedback.impactOccurred(kind);
+    } catch (_) {}
+  }
+
+  let toastTimer = null;
+  function toast(msg, ms = 2400) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), ms);
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function copyText(txt, label = "Скопировано") {
+    const val = String(txt || "");
+    if (!val) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).then(() => { haptic("ok"); toast(`📋 ${label}`); }).catch(() => fallbackCopy(val, label));
+    } else {
+      fallbackCopy(val, label);
+    }
+  }
+  function fallbackCopy(val, label) {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); haptic("ok"); toast(`📋 ${label}`); } catch (_) {}
+    ta.remove();
+  }
+
+  async function api(path, opts = {}) {
+    const headers = {
+      "Content-Type": "application/json",
+      "X-Telegram-Init-Data": tg ? (tg.initData || "") : "",
+      ...(opts.headers || {}),
+    };
+    const res = await fetch(path, {
+      method: opts.method || "GET",
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await res.text();
+    let json;
+    try { json = JSON.parse(text); } catch (_) { throw new Error(`HTTP ${res.status}`); }
+    if (!res.ok || !json.ok) {
+      throw new Error(json.error || `Ошибка HTTP ${res.status}`);
+    }
+    return json.data;
+  }
+
+  function compressImageToBase64(file, maxDim = 1600, quality = 0.82) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error("Файл не является изображением"));
+        img.onload = () => {
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const k = Math.min(maxDim / width, maxDim / height);
+            width = Math.round(width * k);
+            height = Math.round(height * k);
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, width, height);
+          const dataUrl = canvas.toDataURL("image/jpeg", quality);
+          resolve({
+            base64: dataUrl.split(",")[1],
+            filename: (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg",
+            mime: "image/jpeg",
+          });
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // Modal helpers
+  function openModal(title, bodyHtml, onMount) {
+    const sheet = $("modal-sheet");
+    sheet.innerHTML = `<div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" id="modal-x">✕</button></div><div id="modal-body">${bodyHtml}</div>`;
+    $("modal-backdrop").classList.remove("hidden");
+    $("modal-x").onclick = closeModal;
+    if (onMount) onMount($("modal-body"));
+  }
+  function closeModal() {
+    $("modal-backdrop").classList.add("hidden");
+    $("modal-sheet").innerHTML = "";
+  }
+  $("modal-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("modal-backdrop")) closeModal();
+  });
+
+  function openLightbox(src) {
+    $("lightbox-img").src = src;
+    $("lightbox").classList.remove("hidden");
+  }
+  $("lightbox").onclick = () => $("lightbox").classList.add("hidden");
+
+  // Navigation
+  function stopPolling() {
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+  }
+
+  function setHeader(title, sub = "", actionsHtml = "", showBack = false) {
+    topTitle.textContent = title;
+    topSub.textContent = sub;
+    topActions.innerHTML = actionsHtml;
+    btnBack.classList.toggle("hidden", !showBack);
+    if (tg && tg.BackButton) {
+      if (showBack) tg.BackButton.show();
+      else tg.BackButton.hide();
+    }
+    tabbar.classList.toggle("hidden", showBack && state.subView && state.subView.type === "chat");
+  }
+
+  function goBack() {
+    haptic("light");
+    stopPolling();
+    state.subView = null;
+    state.activeChatId = null;
+    view.classList.remove("chat-mode");
+    renderTab(state.tab, false);
+  }
+  btnBack.onclick = goBack;
+  if (tg && tg.BackButton) tg.BackButton.onClick(goBack);
+
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.onclick = () => {
+      haptic("light");
+      stopPolling();
+      state.subView = null;
+      state.activeChatId = null;
+      view.classList.remove("chat-mode");
+      switchTab(b.dataset.tab);
+    };
+  });
+
+  function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    renderTab(tab, true);
+  }
+
+  function avatarColor(name) {
+    const cols = ["#4b8bbe", "#e06c75", "#98c379", "#d19a66", "#c678dd", "#56b6c2", "#e5c07b"];
+    let h = 0;
+    for (let i = 0; i < (name || "").length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
+    return cols[Math.abs(h) % cols.length];
+  }
+
+  // ==================== TAB 1: CHATS ====================
+  async function renderChatsTab(force = false) {
+    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="icon-btn" id="act-refresh">🔄</button>`, false);
+    $("act-refresh").onclick = () => renderChatsTab(true);
+
+    view.innerHTML = `
+      <div class="sticky-tools">
+        <input id="chat-q" class="search-input" type="text" placeholder="Поиск чата или текста..." value="${esc(state.chatQuery)}" />
+        <div class="pills">
+          <button class="pill ${state.chatFilter === "all" ? "active" : ""}" data-f="all">Все</button>
+          <button class="pill ${state.chatFilter === "unread" ? "active" : ""}" data-f="unread">Непрочитанные</button>
+          <button class="pill ${state.chatFilter === "escalated" ? "active" : ""}" data-f="escalated">🆘 Зовут тебя</button>
+        </div>
+      </div>
+      <div id="chats-list" class="list"><div class="center-msg">Загружаю чаты...</div></div>
+    `;
+    $("chat-q").oninput = (e) => { state.chatQuery = e.target.value; drawChatsList(); };
+    view.querySelectorAll(".pill").forEach((p) => {
+      p.onclick = () => {
+        state.chatFilter = p.dataset.f;
+        view.querySelectorAll(".pill").forEach((x) => x.classList.toggle("active", x.dataset.f === state.chatFilter));
+        loadChats(false);
+      };
+    });
+
+    await loadChats(force);
+    stopPolling();
+    state.pollTimer = setInterval(() => {
+      if (state.tab === "chats" && !state.subView) loadChats(false, true);
+    }, 15000);
+  }
+
+  async function loadChats(force = false, silent = false) {
+    try {
+      const data = await api(`/api/chats?filter=${encodeURIComponent(state.chatFilter)}&q=${encodeURIComponent(state.chatQuery)}&refresh=${force ? 1 : 0}`);
+      state.chats = data.chats || [];
+      const b = $("badge-chats");
+      if (data.unread_total > 0) {
+        b.textContent = data.unread_total > 99 ? "99+" : String(data.unread_total);
+        b.classList.remove("hidden");
+      } else b.classList.add("hidden");
+      drawChatsList();
+    } catch (e) {
+      if (!silent) $("chats-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  function drawChatsList() {
+    const box = $("chats-list");
+    if (!box) return;
+    const q = state.chatQuery.trim().toLowerCase();
+    const list = state.chats.filter((c) => !q || c.name.toLowerCase().includes(q) || c.last_text.toLowerCase().includes(q));
+    if (!list.length) {
+      box.innerHTML = `<div class="center-msg">Чатов не найдено</div>`;
+      return;
+    }
+    box.innerHTML = list.map((c) => {
+      const init = (c.name || "?").slice(0, 2).toUpperCase();
+      const badges = [
+        c.escalated ? `<span class="tag esc">🆘</span>` : "",
+        c.ai_paused ? `<span class="tag pause">пауза AI</span>` : "",
+        c.ai_muted ? `<span class="tag muted-t">мут AI</span>` : "",
+        c.banned ? `<span class="tag esc">бан</span>` : "",
+      ].join("");
+      return `
+        <div class="chat-row" data-cid="${c.id}" data-name="${esc(c.name)}">
+          <div class="avatar" style="background:${avatarColor(c.name)}">${esc(init)}</div>
+          <div class="chat-main">
+            <div class="chat-top">
+              <div class="chat-name">${esc(c.name)}${badges}</div>
+              <div class="chat-time">${esc(c.time)}</div>
+            </div>
+            <div class="chat-bot">
+              <div class="chat-preview">${esc(c.last_text || "—")}</div>
+              ${c.unread ? `<span class="dot-unread"></span>` : ""}
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+    box.querySelectorAll(".chat-row").forEach((el) => {
+      el.onclick = () => openChat(Number(el.dataset.cid), el.dataset.name);
+    });
+  }
+
+  async function openChat(chatId, chatName = "") {
+    haptic("light");
+    stopPolling();
+    state.subView = { type: "chat", chatId, chatName };
+    state.activeChatId = chatId;
+    state.activeChatName = chatName || `Chat #${chatId}`;
+    state.activeChatMsgs = [];
+
+    view.classList.add("chat-mode");
+    setHeader(
+      state.activeChatName,
+      "Загружаю сообщения...",
+      `<button class="chip-btn primary" id="btn-chat-creds">🔑 Заказ</button><button class="icon-btn" id="btn-chat-menu">⋮</button>`,
+      true
+    );
+    $("btn-chat-creds").onclick = () => openChatOrdersDrawer(chatId, state.activeChatName);
+    $("btn-chat-menu").onclick = () => openChatActionsModal(chatId, state.activeChatName);
+
+    view.innerHTML = `
+      <div id="msg-list" class="msg-list"><div class="center-msg">Загружаю переписку...</div></div>
+      <div class="composer">
+        <input id="chat-file" type="file" accept="image/*" class="hidden" />
+        <button id="btn-attach" class="icon-btn" title="Отправить фото">📎</button>
+        <button id="btn-presets" class="icon-btn" title="Шаблоны">⚡</button>
+        <textarea id="chat-input" rows="1" placeholder="Написать сообщение..."></textarea>
+        <button id="btn-send" class="icon-btn" style="color:var(--link);font-weight:700">➤</button>
+      </div>
+    `;
+
+    const inp = $("chat-input");
+    const doSend = async () => {
+      const txt = inp.value.trim();
+      if (!txt) return;
+      inp.value = "";
+      try {
+        await api(`/api/chats/${chatId}/messages`, { method: "POST", body: { text: txt } });
+        haptic("ok");
+        await refreshActiveChat(false);
+      } catch (e) {
+        inp.value = txt;
+        haptic("err");
+        toast(`⚠️ ${e.message}`);
+      }
+    };
+    $("btn-send").onclick = doSend;
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doSend(); }
+    });
+    $("btn-attach").onclick = () => $("chat-file").click();
+    $("chat-file").onchange = async (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (!f) return;
+      toast("⏳ Загружаю фото...");
+      try {
+        const comp = await compressImageToBase64(f);
+        await api(`/api/chats/${chatId}/image`, { method: "POST", body: { image_base64: comp.base64, filename: comp.filename } });
+        haptic("ok");
+        toast("✅ Фото отправлено");
+        await refreshActiveChat(false);
+      } catch (err) {
+        haptic("err");
+        toast(`⚠️ ${err.message}`);
+      }
+    };
+    $("btn-presets").onclick = () => {
+      const presets = (state.bootstrap && state.bootstrap.presets) || [];
+      if (!presets.length) return toast("Шаблоны не заданы");
+      openModal("⚡ Быстрые ответы", presets.map((p, i) => `<button class="btn secondary" style="margin-bottom:8px;text-align:left;font-weight:400" data-pi="${i}">${esc(p)}</button>`).join(""), (body) => {
+        body.querySelectorAll("button").forEach((b) => {
+          b.onclick = () => {
+            inp.value = presets[Number(b.dataset.pi)];
+            closeModal();
+            inp.focus();
+          };
+        });
+      });
+    };
+
+    await refreshActiveChat(true);
+    state.pollTimer = setInterval(() => {
+      if (state.activeChatId === chatId) refreshActiveChat(false, true);
+    }, 4500);
+  }
+
+  async function refreshActiveChat(scrollBottom = false, silent = false) {
+    const cid = state.activeChatId;
+    if (!cid) return;
+    try {
+      const data = await api(`/api/chats/${cid}/messages`);
+      if (state.activeChatId !== cid) return;
+      state.activeChatName = data.chat_name || state.activeChatName;
+      const subParts = [];
+      if (data.escalated) subParts.push("🆘 AI позвал тебя");
+      if (data.ai_paused_sec > 0) subParts.push(`AI на паузе ${Math.ceil(data.ai_paused_sec / 60)} мин`);
+      if (data.ai_muted_sec > 0) subParts.push(`AI замьючен`);
+      if (data.banned) subParts.push("🚫 Забанен");
+      topTitle.textContent = state.activeChatName;
+      topSub.textContent = subParts.join(" • ") || "FunPay чат";
+
+      const prevCount = state.activeChatMsgs.length;
+      state.activeChatMsgs = data.messages || [];
+      const box = $("msg-list");
+      if (!box) return;
+      const nearBottom = scrollBottom || (box.scrollHeight - box.scrollTop - box.clientHeight < 90);
+      box.innerHTML = state.activeChatMsgs.length
+        ? state.activeChatMsgs.map((m) => {
+            if (m.is_system) {
+              return `<div class="msg-sys">${esc(m.text)}</div>`;
+            }
+            const imgHtml = m.image ? `<img src="${esc(m.image)}" data-full="${esc(m.image)}" />` : "";
+            return `
+              <div class="bubble ${m.from_me ? "out" : "in"}">
+                ${imgHtml}
+                <div>${esc(m.text)}</div>
+                <div class="bubble-meta">${esc(m.time)}</div>
+              </div>`;
+          }).join("")
+        : `<div class="center-msg">Сообщений нет</div>`;
+      box.querySelectorAll("img[data-full]").forEach((im) => { im.onclick = () => openLightbox(im.dataset.full); });
+      if (nearBottom || state.activeChatMsgs.length > prevCount) {
+        box.scrollTop = box.scrollHeight;
+      }
+    } catch (e) {
+      if (!silent) toast(`⚠️ ${e.message}`);
+    }
+  }
+
+  async function openChatOrdersDrawer(chatId, buyerName) {
+    openModal(`🔑 Данные заказов — ${buyerName}`, `<div class="center-msg">Ищу заказы и данные аккаунта...</div>`);
+    try {
+      const data = await api(`/api/chats/${chatId}/orders?buyer=${encodeURIComponent(buyerName)}`);
+      const orders = data.orders || [];
+      const body = $("modal-body");
+      if (!body) return;
+      if (!orders.length) {
+        body.innerHTML = `<div class="center-msg">Заказов от <b>${esc(buyerName)}</b> пока не найдено (возможно, это предпродажный диалог).</div>`;
+        return;
+      }
+      body.innerHTML = orders.map((o) => {
+        const credsHtml = (o.credentials || []).map((c) => `
+          <div class="cred-box">
+            ${c.nick ? `<div class="cred-line"><div><div class="small muted">Ник</div><div class="cred-val">${esc(c.nick)}</div></div><button class="copy-btn" data-copy="${esc(c.nick)}" data-lbl="Ник скопирован">Копировать</button></div>` : ""}
+            ${c.password ? `<div class="cred-line"><div><div class="small muted">Пароль</div><div class="cred-val">${esc(c.password)}</div></div><button class="copy-btn" data-copy="${esc(c.password)}" data-lbl="Пароль скопирован">Копировать</button></div>` : ""}
+            ${c.server ? `<div class="cred-line"><div><div class="small muted">Сервер</div><div class="cred-val">${esc(c.server)}</div></div><button class="copy-btn" data-copy="${esc(c.server)}" data-lbl="Сервер скопирован">Копировать</button></div>` : ""}
+            ${!c.nick && !c.password && c.raw ? `<div class="cred-val">${esc(c.raw)}</div>` : ""}
+          </div>`).join("");
+        return `
+          <div class="card" style="margin:0 0 10px">
+            <div class="card-title">#${esc(o.id)} <span class="tag ok">${esc(o.status || "Заказ")}</span></div>
+            <div class="small muted">${esc(o.title || "")}${o.price ? ` • ${o.price} ₽` : ""}</div>
+            ${credsHtml || `<div class="small muted" style="margin-top:6px">Данные автовыдачи не распарсились — открой заказ целиком.</div>`}
+            <div class="row-actions">
+              ${o.id !== "CHAT" ? `<button class="chip-btn primary" data-open-ord="${esc(o.id)}">📦 Открыть заказ #${esc(o.id)}</button>` : ""}
+            </div>
+          </div>`;
+      }).join("");
+      body.querySelectorAll("[data-copy]").forEach((b) => { b.onclick = () => copyText(b.dataset.copy, b.dataset.lbl); });
+      body.querySelectorAll("[data-open-ord]").forEach((b) => {
+        b.onclick = () => { closeModal(); openOrderDetail(b.dataset.openOrd); };
+      });
+    } catch (e) {
+      if ($("modal-body")) $("modal-body").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  function openChatActionsModal(chatId, buyerName) {
+    openModal(`Действия — ${buyerName}`, `
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <button class="btn secondary" data-ai="pause">⏸ Пауза AI в этом чате (30 мин)</button>
+        <button class="btn secondary" data-ai="resume">▶️ Включить / сбросить паузу AI</button>
+        <button class="btn secondary" data-ai="mute">🔇 Замьютить AI на 1 час</button>
+        <button class="btn danger" id="btn-ban-toggle">🚫 Забанить покупателя</button>
+        <a class="btn secondary" style="text-align:center;text-decoration:none" target="_blank" href="https://funpay.com/chat/?node=${chatId}">🔗 Открыть на FunPay</a>
+      </div>`, (body) => {
+      body.querySelectorAll("[data-ai]").forEach((b) => {
+        b.onclick = async () => {
+          try {
+            await api(`/api/chats/${chatId}/ai`, { method: "POST", body: { action: b.dataset.ai } });
+            toast("✅ Обновлено");
+            closeModal();
+            refreshActiveChat(false);
+          } catch (e) { toast(`⚠️ ${e.message}`); }
+        };
+      });
+      $("btn-ban-toggle").onclick = async () => {
+        try {
+          await api(`/api/chats/${chatId}/ban`, { method: "POST", body: { banned: true, name: buyerName } });
+          toast("🚫 Забанен");
+          closeModal();
+          refreshActiveChat(false);
+        } catch (e) { toast(`⚠️ ${e.message}`); }
+      };
+    });
+  }
+
+  // ==================== TAB 2: ORDERS ====================
+  async function renderOrdersTab(force = false) {
+    setHeader("Заказы", "Продажи и покупки", `<button class="icon-btn" id="ord-ref">🔄</button>`, false);
+    $("ord-ref").onclick = () => renderOrdersTab(true);
+
+    view.innerHTML = `
+      <div class="sticky-tools">
+        <div class="pills" style="padding-top:0;margin-bottom:8px">
+          <button class="pill ${state.ordersType === "sales" ? "active" : ""}" data-t="sales">💰 Продажи</button>
+          <button class="pill ${state.ordersType === "purchases" ? "active" : ""}" data-t="purchases">🛍 Покупки</button>
+        </div>
+        <input id="ord-q" class="search-input" type="text" placeholder="Поиск: #номер, ник, пароль, сервер, покупатель..." value="${esc(state.ordersQuery)}" />
+        <div class="pills">
+          <button class="pill ${state.ordersState === "" ? "active" : ""}" data-s="">Все</button>
+          <button class="pill ${state.ordersState === "paid" ? "active" : ""}" data-s="paid">Оплачен</button>
+          <button class="pill ${state.ordersState === "closed" ? "active" : ""}" data-s="closed">Закрыт</button>
+          <button class="pill ${state.ordersState === "refunded" ? "active" : ""}" data-s="refunded">Возврат</button>
+        </div>
+      </div>
+      <div id="orders-list"><div class="center-msg">Загружаю заказы...</div></div>
+    `;
+    let deb;
+    $("ord-q").oninput = (e) => {
+      state.ordersQuery = e.target.value;
+      clearTimeout(deb);
+      deb = setTimeout(() => loadOrders(false), 300);
+    };
+    view.querySelectorAll("[data-t]").forEach((b) => {
+      b.onclick = () => { state.ordersType = b.dataset.t; renderOrdersTab(false); };
+    });
+    view.querySelectorAll("[data-s]").forEach((b) => {
+      b.onclick = () => { state.ordersState = b.dataset.s; renderOrdersTab(false); };
+    });
+    await loadOrders(force);
+  }
+
+  async function loadOrders(force = false) {
+    const box = $("orders-list");
+    if (!box) return;
+    try {
+      const d = await api(`/api/orders?type=${state.ordersType}&state=${state.ordersState}&q=${encodeURIComponent(state.ordersQuery)}&refresh=${force ? 1 : 0}`);
+      state.ordersList = d.orders || [];
+      if (!state.ordersList.length) {
+        box.innerHTML = `<div class="center-msg">Заказов не найдено</div>`;
+        return;
+      }
+      box.innerHTML = state.ordersList.map((o) => {
+        const stCls = o.state === "paid" ? "pause" : (o.state === "refunded" ? "esc" : "ok");
+        const stLbl = o.status_text || (o.state === "paid" ? "Оплачен" : o.state === "refunded" ? "Возврат" : "Закрыт");
+        const who = state.ordersType === "sales" ? o.buyer : o.seller;
+        return `
+          <div class="card" data-oid="${esc(o.id)}" style="cursor:pointer">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <div class="card-title">#${esc(o.id)} <span class="tag ${stCls}">${esc(stLbl)}</span></div>
+              <div style="font-weight:700">${esc(o.price)} ${esc(o.currency || "")}</div>
+            </div>
+            <div class="small" style="margin:3px 0">${esc(o.description)}</div>
+            <div class="small muted">${esc(who)} • ${esc(o.date)}${o.creds_preview ? ` • 🔑 ${esc(o.creds_preview)}` : ""}</div>
+          </div>`;
+      }).join("");
+      box.querySelectorAll("[data-oid]").forEach((el) => {
+        el.onclick = () => openOrderDetail(el.dataset.oid);
+      });
+    } catch (e) {
+      box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function openOrderDetail(orderId) {
+    haptic("light");
+    stopPolling();
+    state.subView = { type: "order", orderId };
+    view.classList.remove("chat-mode");
+    setHeader(`Заказ #${orderId}`, "Загружаю детали...", "", true);
+    view.innerHTML = `<div class="center-msg">Загружаю заказ #${esc(orderId)}...</div>`;
+    try {
+      const o = await api(`/api/orders/${encodeURIComponent(orderId)}`);
+      setHeader(`Заказ #${o.id}`, `${o.status} • ${o.sum} ${o.currency}`, "", true);
+      const credsHtml = (o.credentials || []).map((c) => `
+        <div class="cred-box">
+          ${c.nick ? `<div class="cred-line"><div><div class="small muted">Ник</div><div class="cred-val">${esc(c.nick)}</div></div><button class="copy-btn" data-copy="${esc(c.nick)}" data-lbl="Ник скопирован">Копировать</button></div>` : ""}
+          ${c.password ? `<div class="cred-line"><div><div class="small muted">Пароль</div><div class="cred-val">${esc(c.password)}</div></div><button class="copy-btn" data-copy="${esc(c.password)}" data-lbl="Пароль скопирован">Копировать</button></div>` : ""}
+          ${c.server ? `<div class="cred-line"><div><div class="small muted">Сервер</div><div class="cred-val">${esc(c.server)}</div></div><button class="copy-btn" data-copy="${esc(c.server)}" data-lbl="Сервер скопирован">Копировать</button></div>` : ""}
+        </div>`).join("");
+
+      const revHtml = o.review ? `
+        <div class="card">
+          <div class="card-title">⭐ Отзыв (${"★".repeat(o.review.stars || 5)} ${o.review.stars || 5}/5)</div>
+          <div style="margin:6px 0">${esc(o.review.text || "(без текста)")}</div>
+          ${o.review.reply ? `<div class="cred-box"><div class="small muted">Твой ответ:</div><div>${esc(o.review.reply)}</div></div>` : ""}
+          <div class="field" style="margin-top:10px">
+            <textarea id="rev-reply-txt" placeholder="Написать или изменить ответ на отзыв...">${esc(o.review.reply || "")}</textarea>
+          </div>
+          <div class="row-actions">
+            <button class="chip-btn primary" id="btn-rev-save">💾 Сохранить ответ</button>
+            ${o.review.reply ? `<button class="chip-btn danger" id="btn-rev-del">🗑 Удалить ответ</button>` : ""}
+          </div>
+        </div>` : "";
+
+      view.innerHTML = `
+        <div class="card">
+          <div class="card-title">${esc(o.title || "Заказ")}</div>
+          <div class="card-row"><span class="muted">Покупатель</span><b>${esc(o.buyer)}</b></div>
+          <div class="card-row"><span class="muted">Сумма</span><b>${o.sum} ${esc(o.currency)}</b></div>
+          <div class="card-row"><span class="muted">Статус</span><b>${esc(o.status)}</b></div>
+          ${o.full_description ? `<div class="small muted" style="margin-top:8px">${esc(o.full_description)}</div>` : ""}
+          <div class="row-actions">
+            ${o.chat_id ? `<button class="chip-btn primary" id="btn-ord-chat">💬 Открыть чат</button>` : ""}
+            <button class="chip-btn" id="btn-ord-ticket">🎫 Заявка в поддержку</button>
+            ${o.status !== "REFUNDED" ? `<button class="chip-btn danger" id="btn-ord-refund">💸 Вернуть деньги</button>` : ""}
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">🔑 Данные аккаунта / автовыдача</div>
+          ${credsHtml || `<div class="small muted">${o.raw_delivery ? esc(o.raw_delivery) : "Нет распарсенных данных"}</div>`}
+        </div>
+        ${revHtml}
+      `;
+      view.querySelectorAll("[data-copy]").forEach((b) => { b.onclick = () => copyText(b.dataset.copy, b.dataset.lbl); });
+      if ($("btn-ord-chat")) $("btn-ord-chat").onclick = () => openChat(Number(o.chat_id), o.buyer);
+      $("btn-ord-ticket").onclick = () => openNewTicketModal(o.id, o.buyer);
+      if ($("btn-ord-refund")) {
+        $("btn-ord-refund").onclick = () => openModal("Подтвердить возврат", `
+          <p>Вернуть покупателю <b>${esc(o.buyer)}</b> сумму <b>${o.sum} ${esc(o.currency)}</b> по заказу <b>#${esc(o.id)}</b>?</p>
+          <div style="display:flex;gap:8px;margin-top:12px">
+            <button class="btn secondary" id="rf-no">Отмена</button>
+            <button class="btn danger" id="rf-yes">Да, вернуть</button>
+          </div>`, () => {
+          $("rf-no").onclick = closeModal;
+          $("rf-yes").onclick = async () => {
+            try {
+              await api(`/api/orders/${o.id}/refund`, { method: "POST", body: { confirm: true } });
+              haptic("ok");
+              toast("✅ Возврат оформлен");
+              closeModal();
+              openOrderDetail(o.id);
+            } catch (e) { haptic("err"); toast(`⚠️ ${e.message}`); }
+          };
+        });
+      }
+      if ($("btn-rev-save")) {
+        $("btn-rev-save").onclick = async () => {
+          try {
+            await api(`/api/orders/${o.id}/review`, { method: "POST", body: { text: $("rev-reply-txt").value } });
+            haptic("ok"); toast("✅ Ответ на отзыв сохранён"); openOrderDetail(o.id);
+          } catch (e) { toast(`⚠️ ${e.message}`); }
+        };
+      }
+      if ($("btn-rev-del")) {
+        $("btn-rev-del").onclick = async () => {
+          try {
+            await api(`/api/orders/${o.id}/review`, { method: "DELETE" });
+            haptic("ok"); toast("🗑 Ответ удалён"); openOrderDetail(o.id);
+          } catch (e) { toast(`⚠️ ${e.message}`); }
+        };
+      }
+    } catch (e) {
+      view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  // ==================== TAB 3: LOTS ====================
+  async function renderLotsTab(force = false) {
+    setHeader("Лоты", "Все разделы и автовыдача", `<button class="chip-btn primary" id="lot-new">➕ Новый</button><button class="icon-btn" id="lot-ref">🔄</button>`, false);
+    $("lot-ref").onclick = () => renderLotsTab(true);
+    $("lot-new").onclick = openNewLotPicker;
+
+    view.innerHTML = `
+      <div class="sticky-tools">
+        <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
+          <button class="chip-btn success" id="btn-raise-all">⬆️ Поднять все</button>
+          <button class="chip-btn" id="btn-bulk-price">💰 Массовая цена (<span id="sel-cnt">${state.lotsSelected.size}</span>)</button>
+        </div>
+        <input id="lot-q" class="search-input" type="text" placeholder="Поиск по названию, серверу или ID..." value="${esc(state.lotsQuery)}" />
+        <div class="pills">
+          <button class="pill ${state.lotsState === "all" ? "active" : ""}" data-ls="all">Все</button>
+          <button class="pill ${state.lotsState === "active" ? "active" : ""}" data-ls="active">Активные</button>
+          <button class="pill ${state.lotsState === "inactive" ? "active" : ""}" data-ls="inactive">Выключенные</button>
+          <button class="pill ${state.lotsState === "empty" ? "active" : ""}" data-ls="empty">Пустые (0 шт)</button>
+        </div>
+      </div>
+      <div id="lots-list"><div class="center-msg">Загружаю лоты...</div></div>
+    `;
+    $("lot-q").oninput = (e) => { state.lotsQuery = e.target.value; drawLots(); };
+    view.querySelectorAll("[data-ls]").forEach((p) => {
+      p.onclick = () => { state.lotsState = p.dataset.ls; renderLotsTab(false); };
+    });
+    $("btn-raise-all").onclick = async () => {
+      toast("⏳ Поднимаю лоты...");
+      try {
+        const r = await api("/api/lots/raise", { method: "POST" });
+        haptic("ok");
+        toast(`⬆️ Поднято: ${r.raised}, на кулдауне: ${r.on_cooldown} из ${r.total}`);
+      } catch (e) { toast(`⚠️ ${e.message}`); }
+    };
+    $("btn-bulk-price").onclick = openBulkPriceModal;
+
+    try {
+      state.lotsData = await api(`/api/lots?state=${state.lotsState}&refresh=${force ? 1 : 0}`);
+      topSub.textContent = `Всего: ${state.lotsData.total} • разделов: ${(state.lotsData.nodes || []).length}`;
+      drawLots();
+    } catch (e) {
+      $("lots-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  function drawLots() {
+    const box = $("lots-list");
+    if (!box) return;
+    const q = state.lotsQuery.trim().toLowerCase();
+    const list = (state.lotsData.lots || []).filter((l) =>
+      !q || l.title.toLowerCase().includes(q) || l.server.toLowerCase().includes(q) || l.node_title.toLowerCase().includes(q) || String(l.id).includes(q)
+    );
+    if (!list.length) {
+      box.innerHTML = `<div class="center-msg">Лотов не найдено</div>`;
+      return;
+    }
+    box.innerHTML = list.map((l) => `
+      <div class="card" style="display:flex;gap:10px;align-items:flex-start">
+        <input type="checkbox" class="lot-check" data-chk="${l.id}" ${state.lotsSelected.has(l.id) ? "checked" : ""} />
+        <div style="flex:1;min-width:0;cursor:pointer" data-edit-lot="${l.id}" data-node="${l.node_id}">
+          <div style="display:flex;justify-content:space-between;gap:6px">
+            <div class="card-title" style="font-size:14px">${esc(l.title)}</div>
+            <div style="font-weight:700;white-space:nowrap">${esc(l.price)}</div>
+          </div>
+          <div class="small muted">
+            ${l.server ? `${esc(l.server)} • ` : ""}${esc(l.node_title)} • Кол-во: <b>${esc(l.amount || "—")}</b>
+            ${!l.active ? `<span class="tag pause">Выкл</span>` : ""}
+            ${l.is_empty ? `<span class="tag esc">0 шт</span>` : ""}
+          </div>
+        </div>
+      </div>`).join("");
+    box.querySelectorAll("[data-chk]").forEach((cb) => {
+      cb.onchange = () => {
+        const lid = Number(cb.dataset.chk);
+        if (cb.checked) state.lotsSelected.add(lid); else state.lotsSelected.delete(lid);
+        if ($("sel-cnt")) $("sel-cnt").textContent = String(state.lotsSelected.size);
+      };
+    });
+    box.querySelectorAll("[data-edit-lot]").forEach((el) => {
+      el.onclick = () => openLotEditor(Number(el.dataset.node), Number(el.dataset.editLot));
+    });
+  }
+
+  function openNewLotPicker() {
+    const nodes = state.lotsData.nodes || [];
+    openModal("➕ Новый лот — выбери раздел", `
+      <div class="field">
+        <label>Твои разделы FunPay</label>
+        <select id="new-lot-node">
+          ${nodes.map((n) => `<option value="${n.id}">${esc(n.title)} (#${n.id})</option>`).join("")}
+        </select>
+      </div>
+      <div class="field">
+        <label>Или введи node_id вручную (необязательно)</label>
+        <input id="new-lot-custom" type="number" placeholder="Например: 1442" />
+      </div>
+      <button class="btn" id="btn-go-new-lot">Открыть форму создания</button>
+    `, () => {
+      $("btn-go-new-lot").onclick = () => {
+        const nid = Number($("new-lot-custom").value || $("new-lot-node").value || 0);
+        if (!nid) return toast("Укажи раздел");
+        closeModal();
+        openLotEditor(nid, 0);
+      };
+    });
+  }
+
+  async function openLotEditor(nodeId, offerId) {
+    haptic("light");
+    openModal(offerId ? `Редактировать лот #${offerId}` : `Новый лот (раздел #${nodeId})`, `<div class="center-msg">Загружаю поля формы FunPay...</div>`);
+    try {
+      const f = await api(`/api/lots/form?node=${nodeId}&offer=${offerId}`);
+      const extraHtml = (f.fields || []).map((fld) => {
+        if (fld.kind === "select") {
+          return `<div class="field"><label>${esc(fld.label)}</label><select data-extra="${esc(fld.name)}">${fld.options.map((o) => `<option value="${esc(o.value)}" ${o.value === fld.value ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select></div>`;
+        }
+        if (fld.kind === "checkbox") {
+          return `<div class="switch-row"><span>${esc(fld.label)}</span><input type="checkbox" data-extra-cb="${esc(fld.name)}" ${fld.value ? "checked" : ""} /></div>`;
+        }
+        return `<div class="field"><label>${esc(fld.label)}</label><input type="text" data-extra="${esc(fld.name)}" value="${esc(fld.value)}" /></div>`;
+      }).join("");
+      const secLines = (f.secrets || "").split(/\r?\n/).filter((x) => x.trim()).length;
+
+      $("modal-body").innerHTML = `
+        <div class="field"><label>Краткое описание (RU)</label><input id="lf-sum-ru" type="text" value="${esc(f.summary_ru)}" /></div>
+        <div class="field"><label>Подробное описание (RU)</label><textarea id="lf-desc-ru">${esc(f.desc_ru)}</textarea></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div class="field"><label>Цена (₽)</label><input id="lf-price" type="text" value="${esc(f.price)}" /></div>
+          <div class="field"><label>Наличие</label><input id="lf-amt" type="text" value="${esc(f.amount)}" /></div>
+        </div>
+        <div class="switch-row"><span>Лот активен</span><input id="lf-active" type="checkbox" ${f.active ? "checked" : ""} /></div>
+        <div class="switch-row"><span>Автовыдача</span><input id="lf-ad" type="checkbox" ${f.auto_delivery ? "checked" : ""} /></div>
+        <div class="field" style="margin-top:8px">
+          <label>Строки автовыдачи (secrets) — <span id="sec-cnt">${secLines}</span> шт.</label>
+          <textarea id="lf-secrets" class="mono" style="min-height:110px">${esc(f.secrets)}</textarea>
+        </div>
+        ${extraHtml}
+        <div style="display:flex;gap:8px;margin-top:12px">
+          <button class="btn" id="lf-save">💾 Сохранить</button>
+          ${offerId ? `<button class="btn danger" id="lf-del" style="width:auto;padding:12px 16px">🗑</button>` : ""}
+        </div>
+      `;
+      $("lf-secrets").oninput = () => {
+        $("sec-cnt").textContent = String($("lf-secrets").value.split(/\r?\n/).filter((x) => x.trim()).length);
+      };
+      $("lf-save").onclick = async () => {
+        const extra_fields = {};
+        $("modal-body").querySelectorAll("[data-extra]").forEach((el) => { extra_fields[el.dataset.extra] = el.value; });
+        $("modal-body").querySelectorAll("[data-extra-cb]").forEach((el) => { extra_fields[el.dataset.extraCb] = el.checked; });
+        $("lf-save").disabled = true;
+        try {
+          await api("/api/lots/save", {
+            method: "POST",
+            body: {
+              node_id: f.node_id, offer_id: f.offer_id,
+              summary_ru: $("lf-sum-ru").value, desc_ru: $("lf-desc-ru").value,
+              price: $("lf-price").value, amount: $("lf-amt").value,
+              active: $("lf-active").checked, auto_delivery: $("lf-ad").checked,
+              secrets: $("lf-secrets").value, extra_fields,
+            },
+          });
+          haptic("ok"); toast("✅ Лот сохранён!"); closeModal(); renderLotsTab(true);
+        } catch (e) {
+          $("lf-save").disabled = false; haptic("err"); toast(`⚠️ ${e.message}`);
+        }
+      };
+      if ($("lf-del")) {
+        $("lf-del").onclick = () => {
+          if (!confirm(`Удалить лот #${offerId} с FunPay?`)) return;
+          api("/api/lots/save", { method: "POST", body: { node_id: f.node_id, offer_id: f.offer_id, deleted: true, confirm: true } })
+            .then(() => { haptic("ok"); toast("🗑 Лот удалён"); closeModal(); renderLotsTab(true); })
+            .catch((e) => toast(`⚠️ ${e.message}`));
+        };
+      }
+    } catch (e) {
+      $("modal-body").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  function openBulkPriceModal() {
+    const ids = Array.from(state.lotsSelected);
+    if (!ids.length) return toast("Сначала отметь галочками нужные лоты");
+    openModal(`💰 Массовая цена (${ids.length} лотов)`, `
+      <div class="field"><label>Новая цена (₽)</label><input id="bp-val" type="number" step="0.01" placeholder="Например: 25" /></div>
+      <div id="bp-status" class="small muted" style="margin-bottom:10px"></div>
+      <button class="btn" id="bp-go">Применить к ${ids.length} лотам</button>
+    `, () => {
+      $("bp-go").onclick = async () => {
+        const pr = $("bp-val").value;
+        if (!pr || Number(pr) <= 0) return toast("Введи цену > 0");
+        $("bp-go").disabled = true;
+        try {
+          const r = await api("/api/lots/bulk-price", { method: "POST", body: { lot_ids: ids, price: pr } });
+          const jid = r.job_id;
+          const timer = setInterval(async () => {
+            try {
+              const j = await api(`/api/jobs/${jid}`);
+              if ($("bp-status")) $("bp-status").textContent = `Прогресс: ${j.done}/${j.total}...`;
+              if (j.status !== "running") {
+                clearInterval(timer);
+                haptic("ok");
+                toast(`✅ Обновлено: ${(j.ok || []).length}, ошибок: ${(j.errors || []).length}`);
+                state.lotsSelected.clear();
+                closeModal();
+                renderLotsTab(true);
+              }
+            } catch (_) { clearInterval(timer); }
+          }, 1200);
+        } catch (e) { $("bp-go").disabled = false; toast(`⚠️ ${e.message}`); }
+      };
+    });
+  }
+
+  // ==================== TAB 4: SUPPORT TICKETS ====================
+  async function renderTicketsTab(force = false) {
+    setHeader("Запросы", "support.funpay.com", `<button class="chip-btn primary" id="t-new">➕ Заявка</button><button class="icon-btn" id="t-ref">🔄</button>`, false);
+    $("t-ref").onclick = () => renderTicketsTab(true);
+    $("t-new").onclick = () => openNewTicketModal("", "");
+    view.innerHTML = `<div id="tickets-list"><div class="center-msg">Загружаю заявки...</div></div>`;
+    try {
+      const d = await api(`/api/tickets?refresh=${force ? 1 : 0}`);
+      state.tickets = d.tickets || [];
+      if (!state.tickets.length) {
+        $("tickets-list").innerHTML = `<div class="center-msg">Заявок пока нет</div>`;
+        return;
+      }
+      $("tickets-list").innerHTML = state.tickets.map((t) => {
+        const stCls = /решен|закрыт/i.test(t.status) ? "ok" : /ожидан/i.test(t.status) ? "pause" : "esc";
+        return `
+          <div class="card" data-tid="${t.id}" style="cursor:pointer">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <div class="card-title">#${t.id} <span class="tag ${stCls}">${esc(t.status)}</span></div>
+              <div class="small muted">${esc(t.updated)}</div>
+            </div>
+            <div class="small" style="margin-top:3px">${esc(t.subject)}</div>
+          </div>`;
+      }).join("");
+      $("tickets-list").querySelectorAll("[data-tid]").forEach((el) => {
+        el.onclick = () => openTicketDetail(Number(el.dataset.tid));
+      });
+    } catch (e) {
+      $("tickets-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function openTicketDetail(ticketId) {
+    haptic("light");
+    state.subView = { type: "ticket", ticketId };
+    setHeader(`Заявка #${ticketId}`, "support.funpay.com", "", true);
+    view.innerHTML = `<div class="center-msg">Загружаю переписку тикета #${ticketId}...</div>`;
+    try {
+      const t = await api(`/api/tickets/${ticketId}`);
+      setHeader(`Заявка #${t.id}`, t.status || "Поддержка", "", true);
+      const msgsHtml = (t.comments || []).map((c) => `
+        <div class="card">
+          <div class="small muted" style="font-weight:600;margin-bottom:4px">${esc(c.author)}</div>
+          <div style="white-space:pre-wrap">${esc(c.text)}</div>
+          ${(c.attachments || []).length ? `<div class="row-actions">${c.attachments.map((u, i) => `<a class="chip-btn" href="${esc(u)}" target="_blank">📎 Вложение ${i + 1}</a>`).join("")}</div>` : ""}
+        </div>`).join("");
+      const replyForm = t.can_reply ? `
+        <div class="card">
+          <div class="field"><label>Ответить в поддержку</label><textarea id="tr-msg" placeholder="Текст ответа..."></textarea></div>
+          <input id="tr-file" type="file" accept="image/*" multiple class="hidden" />
+          <div id="tr-files-lbl" class="small muted" style="margin-bottom:8px"></div>
+          <div style="display:flex;gap:8px">
+            <button class="btn secondary" id="tr-add-file" style="width:auto">📎 Скриншот</button>
+            <button class="btn" id="tr-send">Отправить ответ</button>
+          </div>
+        </div>` : `<div class="center-msg">Тикет закрыт для ответов</div>`;
+      view.innerHTML = `
+        <div class="card"><div class="card-title">${esc(t.title)}</div>${(t.orders || []).length ? `<div class="small muted">Заказы: ${t.orders.map((o) => `#${esc(o)}`).join(", ")}</div>` : ""}</div>
+        ${msgsHtml}
+        ${replyForm}
+      `;
+      let queuedAtts = [];
+      if ($("tr-add-file")) {
+        $("tr-add-file").onclick = () => $("tr-file").click();
+        $("tr-file").onchange = async (e) => {
+          for (const f of Array.from(e.target.files || [])) {
+            try { queuedAtts.push(await compressImageToBase64(f)); } catch (err) { toast(`⚠️ ${err.message}`); }
+          }
+          e.target.value = "";
+          $("tr-files-lbl").textContent = queuedAtts.length ? `Прикреплено скриншотов: ${queuedAtts.length}` : "";
+        };
+        $("tr-send").onclick = async () => {
+          $("tr-send").disabled = true;
+          try {
+            await api(`/api/tickets/${ticketId}/reply`, { method: "POST", body: { message: $("tr-msg").value, attachments: queuedAtts } });
+            haptic("ok"); toast("✅ Ответ отправлен!"); openTicketDetail(ticketId);
+          } catch (e) { $("tr-send").disabled = false; toast(`⚠️ ${e.message}`); }
+        };
+      }
+    } catch (e) {
+      view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  function openNewTicketModal(prefillOid = "", prefillBuyer = "") {
+    let atts = [];
+    openModal("🎫 Новая заявка в поддержку", `
+      <div class="field">
+        <label>Тема обращения</label>
+        <select id="nt-topic">
+          <option value="201">Покупатель забыл подтвердить заказ</option>
+          <option value="202" ${prefillOid ? "" : "selected"}>Проблема с покупателем в заказе</option>
+          <option value="203">Пожаловаться на отзыв покупателя</option>
+        </select>
+      </div>
+      <div class="field"><label>Номер заказа</label><input id="nt-oid" type="text" placeholder="Например: CARSWCGY" value="${esc(prefillOid)}" /></div>
+      <div class="field"><label>Сообщение</label><textarea id="nt-msg" placeholder="Опишите ситуацию...">${prefillOid ? `Здравствуйте! Заказ #${prefillOid} (покупатель ${prefillBuyer}). ` : ""}</textarea></div>
+      <input id="nt-file" type="file" accept="image/*" multiple class="hidden" />
+      <div id="nt-flbl" class="small muted" style="margin-bottom:8px"></div>
+      <div style="display:flex;gap:8px">
+        <button class="btn secondary" id="nt-add-f" style="width:auto">📎 Скрин</button>
+        <button class="btn" id="nt-go">Создать заявку</button>
+      </div>
+    `, () => {
+      $("nt-add-f").onclick = () => $("nt-file").click();
+      $("nt-file").onchange = async (e) => {
+        for (const f of Array.from(e.target.files || [])) {
+          try { atts.push(await compressImageToBase64(f)); } catch (err) { toast(`⚠️ ${err.message}`); }
+        }
+        e.target.value = "";
+        $("nt-flbl").textContent = atts.length ? `Прикреплено: ${atts.length}` : "";
+      };
+      $("nt-go").onclick = async () => {
+        $("nt-go").disabled = true;
+        try {
+          const r = await api("/api/tickets", {
+            method: "POST",
+            body: { mode: "custom", topic_id: $("nt-topic").value, order_id: $("nt-oid").value, message: $("nt-msg").value, attachments: atts },
+          });
+          haptic("ok");
+          toast(`✅ Заявка #${r.ticket_id || ""} создана!`);
+          closeModal();
+          if (state.tab === "tickets") renderTicketsTab(true);
+        } catch (e) { $("nt-go").disabled = false; toast(`⚠️ ${e.message}`); }
+      };
+    });
+  }
+
+  // ==================== TAB 5: PROFILE / FINANCE / REVIEWS / BOT ====================
+  async function renderMoreTab(force = false) {
+    setHeader("Профиль и бот", state.bootstrap ? state.bootstrap.username : "", `<button class="icon-btn" id="m-ref">🔄</button>`, false);
+    $("m-ref").onclick = () => renderMoreTab(true);
+
+    view.innerHTML = `
+      <div class="sticky-tools">
+        <div class="pills" style="padding-top:0">
+          <button class="pill ${state.moreSub === "overview" ? "active" : ""}" data-ms="overview">📊 Профиль</button>
+          <button class="pill ${state.moreSub === "finance" ? "active" : ""}" data-ms="finance">💳 Финансы</button>
+          <button class="pill ${state.moreSub === "reviews" ? "active" : ""}" data-ms="reviews">⭐ Отзывы</button>
+          <button class="pill ${state.moreSub === "bot" ? "active" : ""}" data-ms="bot">🤖 Бот и AI</button>
+        </div>
+      </div>
+      <div id="more-body"><div class="center-msg">Загружаю...</div></div>
+    `;
+    view.querySelectorAll("[data-ms]").forEach((b) => {
+      b.onclick = () => { state.moreSub = b.dataset.ms; renderMoreTab(false); };
+    });
+
+    if (state.moreSub === "overview") await drawProfileOverview(force);
+    else if (state.moreSub === "finance") await drawFinance(force);
+    else if (state.moreSub === "reviews") await drawReviews(force);
+    else await drawBotControl();
+  }
+
+  async function drawProfileOverview(force) {
+    const box = $("more-body");
+    try {
+      const p = await api(`/api/profile?refresh=${force ? 1 : 0}`);
+      state.profile = p;
+      const st = p.stats || {};
+      const day = st.day || {}; const wk = st.week || {}; const mo = st.month || {};
+      box.innerHTML = `
+        <div class="card">
+          <div style="display:flex;align-items:center;gap:12px">
+            <div class="avatar" style="width:52px;height:52px;font-size:20px">${esc((p.username || "FP").slice(0, 2).toUpperCase())}</div>
+            <div>
+              <div class="card-title" style="font-size:17px">${esc(p.username)}</div>
+              <div class="small muted">⭐ ${esc(p.rating || "—")} • ${esc(p.reviews_count || "")}</div>
+            </div>
+          </div>
+          <div class="cred-box" style="margin-top:10px">
+            <div class="cred-line"><span>Баланс ₽</span><b style="font-size:17px">${(p.balance?.rub || 0).toFixed(2)} ₽</b></div>
+            ${p.balance?.usd ? `<div class="cred-line"><span>USD</span><b>${p.balance.usd.toFixed(2)} $</b></div>` : ""}
+            ${p.balance?.eur ? `<div class="cred-line"><span>EUR</span><b>${p.balance.eur.toFixed(2)} €</b></div>` : ""}
+          </div>
+        </div>
+        <div class="stat-grid">
+          <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${Math.round(day.sum || 0)} ₽</div><div class="small muted">${day.sold || 0} продаж</div></div>
+          <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${Math.round(wk.sum || 0)} ₽</div><div class="small muted">${wk.sold || 0} продаж</div></div>
+          <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${Math.round(mo.sum || 0)} ₽</div><div class="small muted">${mo.sold || 0} продаж</div></div>
+          <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${st.unconfirmed || 0}</div><div class="small muted">в ожидании</div></div>
+        </div>
+        <div class="card">
+          <div class="card-title">🏆 Топ серверов (30 дн)</div>
+          ${(p.top_servers || []).length
+            ? p.top_servers.map((s) => `<div class="card-row"><span>${esc(s.server)}</span><b>${s.count} шт • ${Math.round(s.sum || 0)} ₽</b></div>`).join("")
+            : `<div class="small muted">Нет данных</div>`}
+        </div>
+      `;
+    } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+  }
+
+  async function drawFinance(force) {
+    const box = $("more-body");
+    try {
+      const f = await api(`/api/finance?refresh=${force ? 1 : 0}`);
+      box.innerHTML = `
+        <div class="card">
+          <div class="card-title">Баланс: ${(f.balance?.rub || 0).toFixed(2)} ₽</div>
+          <div class="small muted" style="margin-top:4px">История операций с FunPay (вывод выполняется на сайте из-за подтверждения по почте).</div>
+          <div class="row-actions"><a class="chip-btn" href="https://funpay.com/account/balance" target="_blank">🔗 Страница баланса на FunPay</a></div>
+        </div>
+        ${(f.transactions || []).map((t) => `
+          <div class="card" ${t.order_id ? `data-foid="${esc(t.order_id)}" style="cursor:pointer"` : ""}>
+            <div style="display:flex;justify-content:space-between">
+              <div class="card-title" style="font-size:14px">${esc(t.title)}</div>
+              <b style="color:${t.amount.includes("-") ? "var(--danger)" : "var(--success)"}">${esc(t.amount)}</b>
+            </div>
+            <div class="small muted">${esc(t.date)} • ${esc(t.status)}</div>
+          </div>`).join("") || `<div class="center-msg">Операций нет</div>`}
+      `;
+      box.querySelectorAll("[data-foid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.foid); });
+    } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+  }
+
+  async function drawReviews(force) {
+    const box = $("more-body");
+    try {
+      const p = state.profile && !force ? state.profile : await api(`/api/profile?refresh=${force ? 1 : 0}`);
+      state.profile = p;
+      box.innerHTML = (p.reviews || []).map((r) => `
+        <div class="card" ${r.order_id ? `data-roid="${esc(r.order_id)}" style="cursor:pointer"` : ""}>
+          <div style="display:flex;justify-content:space-between">
+            <b>${esc(r.author || "Покупатель")}</b>
+            <span style="color:#f5c542">${"★".repeat(r.stars)}${"☆".repeat(5 - r.stars)}</span>
+          </div>
+          <div class="small muted">${r.order_id ? `#${esc(r.order_id)} • ` : ""}${esc(r.date)} • ${esc(r.detail)}</div>
+          <div style="margin-top:6px">${esc(r.text || "(без текста)")}</div>
+          ${r.reply ? `<div class="cred-box small"><b>Твой ответ:</b> ${esc(r.reply)}</div>` : ""}
+        </div>`).join("") || `<div class="center-msg">Отзывов нет</div>`;
+      box.querySelectorAll("[data-roid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.roid); });
+    } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+  }
+
+  async function drawBotControl() {
+    const box = $("more-body");
+    try {
+      const [st, logs] = await Promise.all([api("/api/bot/status"), api("/api/bot/logs?lines=100")]);
+      const upMin = Math.floor((st.uptime_sec || 0) / 60);
+      box.innerHTML = `
+        <div class="card">
+          <div class="card-title">🤖 Управление ботом</div>
+          <div class="card-row"><span class="muted">Аптайм</span><b>${Math.floor(upMin / 60)} ч ${upMin % 60} м</b></div>
+          ${st.ram_mb ? `<div class="card-row"><span class="muted">Память (Kerit)</span><b>${st.ram_mb} / 256 МБ</b></div>` : ""}
+          <div class="switch-row">
+            <span><b>AI-автоответчик</b></span>
+            <input id="sw-ai" type="checkbox" ${st.ai_enabled ? "checked" : ""} />
+          </div>
+          <div class="switch-row">
+            <span><b>Автоудаление пустых лотов</b></span>
+            <input id="sw-purge" type="checkbox" ${st.purge_enabled ? "checked" : ""} />
+          </div>
+          <div class="row-actions">
+            <button class="chip-btn" id="btn-purge-now">🧹 Удалить пустые сейчас</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🧪 Тест ответа ИИ</div>
+          <div class="field"><input id="ai-test-in" type="text" placeholder="Фраза покупателя (напр: я купил где пароль)" /></div>
+          <div class="switch-row" style="padding:2px 0 8px"><span class="small muted">Симулировать наличие заказа</span><input id="ai-test-ord" type="checkbox" /></div>
+          <button class="btn secondary" id="btn-ai-test">Проверить ответ</button>
+          <div id="ai-test-out" class="small" style="margin-top:8px"></div>
+        </div>
+
+        ${(st.ai_chats || []).length ? `
+          <div class="card">
+            <div class="card-title">Активные паузы / эскалации AI</div>
+            ${st.ai_chats.map((c) => `
+              <div class="card-row">
+                <div><b>${esc(c.name)}</b><div class="small muted">${c.escalated ? "🆘 эскалация " : ""}${c.paused_sec ? `пауза ${Math.ceil(c.paused_sec / 60)}м ` : ""}${c.muted_sec ? `мут ${Math.ceil(c.muted_sec / 60)}м` : ""}</div></div>
+                <button class="chip-btn" data-reset-ai="${c.chat_id}">Сбросить</button>
+              </div>`).join("")}
+          </div>` : ""}
+
+        ${(st.bans || []).length ? `
+          <div class="card">
+            <div class="card-title">🚫 Бан-лист (${st.bans.length})</div>
+            ${st.bans.map((b) => `
+              <div class="card-row"><span>${esc(b.name)}</span><button class="chip-btn" data-unban="${b.chat_id}">Разбанить</button></div>`).join("")}
+          </div>` : ""}
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <div class="card-title" style="margin:0">📜 Логи (bot.log)</div>
+            <button class="chip-btn" id="btn-log-ref">🔄</button>
+          </div>
+          <div class="log-box" id="log-box">${esc((logs.lines || []).join("\n"))}</div>
+        </div>
+      `;
+      $("log-box").scrollTop = $("log-box").scrollHeight;
+      $("sw-ai").onchange = async (e) => {
+        try { await api("/api/bot/ai-toggle", { method: "POST", body: { enabled: e.target.checked } }); haptic("ok"); toast(e.target.checked ? "🤖 AI включён" : "AI выключен"); }
+        catch (err) { toast(`⚠️ ${err.message}`); }
+      };
+      $("sw-purge").onchange = async (e) => {
+        try { await api("/api/bot/purge-toggle", { method: "POST", body: { enabled: e.target.checked } }); haptic("ok"); toast(e.target.checked ? "🧹 Автоочистка вкл" : "Автоочистка выкл"); }
+        catch (err) { toast(`⚠️ ${err.message}`); }
+      };
+      $("btn-purge-now").onclick = async () => {
+        toast("⏳ Проверяю пустые лоты...");
+        try { const r = await api("/api/bot/purge-empty", { method: "POST" }); haptic("ok"); toast(`🧹 Удалено: ${(r.result || []).length}`); }
+        catch (err) { toast(`⚠️ ${err.message}`); }
+      };
+      $("btn-ai-test").onclick = async () => {
+        const q = $("ai-test-in").value.trim();
+        if (!q) return;
+        $("ai-test-out").textContent = "⏳ Генерирую...";
+        try {
+          const r = await api("/api/bot/ai-test", { method: "POST", body: { text: q, has_order: $("ai-test-ord").checked } });
+          $("ai-test-out").innerHTML = `<div class="cred-box"><div class="small muted">${esc(r.source)} (${esc(r.reason)})${r.escalated ? " • 🆘 зовёт продавца" : ""}</div><div style="margin-top:4px">${esc(r.reply)}</div></div>`;
+        } catch (err) { $("ai-test-out").textContent = `⚠️ ${err.message}`; }
+      };
+      box.querySelectorAll("[data-reset-ai]").forEach((b) => {
+        b.onclick = async () => {
+          await api(`/api/chats/${b.dataset.resetAi}/ai`, { method: "POST", body: { action: "reset" } });
+          toast("✅ Сброшено"); drawBotControl();
+        };
+      });
+      box.querySelectorAll("[data-unban]").forEach((b) => {
+        b.onclick = async () => {
+          await api(`/api/chats/${b.dataset.unban}/ban`, { method: "POST", body: { banned: false } });
+          toast("✅ Разбанен"); drawBotControl();
+        };
+      });
+      $("btn-log-ref").onclick = () => drawBotControl();
+    } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+  }
+
+  function renderTab(tab, force) {
+    if (tab === "chats") renderChatsTab(force);
+    else if (tab === "orders") renderOrdersTab(force);
+    else if (tab === "lots") renderLotsTab(force);
+    else if (tab === "tickets") renderTicketsTab(force);
+    else renderMoreTab(force);
+  }
+
+  // ==================== BOOT & DEEP LINKS ====================
+  async function init() {
+    try {
+      state.bootstrap = await api("/api/bootstrap");
+    } catch (e) {
+      toast(`⚠️ ${e.message}`, 4000);
+    }
+    const sp = new URLSearchParams(window.location.search);
+    const tab = sp.get("tab");
+    if (tab === "chat" && sp.get("chat_id")) {
+      switchTab("chats");
+      openChat(Number(sp.get("chat_id")), sp.get("name") || "");
+    } else if (tab === "order" && sp.get("order_id")) {
+      switchTab("orders");
+      openOrderDetail(sp.get("order_id"));
+    } else if (tab === "ticket" && sp.get("ticket_id")) {
+      switchTab("tickets");
+      openTicketDetail(Number(sp.get("ticket_id")));
+    } else {
+      switchTab("chats");
+    }
+  }
+
+  init();
+})();

@@ -1,0 +1,1857 @@
+# -*- coding: utf-8 -*-
+"""
+Сверхлёгкий встроенный HTTP/TLS API-сервер для Telegram Mini App (FunPay).
+
+Работает в том же asyncio-цикле, что и bot.py (0 лишних pip-зависимостей,
+~3-5 МБ RAM), напрямую использует живую сессию FunPay (acc) и кэши бота.
+Доступ строго только для владельца (TG_USER_ID): двойная проверка
+X-Proxy-Secret + криптографическая подпись Telegram WebApp initData (HMAC-SHA256).
+"""
+
+import asyncio
+import base64
+import datetime
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+import re
+import ssl
+import time
+import urllib.parse
+from typing import Any
+
+from bs4 import BeautifulSoup
+
+log = logging.getLogger("funpay-webapp")
+
+MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB hard cap (protects 256 MB Kerit RAM)
+INIT_DATA_MAX_AGE = 86400         # 24 hours
+
+
+# ---------------------------------------------------------------------------- #
+#                          Аутентификация и безопасность                       #
+# ---------------------------------------------------------------------------- #
+
+def verify_proxy_secret(headers: dict[str, str], expected_secret: str) -> bool:
+    if not expected_secret:
+        return False
+    got = headers.get("x-proxy-secret", "")
+    return bool(got) and hmac.compare_digest(got, expected_secret)
+
+
+def verify_telegram_init_data(
+    init_data: str,
+    bot_token: str,
+    allowed_user_id: int,
+    max_age: int = INIT_DATA_MAX_AGE,
+    now_ts: float | None = None,
+) -> tuple[bool, dict | None, str]:
+    """Проверяет подпись Telegram WebApp initData по официальному алгоритму HMAC-SHA256."""
+    if not init_data or not bot_token or not allowed_user_id:
+        return False, None, "missing_auth"
+    try:
+        pairs = urllib.parse.parse_qsl(init_data, keep_blank_values=True)
+    except Exception:
+        return False, None, "malformed_init_data"
+    data = dict(pairs)
+    got_hash = data.pop("hash", "")
+    if not got_hash:
+        return False, None, "missing_hash"
+
+    check_string = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    expected_hash = hmac.new(secret_key, check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(got_hash.lower(), expected_hash.lower()):
+        return False, None, "bad_signature"
+
+    now = time.time() if now_ts is None else now_ts
+    try:
+        auth_date = int(data.get("auth_date", "0"))
+    except ValueError:
+        return False, None, "bad_auth_date"
+    if auth_date <= 0 or (now - auth_date) > max_age or (auth_date - now) > 300:
+        return False, None, "expired_init_data"
+
+    try:
+        user = json.loads(data.get("user", "{}"))
+    except Exception:
+        return False, None, "bad_user_json"
+    if int(user.get("id") or 0) != int(allowed_user_id):
+        return False, user, "forbidden_user"
+
+    return True, user, "ok"
+
+
+# ---------------------------------------------------------------------------- #
+#                       Парсеры HTML FunPay & Support                          #
+# ---------------------------------------------------------------------------- #
+
+def parse_purchases_html(html_text: str) -> list[dict]:
+    """Парсит https://funpay.com/orders/ (покупки владельца)."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    out = []
+    for a in soup.select("a.tc-item"):
+        href = a.get("href") or ""
+        m_id = re.search(r"/orders/([A-Z0-9]+)/?", href, re.I)
+        oid = m_id.group(1).upper() if m_id else ""
+        if not oid:
+            continue
+        cls = " ".join(a.get("class") or [])
+        state = "closed"
+        if "info" in cls:
+            state = "paid"
+        elif "warning" in cls:
+            state = "refunded"
+        dt_el = a.select_one(".tc-date-time")
+        desc_el = a.select_one(".order-desc div") or a.select_one(".tc-desc")
+        sub_el = a.select_one(".order-desc .text-muted")
+        user_el = a.select_one(".media-user-name")
+        status_el = a.select_one(".tc-status")
+        price_el = a.select_one(".tc-price")
+        out.append({
+            "id": oid,
+            "date": dt_el.get_text(" ", strip=True) if dt_el else "",
+            "description": desc_el.get_text(" ", strip=True) if desc_el else "",
+            "subcategory": sub_el.get_text(" ", strip=True) if sub_el else "",
+            "seller": user_el.get_text(" ", strip=True) if user_el else "",
+            "status_text": status_el.get_text(" ", strip=True) if status_el else "",
+            "state": state,
+            "price": price_el.get_text(" ", strip=True) if price_el else "",
+        })
+    return out
+
+
+def parse_finance_html(html_text: str) -> list[dict]:
+    """Парсит https://funpay.com/account/balance (история операций)."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    out = []
+    for it in soup.select(".tc-item"):
+        dt_el = it.select_one(".tc-date-time")
+        left_el = it.select_one(".tc-date-left")
+        desc_el = it.select_one(".tc-desc")
+        status_el = it.select_one(".tc-status")
+        price_el = it.select_one(".tc-price")
+        cls = " ".join(it.get("class") or [])
+        title = desc_el.get_text(" ", strip=True) if desc_el else ""
+        oid_m = re.search(r"#([A-Z0-9]{5,})", title)
+        out.append({
+            "date": dt_el.get_text(" ", strip=True) if dt_el else "",
+            "ago": left_el.get_text(" ", strip=True) if left_el else "",
+            "title": title,
+            "order_id": oid_m.group(1) if oid_m else "",
+            "status": status_el.get_text(" ", strip=True) if status_el else "",
+            "amount": price_el.get_text(" ", strip=True) if price_el else "",
+            "kind": "pending" if "transaction-status-waiting" in cls else "done",
+        })
+    return out
+
+
+def parse_profile_reviews_html(html_text: str) -> dict:
+    """Парсит /users/<id>/ — рейтинг, кол-во отзывов и список последних отзывов."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    rating_el = soup.select_one(".big")
+    cnt_el = soup.select_one(".rating-full-count")
+    reviews = []
+    for it in soup.select(".review-item")[:30]:
+        head = it.select_one(".review-item-user") or it
+        buyer_el = it.select_one(".review-item-order a, .media-user-name")
+        order_el = it.select_one(".review-item-order a[href*='/orders/']")
+        date_el = it.select_one(".review-item-date")
+        detail_el = it.select_one(".review-item-detail")
+        text_el = it.select_one(".review-item-text")
+        answer_el = it.select_one(".review-item-answer-text")
+        stars = 5
+        r_div = it.find(class_=re.compile(r"^rating[1-5]$"))
+        if r_div:
+            for c in (r_div.get("class") or []):
+                m = re.match(r"^rating([1-5])$", c)
+                if m:
+                    stars = int(m.group(1))
+                    break
+        oid = ""
+        if order_el:
+            mo = re.search(r"/orders/([A-Z0-9]+)", order_el.get("href", ""), re.I)
+            if mo:
+                oid = mo.group(1).upper()
+        if not oid:
+            mo = re.search(r"#([A-Z0-9]{5,})", it.get_text(" ", strip=True))
+            if mo:
+                oid = mo.group(1).upper()
+        # имя покупателя
+        author = ""
+        user_link = it.select_one(".review-item-user a, .review-item-user .media-user-name")
+        if user_link:
+            author = user_link.get_text(" ", strip=True)
+        elif buyer_el:
+            author = buyer_el.get_text(" ", strip=True)
+        reviews.append({
+            "order_id": oid,
+            "author": author,
+            "date": date_el.get_text(" ", strip=True) if date_el else "",
+            "detail": detail_el.get_text(" ", strip=True) if detail_el else "",
+            "stars": stars,
+            "text": text_el.get_text(" ", strip=True) if text_el else "",
+            "reply": answer_el.get_text(" ", strip=True) if answer_el else "",
+        })
+    return {
+        "rating": rating_el.get_text(" ", strip=True) if rating_el else "",
+        "reviews_count": cnt_el.get_text(" ", strip=True) if cnt_el else str(len(reviews)),
+        "reviews": reviews,
+    }
+
+
+def parse_tickets_list_html(html_text: str) -> list[dict]:
+    """Парсит https://support.funpay.com/tickets."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    tickets = []
+    seen = set()
+    for a in soup.select('a[href^="/tickets/"]'):
+        href = a.get("href", "")
+        m = re.match(r"^/tickets/(\d+)$", href)
+        if not m:
+            continue
+        tid = int(m.group(1))
+        if tid in seen:
+            continue
+        seen.add(tid)
+        # Ищем ближайший контейнер строки заявки
+        card = a.find_parent(class_=re.compile(r"ticket|row|card|item|list-group")) or a.parent
+        raw = card.get_text(" | ", strip=True) if card else a.get_text(" ", strip=True)
+        # Вытаскиваем статус и дату из текста карточки
+        status = ""
+        for st_word in ("В ожидании", "Открыта", "Открыт", "Решена", "Решён", "Закрыта", "Закрыт", "Новая", "Новый"):
+            if st_word.lower() in raw.lower():
+                status = st_word
+                break
+        # Тема обычно последний значимый сегмент
+        parts = [p.strip() for p in raw.split("|") if p.strip() and p.strip() != "-"]
+        subject = ""
+        updated = ""
+        for p in parts:
+            if f"#{tid}" in p:
+                continue
+            if status and p.lower() == status.lower():
+                continue
+            if not updated and re.search(r"(?:назад|сегодня|вчера|\d{2}:\d{2}|\d{2}\.\d{2})", p, re.I):
+                updated = p
+            elif not subject:
+                subject = p
+        tickets.append({
+            "id": tid,
+            "title": f"Заявка #{tid}",
+            "subject": subject or "Обращение в поддержку",
+            "status": status or "Открыта",
+            "updated": updated,
+        })
+    return tickets
+
+
+def parse_ticket_detail_html(ticket_id: int, html_text: str) -> dict:
+    """Парсит https://support.funpay.com/tickets/<id>."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    title_el = soup.select_one("h1, h2, .ticket-subject, .page-header")
+    title = title_el.get_text(" ", strip=True) if title_el else f"Заявка #{ticket_id}"
+
+    # Поля тикета (статус, номер заказа, тема)
+    meta = {}
+    body_txt = " ".join(soup.body.get_text(" ", strip=True).split()) if soup.body else ""
+    for st_word in ("В ожидании", "Открыта", "Открыт", "Решена", "Решён", "Закрыта", "Закрыт"):
+        if f"Статус {st_word}" in body_txt:
+            meta["status"] = st_word
+            break
+    oids = sorted(set(re.findall(r"#?((?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,10})\b", body_txt)))
+    if oids:
+        meta["orders"] = oids[:10]
+
+    comments = []
+    for c in soup.select(".ticket-comment"):
+        auth_el = c.select_one(".comment-author")
+        # В .comment-author часто имя + дата
+        auth_txt = auth_el.get_text(" ", strip=True) if auth_el else ""
+        # Убираем дубли заголовков и достаём тело
+        body_el = c.select_one(".comment-body, .comment-text, .comment-content")
+        if body_el:
+            msg_txt = body_el.get_text("\n", strip=True)
+        else:
+            clone_txt = c.get_text("\n", strip=True)
+            if auth_txt and clone_txt.startswith(auth_txt):
+                clone_txt = clone_txt[len(auth_txt):].strip()
+            msg_txt = clone_txt
+        imgs = []
+        for img in c.select("a[href*='/attachment/'], img"):
+            u = img.get("href") or img.get("src") or ""
+            if not u or "avatar" in u or u.startswith("data:"):
+                continue
+            if u.startswith("/"):
+                u = "https://support.funpay.com" + u
+            if u not in imgs:
+                imgs.append(u)
+        comments.append({
+            "author": auth_txt,
+            "text": msg_txt,
+            "attachments": imgs,
+        })
+
+    can_reply = bool(soup.select_one('textarea[name="add_comment[comment][body_html]"]'))
+    return {
+        "id": ticket_id,
+        "title": title,
+        "status": meta.get("status", ""),
+        "orders": meta.get("orders", []),
+        "can_reply": can_reply,
+        "comments": comments,
+    }
+
+
+def parse_offer_form_html(html_text: str, node_id: int, offer_id: int) -> dict:
+    """Разбирает реальную HTML-форму FunPay lots/offerEdit в удобную JSON-схему."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    form = soup.select_one("form.form-offer-editor") or soup.select_one("form")
+    if not form:
+        raise RuntimeError("Форма редактирования лота не найдена (возможно, устарела сессия)")
+
+    fields = []
+    raw_hidden = {}
+    summary_ru = ""
+    summary_en = ""
+    desc_ru = ""
+    desc_en = ""
+    price = ""
+    amount = ""
+    active = True
+    auto_delivery = False
+    secrets = ""
+
+    for el in form.select("input, textarea, select"):
+        name = el.get("name")
+        if not name:
+            continue
+        tag = el.name
+        itype = (el.get("type") or "").lower()
+        if tag == "input" and itype == "hidden":
+            raw_hidden[name] = el.get("value") or ""
+            continue
+        if name == "fields[summary][ru]":
+            summary_ru = el.get("value") or ""
+            continue
+        if name == "fields[summary][en]":
+            summary_en = el.get("value") or ""
+            continue
+        if name == "fields[desc][ru]":
+            desc_ru = el.get_text() or ""
+            continue
+        if name == "fields[desc][en]":
+            desc_en = el.get_text() or ""
+            continue
+        if name == "price":
+            price = el.get("value") or ""
+            continue
+        if name == "amount":
+            amount = el.get("value") or ""
+            continue
+        if name == "active":
+            active = el.has_attr("checked")
+            continue
+        if name == "auto_delivery":
+            auto_delivery = el.has_attr("checked")
+            continue
+        if name == "secrets":
+            secrets = el.get_text() or ""
+            continue
+        if name in ("deleted", "location", "csrf_token", "form_created_at", "node_id", "offer_id"):
+            continue
+
+        # Ищем человекочитаемый label
+        grp = el.find_parent(class_=re.compile(r"form-group"))
+        lbl_el = grp.select_one("label") if grp else None
+        label = lbl_el.get_text(" ", strip=True) if lbl_el else name
+
+        if tag == "select":
+            options = []
+            selected = ""
+            for opt in el.select("option"):
+                val = opt.get("value") or ""
+                txt = opt.get_text(" ", strip=True)
+                if opt.has_attr("selected"):
+                    selected = val
+                options.append({"value": val, "label": txt})
+            fields.append({
+                "name": name, "label": label, "kind": "select",
+                "value": selected, "options": options,
+            })
+        elif tag == "textarea":
+            fields.append({
+                "name": name, "label": label, "kind": "textarea",
+                "value": el.get_text() or "",
+            })
+        elif itype == "checkbox":
+            fields.append({
+                "name": name, "label": label, "kind": "checkbox",
+                "value": bool(el.has_attr("checked")),
+            })
+        else:
+            fields.append({
+                "name": name, "label": label, "kind": "text",
+                "value": el.get("value") or "",
+            })
+
+    return {
+        "node_id": int(raw_hidden.get("node_id") or node_id or 0),
+        "offer_id": int(raw_hidden.get("offer_id") or offer_id or 0),
+        "summary_ru": summary_ru,
+        "summary_en": summary_en,
+        "desc_ru": desc_ru,
+        "desc_en": desc_en,
+        "price": price,
+        "amount": amount,
+        "active": active,
+        "auto_delivery": auto_delivery,
+        "secrets": secrets,
+        "fields": fields,
+    }
+
+
+def parse_trade_node_offers(html_text: str, node_id: int) -> tuple[str, list[dict]]:
+    """Парсит https://funpay.com/lots/<node_id>/trade — ВСЕ лоты (активные, выключенные, пустые)."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    h1 = soup.select_one("h1")
+    node_title = h1.get_text(" ", strip=True) if h1 else f"Раздел #{node_id}"
+    offers = []
+    for a in soup.select('a.tc-item[href*="offer="]'):
+        href = a.get("href", "")
+        m = re.search(r"offer=(\d+)", href)
+        if not m:
+            continue
+        oid = int(m.group(1))
+        cls = " ".join(a.get("class") or [])
+        inactive = "warning" in cls
+        srv_el = a.select_one(".tc-server")
+        desc_el = a.select_one(".tc-desc-text") or a.select_one(".tc-desc")
+        amt_el = a.select_one(".tc-amount")
+        pr_el = a.select_one(".tc-price")
+        amt_txt = amt_el.get_text(" ", strip=True) if amt_el else ""
+        is_empty = bool(re.match(r"^0(?:\s*шт\.?)?$", amt_txt))
+        offers.append({
+            "id": oid,
+            "node_id": node_id,
+            "node_title": node_title,
+            "server": srv_el.get_text(" ", strip=True) if srv_el else "",
+            "title": desc_el.get_text(" ", strip=True) if desc_el else f"Лот #{oid}",
+            "amount": amt_txt,
+            "is_empty": is_empty,
+            "active": not inactive,
+            "price": pr_el.get_text(" ", strip=True) if pr_el else "",
+            "price_num": _extract_float(pr_el.get_text(" ", strip=True) if pr_el else ""),
+        })
+    return node_title, offers
+
+
+def _extract_float(txt: str) -> float | None:
+    m = re.search(r"(\d+(?:[.,]\d+)?)", (txt or "").replace(" ", ""))
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", "."))
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------- #
+#                           Основной сервер Mini App                           #
+# ---------------------------------------------------------------------------- #
+
+class MiniAppServer:
+    """Лёгкий asyncio HTTP/TLS сервер для Mini App API поверх контекста bot.py."""
+
+    def __init__(self, ctx: dict[str, Any]):
+        self.ctx = ctx
+        self._cache: dict[str, tuple[float, Any]] = {}
+        self._inflight: dict[str, asyncio.Future] = {}
+        self._jobs: dict[str, dict] = {}
+        self._server: asyncio.AbstractServer | None = None
+        self._started_at = time.time()
+
+    def _cget(self, key: str, default=None):
+        val = self.ctx.get(key, default)
+        return val() if callable(val) and key.startswith("_get_") else val
+
+    async def _cached(self, key: str, ttl: float, loader, force: bool = False):
+        now = time.time()
+        if not force and key in self._cache:
+            ts, val = self._cache[key]
+            if now - ts < ttl:
+                return val
+        if key in self._inflight and not self._inflight[key].done():
+            return await self._inflight[key]
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._inflight[key] = fut
+        try:
+            val = await loader()
+            self._cache[key] = (time.time(), val)
+            if not fut.done():
+                fut.set_result(val)
+            return val
+        except Exception as e:
+            if not fut.done():
+                fut.set_exception(e)
+            raise
+        finally:
+            if self._inflight.get(key) is fut:
+                self._inflight.pop(key, None)
+
+    def _invalidate(self, *prefixes: str):
+        for k in list(self._cache):
+            if any(k.startswith(p) for p in prefixes):
+                self._cache.pop(k, None)
+
+    # ---- HTTP protocol handler ----
+
+    async def start(
+        self,
+        host: str = "0.0.0.0",
+        port: int = 20348,
+        tls_cert: str = "",
+        tls_key: str = "",
+    ):
+        ssl_ctx = None
+        if tls_cert and tls_key and os.path.isfile(tls_cert) and os.path.isfile(tls_key):
+            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ssl_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+        self._server = await asyncio.start_server(
+            self._handle_conn, host=host, port=port, ssl=ssl_ctx, limit=65536
+        )
+        proto = "HTTPS (TLS)" if ssl_ctx else "HTTP"
+        log.info("MiniApp API запущен: %s на %s:%s", proto, host, port)
+        return self._server
+
+    async def stop(self):
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _send_json(self, writer: asyncio.StreamWriter, status: int, payload: Any):
+        reason = {
+            200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized",
+            403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+            413: "Payload Too Large", 500: "Internal Server Error", 502: "Bad Gateway",
+        }.get(status, "OK")
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        head = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Cache-Control: no-store\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head + body)
+        await writer.drain()
+
+    async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            raw_line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+            if not raw_line:
+                return
+            req_line = raw_line.decode("latin-1", "replace").strip()
+            parts = req_line.split(" ")
+            if len(parts) < 2:
+                await self._send_json(writer, 400, {"ok": False, "error": "Malformed request"})
+                return
+            method = parts[0].upper()
+            raw_target = parts[1]
+
+            headers: dict[str, str] = {}
+            for _ in range(100):
+                hl = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                if hl in (b"\r\n", b"\n", b""):
+                    break
+                if b":" in hl:
+                    k, v = hl.decode("latin-1", "replace").split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            content_len = 0
+            if "content-length" in headers:
+                try:
+                    content_len = int(headers["content-length"])
+                except ValueError:
+                    await self._send_json(writer, 400, {"ok": False, "error": "Invalid Content-Length"})
+                    return
+                if content_len < 0 or content_len > MAX_BODY_BYTES:
+                    await self._send_json(writer, 413, {"ok": False, "error": "Payload exceeds 5 MB limit"})
+                    return
+
+            body_bytes = b""
+            if content_len > 0:
+                body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=30.0)
+
+            parsed = urllib.parse.urlsplit(raw_target)
+            path = parsed.path
+            qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+
+            status, resp = await self.dispatch(method, path, qs, headers, body_bytes)
+            await self._send_json(writer, status, resp)
+        except asyncio.TimeoutError:
+            try:
+                await self._send_json(writer, 408, {"ok": False, "error": "Request timeout", "retryable": True})
+            except Exception:
+                pass
+        except Exception as e:
+            log.exception("MiniApp HTTP handler error: %s", e)
+            try:
+                await self._send_json(writer, 500, {"ok": False, "error": str(e), "retryable": True})
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    # ---- Router + Auth ----
+
+    async def dispatch(
+        self,
+        method: str,
+        path: str,
+        qs: dict[str, str],
+        headers: dict[str, str],
+        body_bytes: bytes,
+    ) -> tuple[int, dict]:
+        expected_secret = str(self.ctx.get("WEBAPP_PROXY_SECRET", "") or "")
+        if not verify_proxy_secret(headers, expected_secret):
+            return 403, {"ok": False, "error": "Forbidden"}
+
+        if method == "GET" and path == "/health":
+            acc = self._acc()
+            return 200, {
+                "ok": True,
+                "uptime": int(time.time() - self._started_at),
+                "funpay_user": getattr(acc, "username", None) if acc else None,
+            }
+
+        ok_auth, _user, auth_reason = verify_telegram_init_data(
+            headers.get("x-telegram-init-data", ""),
+            str(self.ctx.get("BOT_TOKEN", "") or ""),
+            int(self.ctx.get("TG_USER_ID", 0) or 0),
+        )
+        if not ok_auth:
+            code = 403 if auth_reason == "forbidden_user" else 401
+            return code, {"ok": False, "error": f"Auth failed: {auth_reason}"}
+
+        body: dict = {}
+        if body_bytes:
+            try:
+                body = json.loads(body_bytes.decode("utf-8"))
+                if not isinstance(body, dict):
+                    return 400, {"ok": False, "error": "JSON body must be object"}
+            except Exception:
+                return 400, {"ok": False, "error": "Invalid JSON body"}
+
+        try:
+            return await self._route(method, path, qs, body)
+        except Exception as e:
+            err_s = str(e)
+            retryable = any(w in err_s.lower() for w in ("ssl", "eof", "timeout", "connection", "502", "503", "429"))
+            log.warning("MiniApp API %s %s error: %s", method, path, err_s)
+            return 502 if retryable else 400, {"ok": False, "error": err_s, "retryable": retryable}
+
+    def _acc(self):
+        fn = self.ctx.get("get_acc")
+        return fn() if callable(fn) else self.ctx.get("acc")
+
+    async def _route(self, method: str, path: str, qs: dict[str, str], body: dict) -> tuple[int, dict]:
+        force = qs.get("refresh") in ("1", "true")
+
+        # 1. Bootstrap
+        if method == "GET" and path == "/api/bootstrap":
+            return 200, {"ok": True, "data": await self._api_bootstrap(force)}
+
+        # 2. Chats
+        if method == "GET" and path == "/api/chats":
+            return 200, {"ok": True, "data": await self._api_chats(qs.get("q", ""), qs.get("filter", "all"), force)}
+
+        m = re.match(r"^/api/chats/(\d+)/messages$", path)
+        if m:
+            cid = int(m.group(1))
+            if method == "GET":
+                after_id = int(qs.get("after_id", "0") or 0)
+                return 200, {"ok": True, "data": await self._api_chat_messages(cid, after_id)}
+            if method == "POST":
+                return 200, {"ok": True, "data": await self._api_chat_send(cid, str(body.get("text") or ""))}
+
+        m = re.match(r"^/api/chats/(\d+)/image$", path)
+        if m and method == "POST":
+            cid = int(m.group(1))
+            return 200, {"ok": True, "data": await self._api_chat_send_image(cid, body)}
+
+        m = re.match(r"^/api/chats/(\d+)/orders$", path)
+        if m and method == "GET":
+            cid = int(m.group(1))
+            return 200, {"ok": True, "data": await self._api_chat_orders(cid, qs.get("buyer", ""), force)}
+
+        m = re.match(r"^/api/chats/(\d+)/ai$", path)
+        if m and method == "POST":
+            cid = int(m.group(1))
+            return 200, {"ok": True, "data": await self._api_chat_ai_action(cid, str(body.get("action") or ""))}
+
+        m = re.match(r"^/api/chats/(\d+)/ban$", path)
+        if m and method == "POST":
+            cid = int(m.group(1))
+            return 200, {"ok": True, "data": await self._api_chat_ban(cid, bool(body.get("banned")), str(body.get("name") or ""))}
+
+        # 3. Orders
+        if method == "GET" and path == "/api/orders":
+            return 200, {"ok": True, "data": await self._api_orders(
+                qs.get("type", "sales"), qs.get("state", ""), qs.get("q", ""), qs.get("start_from", ""), force
+            )}
+
+        m = re.match(r"^/api/orders/([A-Za-z0-9]+)$", path)
+        if m and method == "GET":
+            return 200, {"ok": True, "data": await self._api_order_detail(m.group(1).upper())}
+
+        m = re.match(r"^/api/orders/([A-Za-z0-9]+)/refund$", path)
+        if m and method == "POST":
+            if not body.get("confirm"):
+                return 400, {"ok": False, "error": "Требуется подтверждение возврата (confirm=true)"}
+            return 200, {"ok": True, "data": await self._api_order_refund(m.group(1).upper())}
+
+        m = re.match(r"^/api/orders/([A-Za-z0-9]+)/review$", path)
+        if m:
+            oid = m.group(1).upper()
+            if method == "POST":
+                return 200, {"ok": True, "data": await self._api_order_review(oid, str(body.get("text") or ""), body.get("rating"))}
+            if method == "DELETE":
+                return 200, {"ok": True, "data": await self._api_order_review_delete(oid)}
+
+        # 4. Lots
+        if method == "GET" and path == "/api/lots":
+            return 200, {"ok": True, "data": await self._api_lots(qs.get("q", ""), qs.get("state", "all"), qs.get("node", ""), force)}
+
+        if method == "GET" and path == "/api/lots/form":
+            node_id = int(qs.get("node", "0") or 0)
+            offer_id = int(qs.get("offer", "0") or 0)
+            return 200, {"ok": True, "data": await self._api_lot_form(node_id, offer_id)}
+
+        if method == "POST" and path == "/api/lots/save":
+            return 200, {"ok": True, "data": await self._api_lot_save(body)}
+
+        if method == "POST" and path == "/api/lots/raise":
+            return 200, {"ok": True, "data": await self._api_lots_raise()}
+
+        if method == "POST" and path == "/api/lots/bulk-price":
+            return 200, {"ok": True, "data": await self._api_lots_bulk_price(body)}
+
+        m = re.match(r"^/api/jobs/([a-zA-Z0-9_-]+)$", path)
+        if m and method == "GET":
+            job = self._jobs.get(m.group(1))
+            if not job:
+                return 404, {"ok": False, "error": "Задача не найдена"}
+            return 200, {"ok": True, "data": job}
+
+        # 5. Support tickets
+        if method == "GET" and path == "/api/tickets":
+            return 200, {"ok": True, "data": await self._api_tickets_list(force)}
+
+        if method == "POST" and path == "/api/tickets":
+            return 200, {"ok": True, "data": await self._api_ticket_create(body)}
+
+        m = re.match(r"^/api/tickets/(\d+)$", path)
+        if m and method == "GET":
+            return 200, {"ok": True, "data": await self._api_ticket_detail(int(m.group(1)))}
+
+        m = re.match(r"^/api/tickets/(\d+)/reply$", path)
+        if m and method == "POST":
+            return 200, {"ok": True, "data": await self._api_ticket_reply(int(m.group(1)), body)}
+
+        # 6. Profile, Finance & Bot Controls
+        if method == "GET" and path == "/api/profile":
+            return 200, {"ok": True, "data": await self._api_profile(force)}
+
+        if method == "GET" and path == "/api/finance":
+            return 200, {"ok": True, "data": await self._api_finance(force)}
+
+        if method == "GET" and path == "/api/bot/status":
+            return 200, {"ok": True, "data": await self._api_bot_status()}
+
+        if method == "POST" and path == "/api/bot/ai-toggle":
+            return 200, {"ok": True, "data": await self._api_bot_ai_toggle(body.get("enabled"))}
+
+        if method == "POST" and path == "/api/bot/ai-test":
+            return 200, {"ok": True, "data": await self._api_bot_ai_test(str(body.get("text") or ""), bool(body.get("has_order")))}
+
+        if method == "POST" and path == "/api/bot/purge-toggle":
+            return 200, {"ok": True, "data": await self._api_bot_purge_toggle(body.get("enabled"))}
+
+        if method == "POST" and path == "/api/bot/purge-empty":
+            return 200, {"ok": True, "data": await self._api_bot_purge_empty()}
+
+        if method == "GET" and path == "/api/bot/logs":
+            lines = max(20, min(300, int(qs.get("lines", "120") or 120)))
+            return 200, {"ok": True, "data": await self._api_bot_logs(lines)}
+
+        return 404, {"ok": False, "error": f"Unknown route: {method} {path}"}
+
+    # ------------------------------------------------------------------------ #
+    #                            Обработчики API                               #
+    # ------------------------------------------------------------------------ #
+
+    async def _api_bootstrap(self, force: bool = False) -> dict:
+        acc = self._acc()
+        bal = await self._cached("balance", 30.0, self._load_balance, force=force)
+        get_llm = self.ctx.get("get_llm_enabled", lambda: False)
+        presets = list(self.ctx.get("PRESETS", []))
+        return {
+            "username": getattr(acc, "username", "") if acc else "",
+            "user_id": getattr(acc, "id", 0) if acc else 0,
+            "balance": bal,
+            "ai_enabled": bool(get_llm()),
+            "presets": presets,
+            "server_time": int(time.time()),
+        }
+
+    async def _load_balance(self) -> dict:
+        acc = self._acc()
+        if not acc:
+            return {"rub": 0.0, "usd": 0.0, "eur": 0.0}
+        fn = self.ctx.get("_get_balance_safe")
+        if callable(fn):
+            b = await asyncio.to_thread(fn)
+            if isinstance(b, (int, float)):
+                return {"rub": float(b), "usd": 0.0, "eur": 0.0}
+        try:
+            bobj = await asyncio.to_thread(acc.get_balance)
+            return {
+                "rub": float(getattr(bobj, "total_rub", 0) or 0),
+                "usd": float(getattr(bobj, "total_usd", 0) or 0),
+                "eur": float(getattr(bobj, "total_eur", 0) or 0),
+                "avail_rub": float(getattr(bobj, "available_rub", 0) or 0),
+            }
+        except Exception:
+            return {"rub": 0.0, "usd": 0.0, "eur": 0.0}
+
+    # ---- Chats ----
+
+    async def _api_chats(self, query: str, flt: str, force: bool) -> dict:
+        raw_chats = await self._cached("chats_list", 8.0, self._load_chats_raw, force=force)
+        now = time.time()
+        esc_map = self.ctx.get("_ai_escalated", {})
+        pause_map = self.ctx.get("_ai_manual_pause_until", {})
+        mute_map = self.ctx.get("_ai_muted_until", {})
+        is_banned = self.ctx.get("is_banned", lambda cid: False)
+        esc_win = float(self.ctx.get("AI_ESCALATION_PAUSE", 1800))
+
+        q = (query or "").strip().lower()
+        items = []
+        unread_total = 0
+        esc_total = 0
+        for c in raw_chats:
+            cid = c["id"]
+            escalated = (now - esc_map.get(cid, 0)) < esc_win
+            paused = now < pause_map.get(cid, 0)
+            muted = now < mute_map.get(cid, 0)
+            banned = bool(is_banned(cid))
+            if c.get("unread"):
+                unread_total += 1
+            if escalated:
+                esc_total += 1
+            row = {**c, "escalated": escalated, "ai_paused": paused, "ai_muted": muted, "banned": banned}
+            if flt == "unread" and not row["unread"]:
+                continue
+            if flt == "escalated" and not row["escalated"]:
+                continue
+            if q and q not in row["name"].lower() and q not in row["last_text"].lower() and q != str(cid):
+                continue
+            items.append(row)
+        return {"chats": items, "unread_total": unread_total, "escalated_total": esc_total}
+
+    async def _load_chats_raw(self) -> list[dict]:
+        acc = self._acc()
+        if not acc:
+            return []
+        remember = self.ctx.get("remember_chat", lambda cid, nm: None)
+        try:
+            chats = await asyncio.to_thread(acc.request_chats)
+            out = []
+            for c in (chats or []):
+                cid = int(getattr(c, "id", 0) or 0)
+                nm = str(getattr(c, "name", "") or f"Chat #{cid}")
+                if cid:
+                    remember(cid, nm)
+                out.append({
+                    "id": cid,
+                    "name": nm,
+                    "last_text": str(getattr(c, "last_message_text", "") or "")[:180],
+                    "unread": bool(getattr(c, "unread", False)),
+                    "time": "",
+                })
+            return out
+        except Exception:
+            # Фолбэк на HTML /chat/
+            r = await asyncio.to_thread(acc.method, "get", "chat/", {}, {}, False, True)
+            soup = BeautifulSoup(r.content.decode("utf-8", "replace"), "html.parser")
+            out = []
+            for a in soup.select("a.contact-item")[:60]:
+                cid_s = a.get("data-id") or ""
+                if not cid_s.isdigit():
+                    continue
+                cid = int(cid_s)
+                nm_el = a.select_one(".media-user-name")
+                msg_el = a.select_one(".contact-item-message")
+                tm_el = a.select_one(".contact-item-time")
+                nm = nm_el.get_text(" ", strip=True) if nm_el else f"Chat #{cid}"
+                remember(cid, nm)
+                out.append({
+                    "id": cid,
+                    "name": nm,
+                    "last_text": (msg_el.get_text(" ", strip=True) if msg_el else "")[:180],
+                    "unread": "unread" in (a.get("class") or []),
+                    "time": tm_el.get_text(" ", strip=True) if tm_el else "",
+                })
+            return out
+
+    async def _api_chat_messages(self, chat_id: int, after_id: int = 0) -> dict:
+        acc = self._acc()
+        chat_names = self.ctx.get("chat_names", {})
+        cname = chat_names.get(chat_id)
+        if hasattr(acc, "get_chat_history_full"):
+            msgs = await asyncio.to_thread(acc.get_chat_history_full, chat_id, cname)
+        else:
+            h = await asyncio.to_thread(acc.get_chats_histories, {chat_id: cname})
+            msgs = h.get(chat_id) or []
+
+        bot_char = getattr(acc, "_Account__bot_character", "⁤")
+        my_id = getattr(acc, "id", None)
+        out = []
+        for m in (msgs or []):
+            mid = int(getattr(m, "id", 0) or 0)
+            if after_id and mid and mid <= after_id:
+                continue
+            mtype = getattr(m, "type", None)
+            mtype_name = getattr(mtype, "name", "NON_SYSTEM") if mtype is not None else "NON_SYSTEM"
+            is_sys = (mtype_name != "NON_SYSTEM") or (getattr(m, "author_id", None) == 0)
+            text = (getattr(m, "text", "") or "").replace(bot_char, "", 1).strip()
+            img = getattr(m, "image_link", None) or ""
+            raw_html = getattr(m, "html", None) or getattr(m, "raw_html", "") or ""
+            tm_m = re.search(r'class="[^"]*chat-msg-date[^"]*"[^>]*>([^<]+)<', raw_html)
+            out.append({
+                "id": mid,
+                "author_id": getattr(m, "author_id", None),
+                "author": getattr(m, "author", None) or getattr(m, "author_name", None) or ("Вы" if getattr(m, "author_id", None) == my_id else (cname or "Покупатель")),
+                "from_me": getattr(m, "author_id", None) == my_id and not is_sys,
+                "is_system": is_sys,
+                "type": mtype_name,
+                "text": text,
+                "image": img,
+                "time": tm_m.group(1).strip() if tm_m else "",
+            })
+            if not cname and not is_sys and getattr(m, "author_id", None) != my_id:
+                cand = getattr(m, "chat_name", None) or getattr(m, "author", None)
+                if cand:
+                    cname = str(cand)
+                    chat_names[chat_id] = cname
+
+        now = time.time()
+        is_banned = self.ctx.get("is_banned", lambda cid: False)
+        return {
+            "chat_id": chat_id,
+            "chat_name": cname or f"Chat #{chat_id}",
+            "ai_paused_sec": max(0, int(self.ctx.get("_ai_manual_pause_until", {}).get(chat_id, 0) - now)),
+            "ai_muted_sec": max(0, int(self.ctx.get("_ai_muted_until", {}).get(chat_id, 0) - now)),
+            "escalated": (now - self.ctx.get("_ai_escalated", {}).get(chat_id, 0)) < float(self.ctx.get("AI_ESCALATION_PAUSE", 1800)),
+            "banned": bool(is_banned(chat_id)),
+            "messages": out,
+        }
+
+    async def _api_chat_send(self, chat_id: int, text: str) -> dict:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("Пустой текст сообщения")
+        resilient_send = self.ctx.get("_send_manual_reply_resilient")
+        if callable(resilient_send):
+            await resilient_send(chat_id, text)
+        else:
+            send_fn = self.ctx.get("send_funpay_message")
+            await asyncio.to_thread(send_fn, chat_id, text, False, True)
+        self._invalidate("chats_list")
+        return {"sent": True}
+
+    async def _api_chat_send_image(self, chat_id: int, body: dict) -> dict:
+        b64 = str(body.get("image_base64") or "").strip()
+        if not b64:
+            raise ValueError("Нет данных изображения")
+        if "," in b64 and b64.startswith("data:"):
+            b64 = b64.split(",", 1)[1]
+        raw = base64.b64decode(b64)
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError("Изображение слишком большое (> 4 МБ)")
+        acc = self._acc()
+        cname = self.ctx.get("chat_names", {}).get(chat_id)
+        pause_fn = self.ctx.get("_ai_pause_on_manual_reply")
+        if callable(pause_fn):
+            pause_fn(chat_id, source="Mini App (фото)")
+        buf = io.BytesIO(raw)
+        buf.name = str(body.get("filename") or "photo.jpg")
+        img_id = await asyncio.to_thread(acc.upload_image, buf)
+        await asyncio.to_thread(acc.send_message, chat_id, None, cname, img_id)
+        self._invalidate("chats_list")
+        return {"sent": True, "image_id": img_id}
+
+    async def _api_chat_orders(self, chat_id: int, buyer_hint: str = "", force: bool = False) -> dict:
+        """Возвращает заказы этого покупателя с распарсенными Ник / Пароль / Сервер для 1-тап проверки."""
+        acc = self._acc()
+        cname = buyer_hint or self.ctx.get("chat_names", {}).get(chat_id, "")
+        orders_cache = self.ctx.get("orders_acc_cache", {})
+        orders_lock = self.ctx.get("_orders_acc_lock")
+        cache_order_fn = self.ctx.get("_cache_sold_order_by_id")
+
+        found: dict[str, dict] = {}
+        # 1. Мгновенный поиск по локальному кэшу проданных заказов
+        if cname:
+            cname_l = cname.strip().lower()
+            items_copy = []
+            if orders_lock:
+                with orders_lock:
+                    items_copy = list(orders_cache.items())
+            else:
+                items_copy = list(orders_cache.items())
+            for oid, rec in items_copy:
+                if not isinstance(rec, dict):
+                    continue
+                if str(rec.get("buyer") or "").strip().lower() == cname_l:
+                    found[oid] = self._format_cached_order(oid, rec)
+
+        # 2. Живой запрос продаж по покупателю (на случай самого свежего заказа, которого ещё нет в кэше)
+        if cname and acc:
+            try:
+                _, sells = await asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, cname)
+                for o in (sells or [])[:10]:
+                    oid = str(getattr(o, "id", "") or "").upper()
+                    if not oid:
+                        continue
+                    if oid not in found or force or not found[oid].get("credentials"):
+                        if callable(cache_order_fn):
+                            try:
+                                meta = {"buyer": getattr(o, "buyer_username", cname), "title": getattr(o, "description", ""), "price": getattr(o, "price", None), "status": getattr(getattr(o, "status", None), "name", "")}
+                                rec = await asyncio.to_thread(cache_order_fn, oid, meta)
+                                if rec:
+                                    found[oid] = self._format_cached_order(oid, rec)
+                                    continue
+                            except Exception:
+                                pass
+                        found.setdefault(oid, {
+                            "id": oid,
+                            "buyer": getattr(o, "buyer_username", cname),
+                            "title": getattr(o, "description", ""),
+                            "price": getattr(o, "price", None),
+                            "status": getattr(getattr(o, "status", None), "name", ""),
+                            "date": str(getattr(o, "date", "") or ""),
+                            "credentials": [],
+                            "raw_delivery": "",
+                        })
+            except Exception as e:
+                log.debug("chat_orders get_sells fallback failed: %s", e)
+
+        # 3. Запасной парсинг прямо из истории чата (если это покупка или автовыдача в переписке)
+        if not found and acc:
+            try:
+                msgs = await asyncio.to_thread(
+                    acc.get_chat_history_full if hasattr(acc, "get_chat_history_full") else acc.get_chat_history,
+                    chat_id,
+                )
+                creds = []
+                oids_in_chat = []
+                for m in (msgs or []):
+                    t = getattr(m, "text", "") or ""
+                    for om in re.findall(r"#([A-Z0-9]{6,10})\b", t):
+                        if om not in oids_in_chat:
+                            oids_in_chat.append(om)
+                    m_cred = re.search(r"Ник:\s*([^|\n]+)\|\s*🔑?\s*Пароль:\s*([^|\n]+?)(?:\|\s*🌐?\s*Сервер:\s*([^\n]+))?$", t, re.I | re.M)
+                    if m_cred:
+                        creds.append({
+                            "nick": m_cred.group(1).strip(),
+                            "password": m_cred.group(2).strip(),
+                            "server": (m_cred.group(3) or "").strip(),
+                            "raw": t.strip(),
+                        })
+                if creds or oids_in_chat:
+                    oid = oids_in_chat[-1] if oids_in_chat else "CHAT"
+                    found[oid] = {
+                        "id": oid,
+                        "buyer": cname,
+                        "title": "Из истории чата",
+                        "price": None,
+                        "status": "",
+                        "date": "",
+                        "credentials": creds,
+                        "raw_delivery": "\n".join(c["raw"] for c in creds),
+                    }
+            except Exception:
+                pass
+
+        return {"buyer": cname, "orders": list(found.values())}
+
+    def _format_cached_order(self, oid: str, rec: dict) -> dict:
+        entries = rec.get("entries") or []
+        creds = []
+        for e in entries:
+            if isinstance(e, dict):
+                creds.append({
+                    "nick": str(e.get("nick") or ""),
+                    "password": str(e.get("password") or ""),
+                    "server": str(e.get("server") or ""),
+                    "raw": str(e.get("raw") or ""),
+                })
+        return {
+            "id": oid,
+            "buyer": str(rec.get("buyer") or ""),
+            "title": str(rec.get("title") or ""),
+            "price": rec.get("price"),
+            "status": str(rec.get("status") or ""),
+            "date": str(rec.get("date") or ""),
+            "credentials": creds,
+            "raw_delivery": "\n".join(c["raw"] for c in creds if c.get("raw")),
+        }
+
+    async def _api_chat_ai_action(self, chat_id: int, action: str) -> dict:
+        now = time.time()
+        pause_map = self.ctx.get("_ai_manual_pause_until", {})
+        mute_map = self.ctx.get("_ai_muted_until", {})
+        esc_map = self.ctx.get("_ai_escalated", {})
+        reset_fn = self.ctx.get("_ai_reset_chat_limits")
+        if action == "pause":
+            pause_map[chat_id] = now + 1800
+        elif action == "mute":
+            mute_map[chat_id] = now + 3600
+        elif action in ("resume", "reset"):
+            pause_map.pop(chat_id, None)
+            mute_map.pop(chat_id, None)
+            esc_map.pop(chat_id, None)
+            if callable(reset_fn):
+                reset_fn(chat_id)
+        else:
+            raise ValueError(f"Неизвестное действие AI: {action}")
+        return {"action": action, "chat_id": chat_id}
+
+    async def _api_chat_ban(self, chat_id: int, banned: bool, name: str = "") -> dict:
+        ban_fn = self.ctx.get("set_chat_ban")
+        if callable(ban_fn):
+            ban_fn(chat_id, banned, name)
+        else:
+            bans = self.ctx.get("bans", {})
+            if banned:
+                bans[str(chat_id)] = name or self.ctx.get("chat_names", {}).get(chat_id, str(chat_id))
+            else:
+                bans.pop(str(chat_id), None)
+        return {"chat_id": chat_id, "banned": banned}
+
+    # ---- Orders ----
+
+    async def _api_orders(self, kind: str, state: str, query: str, start_from: str, force: bool) -> dict:
+        acc = self._acc()
+        q = (query or "").strip().lower()
+        if kind == "purchases":
+            r = await asyncio.to_thread(acc.method, "get", "orders/", {}, {}, False, True)
+            items = parse_purchases_html(r.content.decode("utf-8", "replace"))
+            if state:
+                items = [x for x in items if x["state"] == state]
+            if q:
+                items = [x for x in items if q in x["id"].lower() or q in x["description"].lower() or q in x["seller"].lower()]
+            return {"type": "purchases", "orders": items, "next_from": None}
+
+        # Sales
+        st_arg = state if state in ("paid", "closed", "refunded") else None
+        key = f"sells:{st_arg}:{start_from}"
+        async def _fetch():
+            return await asyncio.to_thread(acc.get_sells, start_from or None, True, True, True, None, None, None, st_arg)
+        nxt, orders = await self._cached(key, 12.0, _fetch, force=force)
+        orders_cache = self.ctx.get("orders_acc_cache", {})
+        out = []
+        for o in (orders or []):
+            oid = str(getattr(o, "id", "") or "").upper()
+            st_obj = getattr(o, "status", None)
+            st_name = (getattr(st_obj, "name", "") or "").lower()
+            cached = orders_cache.get(oid) if isinstance(orders_cache, dict) else None
+            creds = (cached.get("entries") or []) if isinstance(cached, dict) else []
+            row = {
+                "id": oid,
+                "date": str(getattr(o, "date", "") or "")[:19],
+                "description": str(getattr(o, "description", "") or ""),
+                "buyer": str(getattr(o, "buyer_username", "") or ""),
+                "price": float(getattr(o, "price", 0) or 0),
+                "currency": str(getattr(o, "currency", "₽") or "₽"),
+                "state": st_name,
+                "has_creds": bool(creds),
+                "creds_preview": (f"{creds[0].get('nick', '')} ({creds[0].get('server', '')})" if creds and isinstance(creds[0], dict) else ""),
+            }
+            if q:
+                hay = f"{row['id']} {row['buyer']} {row['description']} {json.dumps(creds, ensure_ascii=False)}".lower()
+                if q not in hay:
+                    continue
+            out.append(row)
+
+        # Если искали по нику/паролю и на первой странице не нашли — дополняем из orders_acc_cache
+        if q and not start_from and isinstance(orders_cache, dict):
+            seen_ids = {x["id"] for x in out}
+            for oid, rec in list(orders_cache.items()):
+                if oid in seen_ids or not isinstance(rec, dict):
+                    continue
+                hay = json.dumps(rec, ensure_ascii=False).lower()
+                if q in hay or q in oid.lower():
+                    creds = rec.get("entries") or []
+                    out.append({
+                        "id": oid,
+                        "date": str(rec.get("date") or ""),
+                        "description": str(rec.get("title") or ""),
+                        "buyer": str(rec.get("buyer") or ""),
+                        "price": rec.get("price") or 0,
+                        "currency": "₽",
+                        "state": str(rec.get("status") or "").lower(),
+                        "has_creds": bool(creds),
+                        "creds_preview": (f"{creds[0].get('nick', '')} ({creds[0].get('server', '')})" if creds and isinstance(creds[0], dict) else ""),
+                    })
+                    if len(out) >= 60:
+                        break
+        return {"type": "sales", "orders": out, "next_from": nxt}
+
+    async def _api_order_detail(self, order_id: str) -> dict:
+        acc = self._acc()
+        o = await asyncio.to_thread(acc.get_order, order_id)
+        cache_order_fn = self.ctx.get("_cache_sold_order_by_id")
+        parse_entries = self.ctx.get("_parse_sold_order_html")
+        creds = []
+        html_raw = getattr(o, "html", None) or ""
+        if callable(parse_entries) and html_raw:
+            try:
+                parsed_e = parse_entries(html_raw)
+                for e in (parsed_e or []):
+                    if isinstance(e, dict):
+                        creds.append({
+                            "nick": str(e.get("nick") or ""),
+                            "password": str(e.get("password") or ""),
+                            "server": str(e.get("server") or ""),
+                            "raw": str(e.get("raw") or ""),
+                        })
+            except Exception:
+                pass
+        if not creds and callable(cache_order_fn):
+            try:
+                rec = await asyncio.to_thread(cache_order_fn, order_id, None)
+                if rec:
+                    creds = self._format_cached_order(order_id, rec)["credentials"]
+            except Exception:
+                pass
+
+        # Также подтягиваем выданные строки прямо из объекта Order (secrets/delivered)
+        raw_delivery = "\n".join(c["raw"] for c in creds if c.get("raw"))
+        if not raw_delivery and html_raw:
+            soup = BeautifulSoup(html_raw, "html.parser")
+            sec_el = soup.select_one(".secret-placeholder, .order-secrets")
+            if sec_el:
+                raw_delivery = sec_el.get_text("\n", strip=True)
+
+        rev = getattr(o, "review", None)
+        review_data = None
+        if rev is not None:
+            review_data = {
+                "stars": getattr(rev, "stars", None),
+                "text": str(getattr(rev, "text", "") or ""),
+                "reply": str(getattr(rev, "reply", "") or ""),
+                "author": str(getattr(rev, "author", "") or getattr(o, "buyer_username", "") or ""),
+            }
+
+        find_chat = self.ctx.get("_find_chat_id_by_name")
+        buyer = str(getattr(o, "buyer_username", "") or "")
+        chat_id = find_chat(buyer) if callable(find_chat) and buyer else None
+        if not chat_id:
+            chat_id = getattr(o, "chat_id", None)
+
+        return {
+            "id": order_id,
+            "status": getattr(getattr(o, "status", None), "name", ""),
+            "title": str(getattr(o, "short_description", None) or getattr(o, "title", None) or ""),
+            "full_description": str(getattr(o, "full_description", "") or ""),
+            "sum": float(getattr(o, "sum", 0) or 0),
+            "currency": str(getattr(o, "currency", "₽") or "₽"),
+            "buyer": buyer,
+            "buyer_id": getattr(o, "buyer_id", None),
+            "seller": str(getattr(o, "seller_username", "") or ""),
+            "chat_id": chat_id,
+            "credentials": creds,
+            "raw_delivery": raw_delivery,
+            "review": review_data,
+        }
+
+    async def _api_order_refund(self, order_id: str) -> dict:
+        acc = self._acc()
+        await asyncio.to_thread(acc.refund, order_id)
+        self._invalidate("sells:", "balance")
+        return {"refunded": True, "order_id": order_id}
+
+    async def _api_order_review(self, order_id: str, text: str, rating: int | None) -> dict:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("Текст ответа на отзыв не может быть пустым")
+        acc = self._acc()
+        r_val = int(rating) if rating in (1, 2, 3, 4, 5) else 5
+        await asyncio.to_thread(acc.send_review, order_id, text, r_val)
+        self._invalidate("profile")
+        return {"saved": True, "order_id": order_id}
+
+    async def _api_order_review_delete(self, order_id: str) -> dict:
+        acc = self._acc()
+        await asyncio.to_thread(acc.delete_review, order_id)
+        self._invalidate("profile")
+        return {"deleted": True, "order_id": order_id}
+
+    # ---- Lots ----
+
+    async def _api_lots(self, query: str, state: str, node_filter: str, force: bool) -> dict:
+        data = await self._cached("all_lots_full", 45.0, self._load_all_lots_safe, force=force)
+        q = (query or "").strip().lower()
+        items = []
+        for it in data["lots"]:
+            if state == "active" and (not it["active"] or it["is_empty"]):
+                continue
+            if state == "inactive" and it["active"]:
+                continue
+            if state == "empty" and not it["is_empty"]:
+                continue
+            if node_filter and str(it["node_id"]) != str(node_filter):
+                continue
+            if q and q not in it["title"].lower() and q not in it["server"].lower() and q not in it["node_title"].lower() and q != str(it["id"]):
+                continue
+            items.append(it)
+
+        # Ближайший кулдаун поднятия
+        unlock_map = self.ctx.get("_raise_node_unlock", {})
+        now = time.time()
+        due_cnt = sum(1 for n in data["nodes"] if now >= unlock_map.get(n["id"], 0))
+        next_ts = min((t for t in unlock_map.values() if t > now), default=0)
+        return {
+            "lots": items,
+            "total": len(data["lots"]),
+            "nodes": data["nodes"],
+            "raise_due_count": due_cnt,
+            "raise_next_ts": int(next_ts),
+        }
+
+    async def _load_all_lots_safe(self) -> dict:
+        """Загружает ВСЕ лоты по всем разделам профиля БЕЗ автоудаления и БЕЗ лимита LOTS_LIMIT."""
+        acc = self._acc()
+        if not acc:
+            return {"lots": [], "nodes": []}
+        # Получаем список всех разделов торговли с профиля
+        r_prof = await asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True)
+        prof_html = r_prof.content.decode("utf-8", "replace")
+        node_ids = sorted({int(x) for x in re.findall(r"/lots/(\d+)/trade", prof_html)})
+        known = self.ctx.get("_known_trade_nodes")
+        if isinstance(known, set):
+            known.update(node_ids)
+            node_ids = sorted(set(node_ids) | set(known))
+
+        # Чтобы не ловить 429 при 96 разделах (где 95 разделов — одиночные гайды),
+        # сначала берём быструю сводку с профиля + детально скрейпим trade-страницы,
+        # приоритетно 1442 (Black Russia) и остальные, или собираем прямо с профиля + trade.
+        soup = BeautifulSoup(prof_html, "html.parser")
+        nodes: dict[int, str] = {}
+        lots: list[dict] = []
+        seen_offer_ids: set[int] = set()
+
+        # 1. Детально скрейпим основные разделы (trade-страницы дают и выключенные/пустые лоты!)
+        # Ограничиваем до 12 trade-запросов за вызов если разделов очень много, начиная с Black Russia (1442) и разделов с наибольшим числом лотов
+        trade_counts: dict[int, int] = {}
+        for blk in soup.select(".offer"):
+            a_tr = blk.select_one('a[href*="/lots/"][href*="/trade"]')
+            if not a_tr:
+                continue
+            m = re.search(r"/lots/(\d+)/trade", a_tr.get("href", ""))
+            if not m:
+                continue
+            nid = int(m.group(1))
+            title_el = blk.select_one(".offer-list-title h3, .offer-list-title a")
+            nodes[nid] = title_el.get_text(" ", strip=True) if title_el else f"Раздел #{nid}"
+            cnt = len(blk.select("a.tc-item"))
+            trade_counts[nid] = cnt
+            for item_a in blk.select("a.tc-item"):
+                href = item_a.get("href", "")
+                mo = re.search(r"id=(\d+)", href)
+                if not mo:
+                    continue
+                oid = int(mo.group(1))
+                if oid in seen_offer_ids:
+                    continue
+                seen_offer_ids.add(oid)
+                srv_el = item_a.select_one(".tc-server")
+                desc_el = item_a.select_one(".tc-desc-text") or item_a.select_one(".tc-desc")
+                amt_el = item_a.select_one(".tc-amount")
+                pr_el = item_a.select_one(".tc-price")
+                amt_txt = amt_el.get_text(" ", strip=True) if amt_el else ""
+                lots.append({
+                    "id": oid,
+                    "node_id": nid,
+                    "node_title": nodes[nid],
+                    "server": srv_el.get_text(" ", strip=True) if srv_el else "",
+                    "title": desc_el.get_text(" ", strip=True) if desc_el else f"Лот #{oid}",
+                    "amount": amt_txt,
+                    "is_empty": bool(re.match(r"^0(?:\s*шт\.?)?$", amt_txt)),
+                    "active": True,
+                    "price": pr_el.get_text(" ", strip=True) if pr_el else "",
+                    "price_num": _extract_float(pr_el.get_text(" ", strip=True) if pr_el else ""),
+                })
+
+        # 2. Для главного раздела (1442) и топ-разделов с >=2 лотами дозагружаем /lots/<nid>/trade,
+        # чтобы видеть выключенные и пустые (0 шт.) лоты!
+        priority_nodes = [nid for nid, c in sorted(trade_counts.items(), key=lambda x: -x[1]) if nid == 1442 or c >= 2][:6]
+        if 1442 in node_ids and 1442 not in priority_nodes:
+            priority_nodes.insert(0, 1442)
+        for nid in priority_nodes:
+            try:
+                rt = await asyncio.to_thread(acc.method, "get", f"lots/{nid}/trade", {}, {}, False, True)
+                ntitle, tr_offers = parse_trade_node_offers(rt.content.decode("utf-8", "replace"), nid)
+                nodes[nid] = ntitle
+                # Заменяем записи этого раздела более полными данными (вкл. выключенные/пустые)
+                lots = [x for x in lots if x["node_id"] != nid]
+                lots.extend(tr_offers)
+            except Exception as e:
+                log.debug("trade scrape node %s failed: %s", nid, e)
+
+        node_list = [{"id": nid, "title": nodes.get(nid, f"Раздел #{nid}")} for nid in sorted(set(node_ids) | set(nodes.keys()))]
+        return {"lots": lots, "nodes": node_list}
+
+    async def _api_lot_form(self, node_id: int, offer_id: int) -> dict:
+        acc = self._acc()
+        if offer_id <= 0 and node_id <= 0:
+            raise ValueError("Укажите node_id для нового лота или offer_id для редактирования")
+        ep = f"lots/offerEdit?node={node_id}&offer={offer_id}" if node_id else f"lots/offerEdit?offer={offer_id}"
+        r = await asyncio.to_thread(acc.method, "get", ep, {}, {}, False, True)
+        return parse_offer_form_html(r.content.decode("utf-8", "replace"), node_id, offer_id)
+
+    async def _api_lot_save(self, body: dict) -> dict:
+        acc = self._acc()
+        node_id = int(body.get("node_id") or 0)
+        offer_id = int(body.get("offer_id") or 0)
+        deleted = bool(body.get("deleted"))
+        if deleted and not body.get("confirm"):
+            raise ValueError("Для удаления лота требуется confirm=true")
+
+        # Сначала грузим свежую форму ради csrf_token и всех скрытых полей
+        ep = f"lots/offerEdit?node={node_id}&offer={offer_id}" if node_id else f"lots/offerEdit?offer={offer_id}"
+        r = await asyncio.to_thread(acc.method, "get", ep, {}, {}, False, True)
+        soup = BeautifulSoup(r.content.decode("utf-8", "replace"), "html.parser")
+        form = soup.select_one("form.form-offer-editor") or soup.select_one("form")
+        if not form:
+            raise RuntimeError("Не удалось загрузить форму лота для сохранения")
+
+        payload: dict[str, str] = {}
+        for el in form.select("input, textarea, select"):
+            name = el.get("name")
+            if not name:
+                continue
+            itype = (el.get("type") or "").lower()
+            if el.name == "input" and itype == "checkbox":
+                if el.has_attr("checked"):
+                    payload[name] = el.get("value") or "on"
+            elif el.name == "select":
+                sel = el.select_one("option[selected]")
+                payload[name] = (sel.get("value") or "") if sel else ""
+            elif el.name == "textarea":
+                payload[name] = el.get_text() or ""
+            else:
+                payload[name] = el.get("value") or ""
+
+        if deleted:
+            payload["deleted"] = "1"
+        else:
+            payload.pop("deleted", None)
+            if "summary_ru" in body:
+                payload["fields[summary][ru]"] = str(body["summary_ru"])
+            if "summary_en" in body:
+                payload["fields[summary][en]"] = str(body["summary_en"])
+            if "desc_ru" in body:
+                payload["fields[desc][ru]"] = str(body["desc_ru"])
+            if "desc_en" in body:
+                payload["fields[desc][en]"] = str(body["desc_en"])
+            if "price" in body and body["price"] != "":
+                payload["price"] = str(body["price"]).replace(",", ".")
+            if "amount" in body and body["amount"] != "":
+                payload["amount"] = str(body["amount"])
+            if "active" in body:
+                if body["active"]:
+                    payload["active"] = "on"
+                else:
+                    payload.pop("active", None)
+            if "auto_delivery" in body:
+                if body["auto_delivery"]:
+                    payload["auto_delivery"] = "on"
+                else:
+                    payload.pop("auto_delivery", None)
+            if "secrets" in body:
+                payload["secrets"] = str(body["secrets"])
+            for k, v in (body.get("extra_fields") or {}).items():
+                if isinstance(v, bool):
+                    if v:
+                        payload[str(k)] = "on"
+                    else:
+                        payload.pop(str(k), None)
+                else:
+                    payload[str(k)] = str(v)
+
+        hdrs = {
+            "x-requested-with": "XMLHttpRequest",
+            "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "referer": f"https://funpay.com/{ep}",
+        }
+        r2 = await asyncio.to_thread(acc.method, "post", "lots/offerSave", hdrs, payload, False, True)
+        try:
+            j = r2.json()
+        except Exception:
+            raise RuntimeError(f"FunPay вернул не-JSON (HTTP {r2.status_code})")
+        if j.get("error"):
+            err_msg = j.get("msg") or json.dumps(j.get("errors") or j, ensure_ascii=False)
+            raise RuntimeError(f"Ошибка сохранения лота: {err_msg}")
+        self._invalidate("all_lots_full")
+        inv_find = self.ctx.get("_invalidate_find_cache")
+        if callable(inv_find):
+            inv_find(lots=True)
+        return {"saved": True, "deleted": deleted, "offer_id": offer_id, "response": j}
+
+    async def _api_lots_raise(self) -> dict:
+        fn = self.ctx.get("raise_all_lots")
+        raised, on_cd, total = await asyncio.to_thread(fn)
+        return {"raised": raised, "on_cooldown": on_cd, "total": total}
+
+    async def _api_lots_bulk_price(self, body: dict) -> dict:
+        lot_ids = [int(x) for x in (body.get("lot_ids") or []) if str(x).isdigit()]
+        price = float(str(body.get("price") or "0").replace(",", "."))
+        if not lot_ids or price <= 0:
+            raise ValueError("Укажите список lot_ids и цену > 0")
+        apply_fn = self.ctx.get("apply_prices")
+        job_id = f"bp_{int(time.time() * 1000)}"
+        job = {"id": job_id, "status": "running", "done": 0, "total": len(lot_ids), "ok": [], "errors": []}
+        self._jobs[job_id] = job
+
+        async def _runner():
+            try:
+                ok_ids, errs, mis = await asyncio.to_thread(
+                    apply_fn, lot_ids, price, lambda d, t: job.update({"done": d, "total": t})
+                )
+                job["ok"] = ok_ids
+                job["errors"] = [f"#{lid}: {e}" for lid, e in (errs or [])] + [f"#{lid}: цена {p}" for lid, p in (mis or [])]
+                job["status"] = "done"
+                self._invalidate("all_lots_full")
+            except Exception as e:
+                job["status"] = "error"
+                job["errors"].append(str(e))
+
+        asyncio.create_task(_runner())
+        return {"job_id": job_id, "total": len(lot_ids)}
+
+    # ---- Support Tickets ----
+
+    async def _api_tickets_list(self, force: bool) -> dict:
+        async def _load():
+            sess_fn = self.ctx.get("_support_session")
+            s, isolate = await asyncio.to_thread(sess_fn)
+            isolate("support.funpay.com")
+            r = await asyncio.to_thread(s.get, "https://support.funpay.com/tickets", timeout=15)
+            return parse_tickets_list_html(r.content.decode("utf-8", "replace"))
+        tickets = await self._cached("tickets_list", 25.0, _load, force=force)
+        return {"tickets": tickets}
+
+    async def _api_ticket_detail(self, ticket_id: int) -> dict:
+        sess_fn = self.ctx.get("_support_session")
+        s, isolate = await asyncio.to_thread(sess_fn)
+        isolate("support.funpay.com")
+        r = await asyncio.to_thread(s.get, f"https://support.funpay.com/tickets/{ticket_id}", timeout=15)
+        return parse_ticket_detail_html(ticket_id, r.content.decode("utf-8", "replace"))
+
+    async def _upload_support_attachments(self, s, isolate, page_html: str, attachments: list[dict]) -> list[str]:
+        """Загружает вложения на https://support.funpay.com/attachment/upload и возвращает ID."""
+        if not attachments:
+            return []
+        csrf = ""
+        m_cfg = re.search(r'data-app-config="([^"]+)"', page_html)
+        if m_cfg:
+            try:
+                cfg = json.loads(m_cfg.group(1).replace("&quot;", '"'))
+                csrf = str(cfg.get("csrfToken") or "")
+            except Exception:
+                pass
+        ids: list[str] = []
+        for att in attachments[:5]:
+            b64 = str(att.get("base64") or "").strip()
+            if not b64:
+                continue
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            raw = base64.b64decode(b64)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("Файл вложения > 4 МБ")
+            fname = str(att.get("filename") or "screenshot.jpg")
+            mime = str(att.get("mime") or "image/jpeg")
+            isolate("support.funpay.com")
+            hdrs = {"x-requested-with": "XMLHttpRequest"}
+            if csrf:
+                hdrs["x-csrf-token"] = csrf
+            ru = await asyncio.to_thread(
+                s.post,
+                "https://support.funpay.com/attachment/upload",
+                files={"file": (fname, raw, mime)},
+                headers=hdrs,
+                timeout=20,
+            )
+            if ru.status_code not in (200, 201):
+                raise RuntimeError(f"Ошибка загрузки файла в поддержку (HTTP {ru.status_code})")
+            try:
+                rj = ru.json()
+            except Exception:
+                raise RuntimeError("Некорректный ответ загрузки файла поддержки")
+            att_id = rj.get("id") or (rj.get("attachment") or {}).get("id") or rj.get("token")
+            if att_id:
+                ids.append(str(att_id))
+        return ids
+
+    async def _api_ticket_reply(self, ticket_id: int, body: dict) -> dict:
+        message = str(body.get("message") or "").strip()
+        attachments = body.get("attachments") or []
+        if not message and not attachments:
+            raise ValueError("Введите текст ответа или приложите скриншот")
+        sess_fn = self.ctx.get("_support_session")
+        esc_basic = self.ctx.get("html_escape_basic", lambda x: str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+        s, isolate = await asyncio.to_thread(sess_fn)
+        isolate("support.funpay.com")
+        r = await asyncio.to_thread(s.get, f"https://support.funpay.com/tickets/{ticket_id}", timeout=15)
+        th = r.content.decode("utf-8", "replace")
+        m_tok = re.search(r'name="add_comment\[_token\]"[^>]*value="([^"]+)"', th)
+        if not m_tok:
+            raise RuntimeError(f"Тикет #{ticket_id} закрыт или недоступен для ответа")
+        att_ids = await self._upload_support_attachments(s, isolate, th, attachments)
+        data = {
+            "add_comment[comment][body_html]": esc_basic(message).replace("\n", "<br>"),
+            "add_comment[_token]": m_tok.group(1),
+        }
+        if att_ids:
+            data["add_comment[comment][attachments]"] = json.dumps(att_ids)
+        s.headers["referer"] = f"https://support.funpay.com/tickets/{ticket_id}"
+        isolate("support.funpay.com")
+        r2 = await asyncio.to_thread(
+            s.post, f"https://support.funpay.com/tickets/{ticket_id}/comments/create", data=data, timeout=15
+        )
+        if r2.status_code not in (200, 302, 303):
+            raise RuntimeError(f"Ошибка отправки ответа в тикет #{ticket_id} (HTTP {r2.status_code})")
+        self._invalidate("tickets_list")
+        return {"replied": True, "ticket_id": ticket_id, "attachments_uploaded": len(att_ids)}
+
+    async def _api_ticket_create(self, body: dict) -> dict:
+        mode = str(body.get("mode") or "custom")
+        acc = self._acc()
+        sess_fn = self.ctx.get("_support_session")
+        esc_basic = self.ctx.get("html_escape_basic", lambda x: str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+        if mode == "unconfirmed":
+            oids = [str(x).strip().lstrip("#").upper() for x in (body.get("order_ids") or []) if str(x).strip()]
+            if not oids:
+                raise ValueError("Укажите хотя бы один номер заказа")
+            buyer = str(body.get("buyer") or "покупатель")
+            send_t = self.ctx.get("send_support_ticket")
+            tid = await asyncio.to_thread(send_t, [(oid, buyer) for oid in oids], [])
+            self._invalidate("tickets_list")
+            return {"created": True, "ticket_id": tid}
+
+        # Custom ticket (topic 201/202/203, order_ids, message, optional attachments)
+        topic = str(body.get("topic_id") or "202")
+        order_ids = str(body.get("order_id") or "").strip().lstrip("#").upper()
+        message = str(body.get("message") or "").strip()
+        attachments = body.get("attachments") or []
+        if not message:
+            raise ValueError("Введите текст обращения")
+
+        s, isolate = await asyncio.to_thread(sess_fn)
+        old_ids_fn = self.ctx.get("_ticket_list_ids")
+        old_ids = await asyncio.to_thread(old_ids_fn, s, isolate) if callable(old_ids_fn) else set()
+
+        isolate("support.funpay.com")
+        r = await asyncio.to_thread(s.get, "https://support.funpay.com/tickets/new/1", timeout=15)
+        th = r.content.decode("utf-8", "replace")
+        m_tok = re.search(r'name="ticket\[_token\]"[^>]*value="([^"]+)"', th)
+        if not m_tok:
+            raise RuntimeError("Не найден CSRF-токен формы создания заявки")
+        att_ids = await self._upload_support_attachments(s, isolate, th, attachments)
+
+        role = str(body.get("role") or "2")  # 2 = продавец, 1 = покупатель
+        data = {
+            "ticket[fields][1]": getattr(acc, "username", ""),
+            "ticket[fields][2]": order_ids,
+            "ticket[fields][3]": role,
+            "ticket[comment][body_html]": esc_basic(message).replace("\n", "<br>"),
+            "ticket[_token]": m_tok.group(1),
+        }
+        if role == "1":
+            data["ticket[fields][4]"] = topic if topic in ("101", "102") else "102"
+        else:
+            data["ticket[fields][5]"] = topic if topic in ("201", "202", "203") else "202"
+        if att_ids:
+            data["ticket[comment][attachments]"] = json.dumps(att_ids)
+
+        s.headers["referer"] = "https://support.funpay.com/tickets/new/1"
+        isolate("support.funpay.com")
+        r2 = await asyncio.to_thread(s.post, "https://support.funpay.com/tickets/create/1", data=data, timeout=15)
+        if r2.status_code != 200:
+            raise RuntimeError(f"Заявка не создана (HTTP {r2.status_code})")
+        try:
+            err = json.loads(r2.content.decode("utf-8", "replace")).get("error")
+        except ValueError:
+            err = None
+        if err:
+            raise RuntimeError(f"Поддержка отклонила заявку: {err}")
+        new_ids = await asyncio.to_thread(old_ids_fn, s, isolate) if callable(old_ids_fn) else set()
+        created = new_ids - old_ids
+        self._invalidate("tickets_list")
+        return {"created": True, "ticket_id": max(created) if created else None}
+
+    # ---- Profile, Finance & Bot Controls ----
+
+    async def _api_profile(self, force: bool) -> dict:
+        async def _load():
+            acc = self._acc()
+            bal = await self._load_balance()
+            stats = {}
+            top = []
+            try:
+                st_fn = self.ctx.get("collect_stats")
+                if callable(st_fn):
+                    stats = await asyncio.to_thread(st_fn)
+            except Exception as e:
+                log.debug("profile collect_stats failed: %s", e)
+            try:
+                top_fn = self.ctx.get("collect_top")
+                if callable(top_fn):
+                    top = await asyncio.to_thread(top_fn, 30)
+            except Exception as e:
+                log.debug("profile collect_top failed: %s", e)
+            r_prof = await asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True)
+            rev_info = parse_profile_reviews_html(r_prof.content.decode("utf-8", "replace"))
+            return {
+                "username": getattr(acc, "username", ""),
+                "user_id": getattr(acc, "id", 0),
+                "balance": bal,
+                "rating": rev_info["rating"],
+                "reviews_count": rev_info["reviews_count"],
+                "reviews": rev_info["reviews"],
+                "stats": stats,
+                "top_servers": top[:15],
+            }
+        return await self._cached("profile", 45.0, _load, force=force)
+
+    async def _api_finance(self, force: bool) -> dict:
+        async def _load():
+            acc = self._acc()
+            r = await asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True)
+            return {
+                "balance": await self._load_balance(),
+                "transactions": parse_finance_html(r.content.decode("utf-8", "replace")),
+            }
+        return await self._cached("finance", 45.0, _load, force=force)
+
+    async def _api_bot_status(self) -> dict:
+        now = time.time()
+        acc = self._acc()
+        get_llm = self.ctx.get("get_llm_enabled", lambda: False)
+        get_purge = self.ctx.get("get_purge_enabled", lambda: True)
+        chat_names = self.ctx.get("chat_names", {})
+        esc_win = float(self.ctx.get("AI_ESCALATION_PAUSE", 1800))
+
+        # RSS памяти процесса (Linux /proc/self/status)
+        ram_mb = None
+        try:
+            with open("/proc/self/status", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        ram_mb = round(int(line.split()[1]) / 1024.0, 1)
+                        break
+        except Exception:
+            pass
+
+        active_states = []
+        all_cids = (
+            set(self.ctx.get("_ai_escalated", {}).keys())
+            | set(self.ctx.get("_ai_manual_pause_until", {}).keys())
+            | set(self.ctx.get("_ai_muted_until", {}).keys())
+        )
+        for cid in sorted(all_cids):
+            esc = (now - self.ctx.get("_ai_escalated", {}).get(cid, 0)) < esc_win
+            p_sec = max(0, int(self.ctx.get("_ai_manual_pause_until", {}).get(cid, 0) - now))
+            m_sec = max(0, int(self.ctx.get("_ai_muted_until", {}).get(cid, 0) - now))
+            if esc or p_sec > 0 or m_sec > 0:
+                active_states.append({
+                    "chat_id": cid,
+                    "name": chat_names.get(cid, f"Chat #{cid}"),
+                    "escalated": esc,
+                    "paused_sec": p_sec,
+                    "muted_sec": m_sec,
+                })
+
+        bans = self.ctx.get("bans", {})
+        ban_list = [
+            {
+                "chat_id": int(k) if str(k).isdigit() else k,
+                "name": str(v.get("name") if isinstance(v, dict) else v),
+            }
+            for k, v in bans.items()
+        ]
+        return {
+            "uptime_sec": int(now - self.ctx.get("_bot_start_ts", self._started_at)),
+            "ram_mb": ram_mb,
+            "funpay_user": getattr(acc, "username", "") if acc else "",
+            "ai_enabled": bool(get_llm()),
+            "purge_enabled": bool(get_purge()),
+            "ai_chats": active_states,
+            "bans": ban_list,
+        }
+
+    async def _api_bot_ai_toggle(self, enabled) -> dict:
+        fn = self.ctx.get("set_llm_enabled")
+        val = fn(enabled) if callable(fn) else bool(enabled)
+        return {"ai_enabled": bool(val)}
+
+    async def _api_bot_ai_test(self, text: str, has_order: bool) -> dict:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("Введите тестовую фразу покупателя")
+        route_fn = self.ctx.get("_ai_route_by_rules")
+        routed = route_fn(text, False, [], has_order=has_order) if callable(route_fn) else None
+        if routed is not None:
+            return {"source": "rule", "reason": routed[2], "escalated": routed[1], "reply": routed[0]}
+        llm_fn = self.ctx.get("_llm_request")
+        parse_fn = self.ctx.get("_parse_ai_reply")
+        sys_p = str(self.ctx.get("AI_SYSTEM_PROMPT", ""))
+        raw = await asyncio.to_thread(llm_fn, [{"role": "system", "content": sys_p}, {"role": "user", "content": text}])
+        cleaned, esc = parse_fn(raw or "", False, text, has_order=has_order) if callable(parse_fn) else (raw or "", False)
+        return {"source": "llm", "reason": "LLM", "escalated": esc, "reply": cleaned or "(отфильтровано)"}
+
+    async def _api_bot_purge_toggle(self, enabled) -> dict:
+        fn = self.ctx.get("set_purge_enabled")
+        val = fn(enabled) if callable(fn) else bool(enabled)
+        return {"purge_enabled": bool(val)}
+
+    async def _api_bot_purge_empty(self) -> dict:
+        fn = self.ctx.get("purge_empty_lots")
+        res = await asyncio.to_thread(fn)
+        self._invalidate("all_lots_full")
+        return {"result": res}
+
+    async def _api_bot_logs(self, lines: int) -> dict:
+        log_file = self.ctx.get("LOG_FILE")
+        if not log_file or not os.path.isfile(log_file):
+            return {"lines": []}
+        def _read():
+            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                data = f.readlines()
+            return [x.rstrip("\r\n") for x in data[-lines:]]
+        return {"lines": await asyncio.to_thread(_read)}

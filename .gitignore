@@ -8,3 +8,7 @@ bans.json
 logs/
 __pycache__/
 *.pyc
+*.pem
+.webapp_secret.local
+orders_accounts_cache.json
+.vercel/
