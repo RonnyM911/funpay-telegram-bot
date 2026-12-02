@@ -149,7 +149,7 @@ LLM_MODEL = os.getenv("LLM_MODEL", "openai")
 LLM_REPLY_DELAY = float(os.getenv("LLM_REPLY_DELAY", "2.5"))
 LLM_COOLDOWN = float(os.getenv("LLM_COOLDOWN", "15"))
 LLM_MAX_CHARS = int(os.getenv("LLM_MAX_CHARS", "450"))
-LLM_HISTORY = int(os.getenv("LLM_HISTORY", "10"))
+LLM_HISTORY = int(os.getenv("LLM_HISTORY", "20"))
 # {order} — номер заказа, {buyer} — ник покупателя, {hours} — срок в часах
 SUPPORT_TEXT = os.getenv(
     "SUPPORT_TEXT",
@@ -6001,7 +6001,8 @@ def is_ignored_bot_user(name: str | None, author_id: int | None = None) -> bool:
 AI_SYSTEM_PROMPT = (
     "Ты — AI-помощник продавца Salomen3000 на площадке FunPay.\n"
     "ГЛАВНОЕ: отвечай КОРОТКО (1–2 простые фразы), вежливым живым языком (НИКОГДА не пиши «Поясни», «освободить вещь» и не смешивай английские слова вроде 'order #...').\n"
-    "ПРАВИЛО ОСТОРОЖНОСТИ (КРИТИЧНО): НИКОГДА не отвечай категорично («да, точно», «нет, точно нету») и НЕ давай 100% гарантий на вопросы про скрытые детали конкретного аккаунта (промокоды, ютуб-промо, привязки, история нарушений/банов, донат, конкретные машины/скины и т.д.)! На разных аккаунтах бывает по-разному (где-то не вводились/пусто, где-то уже могли быть) — отвечай уклончиво и безопасно для продавца, чтобы покупатель не мог использовать категоричное «нет/да» в споре.\n\n"
+    "ПРАВИЛО ОСТОРОЖНОСТИ (КРИТИЧНО): НИКОГДА не отвечай категорично («да, точно», «нет, точно нету») и НЕ давай 100% гарантий на вопросы про скрытые детали конкретного аккаунта (промокоды, ютуб-промо, привязки, история нарушений/банов, донат, конкретные машины/скины и т.д.)! На разных аккаунтах бывает по-разному (где-то не вводились/пусто, где-то уже могли быть) — отвечай уклончиво и безопасно для продавца, чтобы покупатель не мог использовать категоричное «нет/да» в споре.\n"
+    "ПРЕЕМСТВЕННОСТЬ КОНТЕКСТА (КРИТИЧНО): В истории диалога могут быть личные сообщения самого продавца ([ПРОДАВЕЦ ЛИЧНО]) и события заказа ([Событие FunPay]). Всегда опирайся на ВСЮ переписку: НИКОГДА не противоречь словам [ПРОДАВЕЦ ЛИЧНО], не обесценивай их и НЕ повторяй инструкции («выключи Новую авторизацию», «скинь видео»), которые продавец или покупатель уже обсудили выше!\n\n"
     "ПЕРЕД КАЖДЫМ ОТВЕТОМ ОЦЕНИ СТЕПЕНЬ СИТУАЦИИ И СВЕРЬСЯ С ПРАВИЛАМИ FUNPAY:\n"
     "1) НАРУШЕНИЕ ПРАВИЛ FUNPAY (высокая критичность):\n"
     "   - Если покупатель просит номер телефона, Telegram/ТГ, WhatsApp, Viber, MAX, Discord, VK, созвон, личку или оплату мимо сайта:\n"
@@ -6048,7 +6049,8 @@ AI_SYSTEM_PROMPT = (
 )
 
 AI_ESCALATION_PAUSE = 1800  # окно подавления повторного «🆘 AI позвал тебя» в Telegram (30 мин)
-AI_MANUAL_PAUSE = float(os.getenv("AI_MANUAL_PAUSE", "300"))  # пауза AI после ручного ответа продавца (5 мин)
+AI_MANUAL_PAUSE = float(os.getenv("AI_MANUAL_PAUSE", "1800"))  # пауза AI после ручного ответа продавца (30 мин)
+AI_MANUAL_HANDOFF_HOURS = float(os.getenv("AI_MANUAL_HANDOFF_HOURS", "6"))  # сколько часов в ветке после живого ответа продавца AI не влезает сам
 AI_SPAM_WINDOW = 120        # окно учёта частых сообщений (2 мин)
 AI_SPAM_MAX_MSGS = 9        # >= 9 сообщений за 2 мин = спам/флуд (короткие реплики не режем)
 AI_SPAM_MUTE = 1800         # пауза при спаме/оффтопе (30 мин)
@@ -6233,7 +6235,8 @@ _RE_BUYER_STOP_AI = re.compile(
     re.I,
 )
 _RE_BUYER_NO_VIDEO = re.compile(
-    r"(?:не\s+записывал\w*|не\s+снимал\w*|нет\s+(?:записи|видео)|видео\s+нет|записи\s+нет|забыл\w*\s+(?:записать|снять)|перепутал\w*\s+сервер\w*)",
+    r"(?:не\s+записывал\w*|не\s+снимал\w*|нет\s+(?:записи|видео|доков|доказательств|фрапса?)|"
+    r"(?:видео|записи|доков|фрапса?)\s+нет\w*|забыл\w*\s+(?:записать|снять)|перепутал\w*\s+сервер\w*)",
     re.I,
 )
 _RE_BUYER_LOGIN_ERROR = re.compile(
@@ -6347,14 +6350,175 @@ _RE_REPLY_UNCONFIRMED_ORDER = re.compile(
 )
 
 
+def _classify_own_msg(text: str, bot_char: str = "⁤") -> str:
+    """Классифицирует исходящее сообщение от аккаунта продавца: 'ai', 'auto', 'seller' или ''."""
+    clean = (text or "").replace(bot_char, "").strip()
+    if not clean:
+        return ""
+    low = clean.lower()
+    if (
+        clean.startswith(AI_TAG_RU)
+        or clean.startswith(AI_TAG_EN)
+        or clean.startswith("🤖")
+        or re.match(r"^\[\s*(?:🤖\s*)?(?:ии-помощник|ai\s*assistant)\]", clean, re.I)
+    ):
+        return "ai"
+    if (
+        "данные от твоего аккаунта" in low
+        or "незабудь подтвердить" in low
+        or "не забудь подтвердить и оставить отзыв" in low
+        or "огромное спасибо за отзыв" in low
+        or "запись экрана от момента покупки (не обрезана" in low
+        or ("поддержка 24/7" in low and ("инструкция:" in low or "новая авторизация" in low or "старую регистрацию" in low))
+    ):
+        return "auto"
+    return "seller"
+
+
+def _check_manual_seller_handoff(
+    msgs: list,
+    acc_id: int | None,
+    now_ts: float | None = None,
+    bot_char: str = "⁤",
+    handoff_hours: float | None = None,
+) -> tuple[bool, bool, float | None]:
+    """Проверяет, ведёт ли диалог по текущему заказу/вопросу уже живой продавец вручную.
+    Возвращает (нужно_пропустить_AI, есть_ручные_ответы_продавца_в_эпизоде, ts_последнего_ручного_ответа)."""
+    if not msgs or acc_id is None:
+        return False, False, None
+    now_val = time.time() if now_ts is None else float(now_ts)
+    hours = AI_MANUAL_HANDOFF_HOURS if handoff_hours is None else float(handoff_hours)
+    cutoff_sec = max(0.0, hours) * 3600.0
+    order_reset_types = tuple(
+        t for t in (
+            getattr(enums.MessageTypes, "ORDER_PURCHASED", None),
+            getattr(enums.MessageTypes, "ORDER_REOPENED", None),
+        ) if t is not None
+    )
+    manual_after_order = False
+    last_seller_ts = None
+    msgs_since_seller = 0
+    for m in msgs:
+        mtype = getattr(m, "type", enums.MessageTypes.NON_SYSTEM)
+        raw_txt = (getattr(m, "text", None) or "").strip()
+        eff = effective_type(raw_txt, mtype) if getattr(m, "author_id", None) in (0, None) else mtype
+        if eff in order_reset_types or (
+            mtype is not enums.MessageTypes.NON_SYSTEM and ("оплатил заказ" in raw_txt.lower())
+        ):
+            manual_after_order = False
+            last_seller_ts = None
+            msgs_since_seller = 0
+            continue
+        if mtype is not enums.MessageTypes.NON_SYSTEM:
+            continue
+        if getattr(m, "author_id", None) == acc_id:
+            kind = _classify_own_msg(raw_txt, bot_char)
+            if kind == "seller":
+                manual_after_order = True
+                msgs_since_seller = 0
+                raw_html = getattr(m, "html", None) or getattr(m, "raw_html", "") or ""
+                ts = _msg_html_ts(raw_html)
+                if ts is not None:
+                    last_seller_ts = ts
+        else:
+            if manual_after_order:
+                msgs_since_seller += 1
+    if not manual_after_order:
+        return False, False, None
+    if last_seller_ts is not None:
+        should_skip = cutoff_sec > 0 and ((now_val - last_seller_ts) < cutoff_sec)
+        return should_skip, True, last_seller_ts
+    # Если HTML-время сообщения недоступно — защищаем активный свежий диалог (<= 10 реплик после ответа продавца)
+    return (cutoff_sec > 0 and msgs_since_seller <= 10), True, None
+
+
+def _build_ai_history_and_context(
+    msgs: list,
+    acc_id: int | None,
+    chat_name: str = "",
+    bot_char: str = "⁤",
+    max_items: int | None = None,
+) -> tuple[list[dict], list[str], list[str]]:
+    """Готовит чистую историю для LLM и явные сводки последнего заказа и живых реплик продавца."""
+    order_event_types = tuple(
+        t for t in (
+            getattr(enums.MessageTypes, "ORDER_PURCHASED", None),
+            getattr(enums.MessageTypes, "ORDER_CONFIRMED", None),
+            getattr(enums.MessageTypes, "ORDER_REOPENED", None),
+            getattr(enums.MessageTypes, "REFUND", None),
+            getattr(enums.MessageTypes, "PARTIAL_REFUND", None),
+        ) if t is not None
+    )
+    tail = list(msgs[-60:]) if msgs else []
+    total_tail = len(tail)
+    hist: list[dict] = []
+    latest_orders: list[str] = []
+    seller_notes: list[str] = []
+    for idx, m in enumerate(tail):
+        mtype = getattr(m, "type", enums.MessageTypes.NON_SYSTEM)
+        text = (getattr(m, "text", None) or "").strip()
+        if getattr(m, "image_link", None) and text in ("", "Изображение", "🖼 Изображение"):
+            text = "[покупатель отправил скриншот/изображение]"
+        if not text:
+            continue
+        is_recent_tail = (total_tail - idx) <= 3
+        if mtype is not enums.MessageTypes.NON_SYSTEM:
+            eff = effective_type(text, mtype) if getattr(m, "author_id", None) in (0, None) else mtype
+            if eff in order_event_types or mtype in order_event_types:
+                short_ev = text[:450]
+                hist.append({"role": "user", "content": f"[Событие FunPay: {short_ev}]", "is_system": True})
+                latest_orders.append(short_ev)
+            continue
+        if getattr(m, "author_id", None) == acc_id:
+            clean = text.replace(bot_char, "").strip()
+            if not clean:
+                continue
+            kind = _classify_own_msg(text, bot_char)
+            low = clean.lower()
+            is_reminder_spam = (
+                kind == "auto"
+                and ("незабудь подтвердить" in low or "не забудь подтвердить и оставить отзыв" in low or "огромное спасибо за отзыв" in low)
+            )
+            if is_reminder_spam and not is_recent_tail:
+                continue
+            if kind == "seller":
+                hist.append({"role": "assistant", "content": f"[ПРОДАВЕЦ ЛИЧНО]: {clean}", "is_seller": True})
+                seller_notes.append(clean[:300])
+            elif kind == "auto":
+                compact_auto = clean.split("Инструкция:", 1)[0].strip() if "инструкция:" in low else clean
+                compact_auto = compact_auto[:320] or clean[:320]
+                hist.append({"role": "assistant", "content": f"[Авто-сообщение]: {compact_auto}", "is_auto": True})
+            else:
+                hist.append({"role": "assistant", "content": clean, "is_ai": True})
+        else:
+            who = getattr(m, "author_name", None) or chat_name or "покупатель"
+            hist.append({"role": "user", "content": f"{who}: {text}", "is_system": False})
+    limit = max_items if max_items is not None else LLM_HISTORY
+    return hist[-limit:], latest_orders[-3:], seller_notes[-5:]
+
+
 def _recent_media_ctx(recent_msgs: list | None) -> tuple[bool, bool, bool]:
     """(покупатель_присылал_скрин_или_видео, уже_подсказывали_новую_авторизацию, есть_контекст_заказа)."""
     sent_media = gave_new_auth = has_order = False
     for it in (recent_msgs or []):
         role = it.get("role") if isinstance(it, dict) else None
+        is_sys = bool(it.get("is_system")) if isinstance(it, dict) else False
         content = str(it.get("content") or "") if isinstance(it, dict) else str(getattr(it, "text", "") or "")
         low = content.lower()
-        if role == "assistant" and ("новая авторизация" in low or "new authorization" in low):
+        if is_sys or low.lstrip().startswith("[событие funpay:"):
+            has_order = True
+            continue
+        if role == "assistant" and (
+            "новая авторизация" in low
+            or "new authorization" in low
+            or "старую регистрацию" in low
+            or "обычную регистрацию" in low
+        ):
+            gave_new_auth = True
+        if role != "assistant" and re.search(
+            r"(?:нов(?:ую|ой)\s*авторизац|стар(?:ую|ой)\s*(?:авторизац|регистрац)|обычн(?:ую|ой)\s*(?:авторизац|регистрац)|уже\s*(?:выкл|откл|постав|став))",
+            low,
+        ):
             gave_new_auth = True
         if role != "assistant" and (
             "[покупатель отправил скриншот/изображение]" in low
@@ -6363,13 +6527,10 @@ def _recent_media_ctx(recent_msgs: list | None) -> tuple[bool, bool, bool]:
         ):
             sent_media = True
         if (
-            low.lstrip().startswith("[событие funpay:")
-            or (
-                role == "assistant"
-                and (
-                    "данные от твоего аккаунта" in low
-                    or bool(re.search(r"#([A-Z0-9]{6,})", content))
-                )
+            role == "assistant"
+            and (
+                "данные от твоего аккаунта" in low
+                or bool(re.search(r"#([A-Z0-9]{6,})", content))
             )
         ):
             has_order = True
@@ -6381,12 +6542,15 @@ def _recent_ctx_flags(recent_msgs: list | None) -> tuple[bool, bool, bool, bool]
     no_rec = was_rem = was_conf = was_promo = False
     for it in (recent_msgs or []):
         role = it.get("role") if isinstance(it, dict) else None
+        is_sys = bool(it.get("is_system")) if isinstance(it, dict) else False
         content = str(it.get("content") or "") if isinstance(it, dict) else str(getattr(it, "text", "") or "")
         low = content.lower()
-        if "незабудь подтвердить" in low or "оставить отзыв" in low or ("оставь" in low and "отзыв" in low):
+        if "незабудь подтвердить" in low or "не забудь подтвердить" in low or "оставить отзыв" in low or ("оставь" in low and "отзыв" in low):
             was_rem = True
         if "подтвердил выполнение заказа" in low or "order_confirmed" in low:
             was_conf = True
+        if is_sys or low.lstrip().startswith("[событие funpay:"):
+            continue
         if role != "assistant" and _RE_BUYER_NO_VIDEO.search(content):
             no_rec = True
         if role != "assistant" and _RE_BUYER_PRESALE_PROMO.search(content):
@@ -6399,6 +6563,7 @@ def _ai_route_by_rules(
     has_image: bool = False,
     recent_msgs: list | None = None,
     has_order: bool | None = None,
+    has_manual_seller: bool = False,
 ) -> tuple[str, bool, str] | None:
     """Классифицирует степень обращения и проверяет жёсткие правила FunPay ДО вызова LLM.
     Возвращает (готовый_ответ_с_тегом, escalated, reason) или None (если нужен LLM)."""
@@ -6437,6 +6602,10 @@ def _ai_route_by_rules(
             "Хорошо, отключаю автопомощника в этом чате — позвал продавца, дальше он ответит сам!"
         )
         return f"{tag} {body}", True, "отключение AI по просьбе покупателя"
+
+    # Если живой продавец уже подключился к диалогу — не перебиваем жёсткими шаблонами, передаём полный контекст в LLM
+    if has_manual_seller:
+        return None
 
     # 3. Покупатель прислал ссылку на видео или скриншот проблемы
     is_vid_link = bool(_RE_BUYER_VIDEO_LINK.search(txt))
@@ -6479,7 +6648,7 @@ def _ai_route_by_rules(
 
     # 5. Предпродажный вопрос про промокоды / привязки / возврат при несоответствии (без жёстких обещаний!)
     if not _RE_BUYER_LOGIN_ERROR.search(txt) and (
-        _RE_BUYER_PRESALE_PROMO.search(txt) or (was_promo and _RE_BUYER_COND_RETURN.search(txt))
+        _RE_BUYER_PRESALE_PROMO.search(txt) or (was_promo and not has_order_ctx and _RE_BUYER_COND_RETURN.search(txt))
     ):
         if has_order_ctx and re.search(r"(?:уже\s*(?:юза|использова|введ|привязан)|тут\s+привязк|привязка\s+есть|промо\s*(?:юза|введ|использова))", txt, re.I):
             body = (
@@ -6523,15 +6692,24 @@ def _ai_route_by_rules(
 
     # 7. Покупатель сообщил, что не записывал видео при покупке или сомневается в сервере
     if _RE_BUYER_NO_VIDEO.search(txt):
-        body = (
-            "Got it — if you didn't record purchase, verify the server and disable 'New Authorization' in game ('I'm a guest' → Settings gear → Security → Information → New Authorization → Off). Then upload a short video of your current login attempt + screenshot of the error to YouTube / Google Drive and send it here — I've already called the seller!"
-            if is_en else
-            "Понял, если записи с момента покупки нет — проверь сервер и отключи «Новая авторизация» в игре («Я гость» → шестерёнка → «Безопасность» → «Информация» → «Новая авторизация» → выключить). Затем сними хотя бы текущую попытку входа на видео (YouTube, Google/Яндекс Диск) или скинь скриншот ошибки сюда в чат — продавца уже позвал!"
-        )
+        if gave_new_auth:
+            body = (
+                "Got it — if you don't have a recording from purchase, please send a screenshot of the error or a short video of your current login attempt (YouTube / Google Drive) here. I've notified the seller — they'll check!"
+                if is_en else
+                "Понял, если записи/доказательств с момента покупки нет — пришлите хотя бы скриншот текущей ошибки или короткое видео попытки входа (YouTube, Google/Яндекс Диск). Продавца уже позвал, он посмотрит!"
+            )
+        else:
+            body = (
+                "Got it — if you didn't record purchase, verify the server and disable 'New Authorization' in game ('I'm a guest' → Settings gear → Security → Information → New Authorization → Off). Then upload a short video of your current login attempt + screenshot of the error to YouTube / Google Drive and send it here — I've already called the seller!"
+                if is_en else
+                "Понял, если записи с момента покупки нет — проверь сервер и отключи «Новая авторизация» в игре («Я гость» → шестерёнка → «Безопасность» → «Информация» → «Новая авторизация» → выключить). Затем сними хотя бы текущую попытку входа на видео (YouTube, Google/Яндекс Диск) или скинь скриншот ошибки сюда в чат — продавца уже позвал!"
+            )
         return f"{tag} {body}", True, "нет записи покупки / вопрос по серверу"
 
     # 8. Ошибка входа («такого аккаунта нет / учётная запись не найдена / требует привязку / кикнуло»)
     if _RE_BUYER_LOGIN_ERROR.search(txt):
+        if gave_new_auth:
+            return None
         body = (
             "This usually happens when 'New Authorization' is turned on in the client. Tap 'I'm a guest' → Settings gear → Security → Information → disable 'New Authorization', then verify the server and log in with the order details. If it still fails, upload a video from the moment of purchase/login to YouTube, Google Drive or Yandex Disk (link access) and send it here — I've called the seller!"
             if is_en else
@@ -6551,7 +6729,10 @@ def _ai_route_by_rules(
 
     # 9. Короткое приветствие без конкретного вопроса
     if _RE_BUYER_GREETING.match(txt):
-        body = "Hi! Which listing or server are you interested in?" if is_en else "Привет! Подскажите, какой лот или сервер вас интересует?"
+        if has_order_ctx:
+            body = "Hi! How can I help with your order?" if is_en else "Привет! Подскажите, чем могу помочь по вашему заказу?"
+        else:
+            body = "Hi! Which listing or server are you interested in?" if is_en else "Привет! Подскажите, какой лот или сервер вас интересует?"
         return f"{tag} {body}", False, "приветствие"
 
     # 9.5. Короткое междометие/недоумение («эм», «мм», «ау», «??») — уточняем без преждевременной эскалации
@@ -6809,6 +6990,19 @@ async def ai_reply_task(chat_id: int):
                 log.info("AI: чат %s пропущен — это наша покупка (мы покупатель или написали первыми)", chat_id)
                 return
 
+            skip_for_manual, has_manual_after_order, last_manual_ts = _check_manual_seller_handoff(
+                msgs, acc.id, now_chk, bot_char=bot_char
+            )
+            if skip_for_manual:
+                ago_min = int(max(0, (now_chk - last_manual_ts) // 60)) if last_manual_ts is not None else -1
+                log.info(
+                    "AI: чат %s пропущен — диалог уже ведёт живой продавец (отвечал %s, handoff=%.1fч)",
+                    chat_id,
+                    f"{ago_min} мин назад" if ago_min >= 0 else "недавно",
+                    AI_MANUAL_HANDOFF_HOURS,
+                )
+                return
+
             # Защита от зацикленного спора: нормальный диалог идёт дальше, а при хождении по кругу
             # (или достижении аварийного потолка AI_MAX_TURNS) AI вежливо передаёт чат продавцу
             recent_turns = [t for t in _ai_reply_times.get(chat_id, []) if now_chk - t < AI_TURNS_WINDOW]
@@ -6846,29 +7040,9 @@ async def ai_reply_task(chat_id: int):
                 )
                 return
 
-            hist = []
-            for m in msgs[-LLM_HISTORY:]:
-                mtype = getattr(m, "type", enums.MessageTypes.NON_SYSTEM)
-                text = (m.text or "").strip()
-                if getattr(m, "image_link", None) and text in ("", "Изображение", "🖼 Изображение"):
-                    text = "[покупатель отправил скриншот/изображение]"
-                if not text:
-                    continue
-                if mtype is not enums.MessageTypes.NON_SYSTEM:
-                    if mtype in (
-                        enums.MessageTypes.ORDER_PURCHASED,
-                        enums.MessageTypes.ORDER_CONFIRMED,
-                        enums.MessageTypes.ORDER_REOPENED,
-                        enums.MessageTypes.REFUND,
-                    ):
-                        hist.append({"role": "user", "content": f"[Событие FunPay: {text[:180]}]"})
-                    continue
-                if m.author_id == acc.id:
-                    hist.append({"role": "assistant",
-                                 "content": text.replace(bot_char, "", 1)})
-                else:
-                    who = getattr(m, "author_name", None) or chat_names.get(chat_id, "покупатель")
-                    hist.append({"role": "user", "content": f"{who}: {text}"})
+            hist, latest_orders, seller_notes = _build_ai_history_and_context(
+                msgs, acc.id, chat_names.get(chat_id, ""), bot_char=bot_char, max_items=LLM_HISTORY
+            )
             if not any(item["role"] == "user" for item in hist):
                 log.info("AI: чат %s пропущен — в истории нет сообщений покупателя (msgs=%d)", chat_id, len(msgs))
                 return
@@ -6914,13 +7088,14 @@ async def ai_reply_task(chat_id: int):
                     for m in msgs
                 )
             )
-            _, _, media_order_ctx = _recent_media_ctx(hist[-8:])
+            _, _, media_order_ctx = _recent_media_ctx(hist[-12:])
             has_order_ctx = has_real_order or media_order_ctx or bool(_ai_video_state.get(chat_id))
             routed = _ai_route_by_rules(
                 buyer_last,
                 has_image=only_image or (escalated_active and buyer_has_image),
-                recent_msgs=hist[-8:],
+                recent_msgs=hist[-12:],
                 has_order=has_order_ctx,
+                has_manual_seller=has_manual_after_order,
             )
             if routed is not None and escalated_active and _ai_video_state.get(chat_id):
                 if routed[2] in ("критическая жалоба/спор", "инструкция входа / Новая авторизация", "вопрос по балансу/уровню/имуществу"):
@@ -6934,6 +7109,16 @@ async def ai_reply_task(chat_id: int):
             else:
                 need_intro = False
                 sys_prompt = AI_SYSTEM_PROMPT + _shop_context_snippet()
+                if latest_orders:
+                    sys_prompt += "\n[ПОСЛЕДНИЕ ЗАКАЗЫ/СОБЫТИЯ В ЧАТЕ:\n- " + "\n- ".join(latest_orders) + "]"
+                if seller_notes:
+                    seller_nick = getattr(acc, "username", None) or "Продавец"
+                    sys_prompt += (
+                        f"\n[ЖИВЫЕ СООБЩЕНИЯ ПРОДАВЦА ({seller_nick}) — ГЛАВНЫЙ ПРИОРИТЕТ, "
+                        "СТРОГО УЧИТЫВАЙ И НЕ ПРОТИВОРЕЧЬ ИМ И НЕ ПРОСИ ДРУГОЕ:\n- "
+                        + "\n- ".join(seller_notes)
+                        + "]"
+                    )
                 if not has_order_ctx:
                     sys_prompt += (
                         "\n[СТАТУС ОПЛАТЫ: В истории этого чата НЕТ оплаченного заказа. "
@@ -6961,7 +7146,8 @@ async def ai_reply_task(chat_id: int):
                         "\n[ЕСЛИ ТУПИК: Только если покупатель >= 3 раз повторяет одно и то же по кругу и диалог явно зашёл в тупик — "
                         "вежливо передай чат продавцу и добавь тег [STOP_AI].]"
                     )
-                messages = [{"role": "system", "content": sys_prompt}] + hist[-LLM_HISTORY:]
+                clean_hist = [{"role": h["role"], "content": h["content"]} for h in hist[-LLM_HISTORY:]]
+                messages = [{"role": "system", "content": sys_prompt}] + clean_hist
                 raw_reply = None
                 try:
                     raw_reply = await asyncio.to_thread(_llm_request, messages)

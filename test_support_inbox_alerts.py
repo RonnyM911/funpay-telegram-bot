@@ -220,5 +220,116 @@ class TestSupportTicketsParserAndAlerts(unittest.TestCase):
         self.assertIn("НИКОГДА не отвечай категорично", bot.AI_SYSTEM_PROMPT)
 
 
+class TestAiContextAndManualHandoff(unittest.TestCase):
+    @staticmethod
+    def _msg(author_id, text, mtype=None, author_name=None, html="", image_link=None):
+        return SimpleNamespace(
+            author_id=author_id,
+            text=text,
+            type=mtype or bot.enums.MessageTypes.NON_SYSTEM,
+            author_name=author_name,
+            html=html,
+            image_link=image_link,
+        )
+
+    def test_classify_own_msg(self):
+        self.assertEqual(bot._classify_own_msg(f"{bot.AI_TAG_RU} Подскажите, какой лот?"), "ai")
+        self.assertEqual(
+            bot._classify_own_msg("🙏 Незабудь подтвердить и оставить отзыв пожалуйста 🥺❤️\nhttps://funpay.com"),
+            "auto",
+        )
+        self.assertEqual(
+            bot._classify_own_msg("🔥 Данные от твоего аккаунта:\nНик: Test\nПароль: 123"),
+            "auto",
+        )
+        self.assertEqual(bot._classify_own_msg("Старую регистрацию включите"), "seller")
+        self.assertEqual(bot._classify_own_msg("Ник: NewOne Пароль: 999 — пробуй этот"), "seller")
+
+    def test_manual_seller_handoff_and_order_reset(self):
+        acc_id = 100
+        now_ts = 1_700_000_000.0
+        # 1. Только автовыдача + напоминалка -> НЕ считается ручным перехватом продавца
+        msgs_auto_only = [
+            self._msg(0, "Покупатель оплатил заказ #ORD111", bot.enums.MessageTypes.ORDER_PURCHASED),
+            self._msg(acc_id, "🔥 Данные от твоего аккаунта:\nНик: n\nПароль: p"),
+            self._msg(acc_id, "🙏 Незабудь подтвердить и оставить отзыв"),
+            self._msg(200, "неверный пароль", author_name="Buyer"),
+        ]
+        skip, manual, _ = bot._check_manual_seller_handoff(msgs_auto_only, acc_id, now_ts=now_ts)
+        self.assertFalse(skip)
+        self.assertFalse(manual)
+
+        # 2. Продавец лично ответил (без html-времени, свежий диалог) -> AI замолкает
+        msgs_manual = msgs_auto_only + [
+            self._msg(acc_id, "Старую регистрацию включите"),
+            self._msg(200, "Так старую ставил", author_name="Buyer"),
+        ]
+        skip2, manual2, _ = bot._check_manual_seller_handoff(msgs_manual, acc_id, now_ts=now_ts)
+        self.assertTrue(skip2)
+        self.assertTrue(manual2)
+
+        # 3. Новый оплаченный заказ от того же покупателя сбрасывает прошлый ручной handoff
+        msgs_new_order = msgs_manual + [
+            self._msg(0, "Покупатель оплатил заказ #ORD222", bot.enums.MessageTypes.ORDER_PURCHASED),
+            self._msg(acc_id, "🔥 Данные от твоего аккаунта:\nНик: n2\nПароль: p2"),
+            self._msg(200, "ошибка входа", author_name="Buyer"),
+        ]
+        skip3, manual3, _ = bot._check_manual_seller_handoff(msgs_new_order, acc_id, now_ts=now_ts)
+        self.assertFalse(skip3)
+        self.assertFalse(manual3)
+
+    def test_history_builder_preserves_order_and_seller_notes_without_promo_false_positive(self):
+        acc_id = 100
+        long_order = (
+            "Покупатель Kochkentik2026 оплатил заказ #P9VXYN85. "
+            "АККАУНТ НА 31 УРОВНЕ + ТРАМПЛИН + ЛОДКА + 31 УР | СЕРВЕР 39 | БЕЗ ПРИВЯЗОК | МОМЕНТАЛЬНАЯ ВЫДАЧА"
+        )
+        msgs = [
+            self._msg(0, long_order, bot.enums.MessageTypes.ORDER_PURCHASED),
+            self._msg(acc_id, "🔥 Данные от твоего аккаунта:\nНик: test\nПароль: 123"),
+            self._msg(acc_id, "🙏 Незабудь подтвердить и оставить отзыв пожалуйста"),
+            self._msg(acc_id, "Снимите видео с момента покупки, пожалуйста"),
+            self._msg(200, "Доков нет", author_name="Kochkentik2026"),
+            self._msg(200, "уважаемый можно вернуть аккаунт?", author_name="Kochkentik2026"),
+        ]
+        hist, orders, seller_notes = bot._build_ai_history_and_context(msgs, acc_id, "Kochkentik2026", max_items=20)
+        self.assertEqual(len(orders), 1)
+        self.assertIn("СЕРВЕР 39 | БЕЗ ПРИВЯЗОК", orders[0])
+        self.assertIn("Снимите видео с момента покупки, пожалуйста", seller_notes)
+        self.assertTrue(any("[ПРОДАВЕЦ ЛИЧНО]:" in h["content"] for h in hist))
+        # Старый спам-напоминалка удалён из середины истории
+        self.assertFalse(any("Незабудь подтвердить" in h["content"] for h in hist))
+        # «БЕЗ ПРИВЯЗОК» в названии заказа не должно ставить was_promo=True
+        no_rec, _, _, was_promo = bot._recent_ctx_flags(hist)
+        self.assertTrue(no_rec)
+        self.assertFalse(was_promo)
+
+    def test_rules_respect_manual_handoff_and_no_repeat_new_auth(self):
+        # 1. Если продавец в треде (has_manual_seller=True) — шаблоны #3-#11 уступают место LLM,
+        # но правило #1 (контакты/мессенджеры) продолжает работать.
+        self.assertIsNone(bot._ai_route_by_rules("Доков нет", has_order=True, has_manual_seller=True))
+        offsite = bot._ai_route_by_rules("напиши мне в тг @user123", has_order=True, has_manual_seller=True)
+        self.assertIsNotNone(offsite)
+        self.assertIn("запрещено обмениваться контактами", offsite[0])
+
+        # 2. Если уже советовали старую регистрацию / Новую авторизацию — правило #8 не зацикливается
+        hist_tried = [
+            {"role": "assistant", "content": "[ПРОДАВЕЦ ЛИЧНО]: Старую регистрацию включите"},
+            {"role": "user", "content": "Buyer: Так старую ставил"},
+        ]
+        self.assertIsNone(bot._ai_route_by_rules("такого аккаунта нету", recent_msgs=hist_tried, has_order=True))
+
+        # И при «Доков нет» после старой авторизации правило #7 не просит её выключать заново
+        res_no_doc = bot._ai_route_by_rules("Доков нет", recent_msgs=hist_tried, has_order=True)
+        self.assertIsNotNone(res_no_doc)
+        self.assertNotIn("Новую авторизацию", res_no_doc[0])
+        self.assertNotIn("Новая авторизация", res_no_doc[0])
+
+        # 3. Приветствие при активном заказе не спрашивает «какой лот интересует»
+        greet_order = bot._ai_route_by_rules("привет", has_order=True)
+        self.assertIsNotNone(greet_order)
+        self.assertIn("по вашему заказу", greet_order[0])
+
+
 if __name__ == "__main__":
     unittest.main()
