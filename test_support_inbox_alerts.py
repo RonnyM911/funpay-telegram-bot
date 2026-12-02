@@ -195,6 +195,30 @@ class TestSupportTicketsParserAndAlerts(unittest.TestCase):
             bot.reminders_last.update(orig_reminders)
             bot.acc = orig_acc
 
+    def test_cautious_promo_and_bindings_reply(self):
+        for q in (
+            "ютуб промо вводил?",
+            "промокоды не использовались?",
+            "привязки есть на аккаунте?",
+        ):
+            res = bot._ai_route_by_rules(q, has_order=False)
+            self.assertIsNotNone(res)
+            reply, esc_flag, _ = res
+            self.assertFalse(esc_flag)
+            self.assertNotIn("промокоды (включая YouTube) не вводились и привязок на аккаунте нет", reply)
+            self.assertIn("зависит от конкретного", reply.lower())
+
+        res_cond = bot._ai_route_by_rules("если промо уже вводили то замена будет?", has_order=False)
+        self.assertIsNotNone(res_cond)
+        self.assertNotIn("привязок на аккаунтах нет", res_cond[0].lower())
+        self.assertIn("зависит от конкретного", res_cond[0].lower())
+
+        res_post = bot._ai_route_by_rules("тут промо уже юзаный!", has_order=True)
+        self.assertIsNotNone(res_post)
+        self.assertTrue(res_post[1])
+
+        self.assertIn("НИКОГДА не отвечай категорично", bot.AI_SYSTEM_PROMPT)
+
 
 if __name__ == "__main__":
     unittest.main()
