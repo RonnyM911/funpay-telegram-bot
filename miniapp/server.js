@@ -160,12 +160,75 @@ function serveStatic(reqPath, res) {
   fs.createReadStream(targetFile).pipe(res);
 }
 
+let tgSdkCache = { body: null, fetchedAt: 0 };
+const TG_SDK_FALLBACK = `(function(){
+  if (window.Telegram && window.Telegram.WebApp) return;
+  var hash = (window.location.hash || "").replace(/^#/, "");
+  var params = new URLSearchParams(hash);
+  var initData = params.get("tgWebAppData") || "";
+  window.Telegram = window.Telegram || {};
+  window.Telegram.WebApp = {
+    initData: initData,
+    initDataUnsafe: {},
+    version: params.get("tgWebAppVersion") || "7.0",
+    platform: params.get("tgWebAppPlatform") || "unknown",
+    ready: function(){},
+    expand: function(){},
+    close: function(){},
+    BackButton: { show: function(){}, hide: function(){}, onClick: function(){} },
+    HapticFeedback: { impactOccurred: function(){}, notificationOccurred: function(){} }
+  };
+})();`;
+
+function fetchTelegramSdk() {
+  return new Promise((resolve) => {
+    const req = https.get(
+      "https://telegram.org/js/telegram-web-app.js",
+      { timeout: 8000, headers: { "User-Agent": "Mozilla/5.0" } },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          resolve(text.includes("WebApp") ? text : null);
+        });
+      }
+    );
+    req.on("timeout", () => { req.destroy(); resolve(null); });
+    req.on("error", () => resolve(null));
+  });
+}
+
+async function serveTelegramSdk(res) {
+  const now = Date.now();
+  if (!tgSdkCache.body || now - tgSdkCache.fetchedAt > 12 * 3600 * 1000) {
+    const fresh = await fetchTelegramSdk();
+    if (fresh) {
+      tgSdkCache = { body: fresh, fetchedAt: now };
+    }
+  }
+  const out = tgSdkCache.body || TG_SDK_FALLBACK;
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+  res.setHeader("Cache-Control", tgSdkCache.body ? "public, max-age=3600" : "no-store");
+  res.end(out);
+}
+
 const server = http.createServer(async (req, res) => {
   const pathname = (req.url || "/").split("?")[0];
   if (pathname === "/_up") {
     res.statusCode = 200;
     res.setHeader("Content-Type", "text/plain");
     res.end("ok");
+    return;
+  }
+  if (pathname === "/telegram-web-app.js") {
+    await serveTelegramSdk(res);
     return;
   }
   if (pathname === "/health" || pathname.startsWith("/api/")) {

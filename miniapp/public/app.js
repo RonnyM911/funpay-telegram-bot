@@ -1,8 +1,31 @@
 (() => {
   const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
   if (tg) {
-    tg.ready();
-    tg.expand();
+    try { tg.ready(); tg.expand(); } catch (_) {}
+  }
+
+  function getInitData() {
+    if (tg && tg.initData) {
+      try { sessionStorage.setItem("fp_init_data", tg.initData); } catch (_) {}
+      return tg.initData;
+    }
+    try {
+      const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+      const fromHash = hashParams.get("tgWebAppData") || "";
+      if (fromHash) {
+        sessionStorage.setItem("fp_init_data", fromHash);
+        return fromHash;
+      }
+      const searchParams = new URLSearchParams(window.location.search || "");
+      const fromQuery = searchParams.get("tgWebAppData") || "";
+      if (fromQuery) {
+        sessionStorage.setItem("fp_init_data", fromQuery);
+        return fromQuery;
+      }
+      return sessionStorage.getItem("fp_init_data") || "";
+    } catch (_) {
+      return "";
+    }
   }
 
   const state = {
@@ -94,7 +117,7 @@
       try {
         const headers = {
           "Content-Type": "application/json",
-          "X-Telegram-Init-Data": tg ? (tg.initData || "") : "",
+          "X-Telegram-Init-Data": getInitData(),
           ...(opts.headers || {}),
         };
         const res = await fetch(path, {
