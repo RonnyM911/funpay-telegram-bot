@@ -639,6 +639,66 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertEqual(srv._chat_avatars.get(10), "https://sfunpay.com/s/avatar/ab/cd/test.jpg")
         self.assertNotIn(11, srv._chat_avatars)
 
+    def test_lots_filter_only_black_russia_and_real_title(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        prof_html = (
+            '<div class="offer">'
+            '  <div class="offer-list-title"><h3>Аккаунты Black Russia</h3>'
+            '    <a href="/lots/1442/trade">Управление</a>'
+            '  </div>'
+            '  <a class="tc-item" href="/lots/offer?id=101"><div class="tc-server">№10 Black</div><div class="tc-desc-text">Acc 1</div><div class="tc-amount">1</div><div class="tc-price">21 ₽</div></a>'
+            '</div>'
+            '<div class="offer">'
+            '  <div class="offer-list-title"><h3>Гайды Другая Игра</h3>'
+            '    <a href="/lots/9999/trade">Управление</a>'
+            '  </div>'
+            '  <a class="tc-item" href="/lots/offer?id=202"><div class="tc-server">RU</div><div class="tc-desc-text">Guide PDF</div><div class="tc-amount">10</div><div class="tc-price">100 ₽</div></a>'
+            '</div>'
+        )
+        trade_1442_html = (
+            '<h1>Ваши предложения</h1>'
+            '<a class="tc-item" href="/lots/offerEdit?offer=101"><div class="tc-server">№10 Black</div><div class="tc-desc-text">Acc Black</div><div class="tc-amount">1</div><div class="tc-price">21 ₽</div></a>'
+            '<a class="tc-item" href="/lots/offerEdit?offer=102"><div class="tc-server">№4 Yellow</div><div class="tc-desc-text">Acc Yellow</div><div class="tc-amount">1</div><div class="tc-price">35 ₽</div></a>'
+            '<a class="tc-item warning" href="/lots/offerEdit?offer=103"><div class="tc-server">№1 Red</div><div class="tc-desc-text">Acc Red</div><div class="tc-amount">0</div><div class="tc-price">15 ₽</div></a>'
+        )
+
+        def _fake_method(meth, ep, *args, **kwargs):
+            if ep.startswith("users/"):
+                return SimpleNamespace(content=prof_html.encode("utf-8"))
+            if ep == "lots/1442/trade":
+                return SimpleNamespace(content=trade_1442_html.encode("utf-8"))
+            if ep == "lots/calc":
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "methods": [
+                            {"name": "Банковская карта RU", "price": "39.00", "unit": "₽", "pos": 1},
+                            {"name": "СБП (оплата по QR)", "price": "38.50", "unit": "₽", "pos": 2},
+                        ]
+                    },
+                )
+            raise AssertionError(f"Unexpected non-BR scrape: {ep}")
+
+        # Mock prof_html has buyer price "23 ₽" for offer 101 so we verify active lot gets buyer_price_str without extra calc call
+        prof_html = prof_html.replace('<div class="tc-price">21 ₽</div>', '<div class="tc-price">23 ₽</div>', 1)
+
+        acc = SimpleNamespace(id=777, method=_fake_method)
+        srv = ws.MiniAppServer({"get_acc": lambda: acc, "_raise_node_unlock": {}})
+        res = asyncio.run(srv._api_lots("", "all", "", True, scope="br"))
+        self.assertEqual(res["total"], 3)
+        self.assertEqual([x["id"] for x in res["lots"]], [101, 102, 103])
+        self.assertTrue(all(x["node_title"] == "Аккаунты Black Russia" for x in res["lots"]))
+        self.assertEqual(res["nodes"], [{"id": 1442, "title": "Аккаунты Black Russia"}])
+        self.assertEqual(res["lots"][0]["buyer_price_str"], "23 ₽")
+        self.assertEqual(res["lots"][1]["buyer_price_str"], "38.50 ₽")
+
+        calc = asyncio.run(srv._api_lots_calc(1442, 35.0))
+        self.assertEqual(calc["buyer_price"], 38.5)
+        self.assertEqual(calc["buyer_price_str"], "38.50 ₽")
+        self.assertEqual(len(calc["methods"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

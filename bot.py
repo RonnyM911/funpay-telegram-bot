@@ -125,6 +125,13 @@ WEBAPP_PROXY_SECRET = os.getenv("WEBAPP_PROXY_SECRET", "").strip()
 WEBAPP_TLS_CERT = os.getenv("WEBAPP_TLS_CERT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp_cert.pem")).strip()
 WEBAPP_TLS_KEY = os.getenv("WEBAPP_TLS_KEY", os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp_key.pem")).strip()
 WEBAPP_ENABLED = int(os.getenv("WEBAPP_ENABLED", "1"))
+BLRU_SYNC_TOKEN = os.getenv("BLRU_SYNC_TOKEN", "").strip()
+BLRU_DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "blru_accounts_db.json")
+try:
+    from blru_autolist import BlruAutoListManager as _BlruManagerCls
+    blru_manager: _BlruManagerCls | None = _BlruManagerCls(BLRU_DB_FILE, env_sync_token=BLRU_SYNC_TOKEN)
+except Exception as _blru_imp_err:
+    blru_manager = None
 _webapp_server = None
 
 
@@ -1685,6 +1692,8 @@ async def purge_loop():
                     for lid in rem_set:
                         _find_on_sale_by_lot.pop(lid, None)
                 _invalidate_find_cache(lots=True, sells=False)
+                if blru_manager is not None and blru_manager.is_enabled():
+                    _schedule_blru_reconcile(delay_sec=1.0)
         except Exception:
             log.exception("Ошибка цикла автоудаления пустых лотов")
 
@@ -1693,6 +1702,154 @@ async def purge_loop():
             await asyncio.wait_for(_purge_event.wait(), timeout=max(300.0, PURGE_INTERVAL_MINUTES * 60))
         except asyncio.TimeoutError:
             _purge_full_requested = True
+
+
+_blru_event: asyncio.Event | None = None
+_blru_loop_ref: asyncio.AbstractEventLoop | None = None
+_blru_ready_at: float = 0.0
+
+
+def _schedule_blru_reconcile(delay_sec: float = 0.0):
+    """Будит 24/7 цикл проверки удалений и автовыставления аккаунтов BlRu."""
+    global _blru_ready_at
+    if blru_manager is None:
+        return
+    target = time.time() + max(0.0, float(delay_sec or 0.0))
+    if target > _blru_ready_at:
+        _blru_ready_at = target
+    ev = _blru_event
+    lp = _blru_loop_ref
+    if ev is not None and lp is not None and not lp.is_closed():
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is lp:
+            ev.set()
+        else:
+            lp.call_soon_threadsafe(ev.set)
+
+
+def _blru_record_order_sync(oid: str, parsed_order: dict | None = None, order_obj=None) -> None:
+    if blru_manager is None or not oid:
+        return
+    rec = parsed_order if isinstance(parsed_order, dict) else (orders_acc_cache.get(str(oid)) or {})
+    entries = list(rec.get("entries") or [])
+    first = entries[0] if entries else {}
+    nick = str(first.get("nick") or "").strip()
+    srv = str(first.get("server") or rec.get("server") or "").strip()
+    buyer = str(rec.get("buyer") or getattr(order_obj, "buyer_username", "") or "").strip()
+    status_name = str(
+        getattr(getattr(order_obj, "status", None), "name", None)
+        or rec.get("status_name")
+        or "PAID"
+    )
+    offer_id = getattr(order_obj, "lot_id", None) or getattr(order_obj, "offer_id", None) or rec.get("lot_id") or 0
+    desc = str(getattr(order_obj, "description", "") or rec.get("title") or "")
+    sub_id = getattr(getattr(order_obj, "subcategory", None), "id", None)
+    is_br = bool(sub_id == 1442 or (order_obj is not None and _is_black_russia_account_order(order_obj)))
+    res = blru_manager.handle_order_event(
+        str(oid),
+        offer_id=offer_id,
+        nickname=nick,
+        server=srv,
+        buyer=buyer,
+        status_name=status_name,
+        description=desc,
+        is_black_russia=is_br,
+    )
+    if res.get("matched_key") or res.get("queued_deletion"):
+        log.info(
+            "BlRu заказ #%s зафиксирован (key=%s, offer_id=%s, del_queue=%s)",
+            oid, res.get("matched_key"), res.get("offer_id"), res.get("queued_deletion"),
+        )
+
+
+def _blru_reconcile_now(force_fill: bool = False, max_publish: int = 1) -> dict:
+    if blru_manager is None:
+        return {"ok": False, "error": "blru_manager недоступен"}
+    res = blru_manager.reconcile_and_fill(
+        acc,
+        orders_cache=orders_acc_cache,
+        acc_method_retry=_acc_method_retry,
+        delete_offer_fn=_delete_empty_offer,
+        force_fill=force_fill,
+        max_publish=max_publish,
+    )
+    if res.get("published") or (res.get("verified_deletions", {}).get("confirmed")) or res.get("purged_extra"):
+        global _lots_cache_ts
+        _lots_cache_ts = 0.0
+        _invalidate_find_cache(lots=True, sells=False)
+        if _webapp_server is not None:
+            _webapp_server._invalidate("all_lots_br")
+            _webapp_server._invalidate("all_lots_full")
+    return res
+
+
+def _blru_publish_now(fp_key: str | None = None, custom_price: int | None = None, count: int = 1) -> list[dict]:
+    if blru_manager is None:
+        return []
+    out = []
+    if fp_key:
+        r = blru_manager.publish_account_to_funpay(
+            acc, fp_key=fp_key, custom_price=custom_price, acc_method_retry=_acc_method_retry
+        )
+        out.append(r)
+    else:
+        for idx in range(max(1, min(20, int(count or 1)))):
+            if idx > 0:
+                time.sleep(2.0)
+            r = blru_manager.publish_account_to_funpay(acc, acc_method_retry=_acc_method_retry)
+            out.append(r)
+            if not r.get("ok"):
+                break
+    if any(x.get("ok") for x in out):
+        global _lots_cache_ts
+        _lots_cache_ts = 0.0
+        _invalidate_find_cache(lots=True, sells=False)
+        if _webapp_server is not None:
+            _webapp_server._invalidate("all_lots_br")
+            _webapp_server._invalidate("all_lots_full")
+    return out
+
+
+async def blru_autolist_loop():
+    """24/7 цикл проверки удаления купленных лотов и автовыставления из очереди BlRu."""
+    global _blru_event, _blru_loop_ref
+    if blru_manager is None:
+        return
+    _blru_loop_ref = asyncio.get_running_loop()
+    _blru_event = asyncio.Event()
+    await asyncio.sleep(25.0)
+    while True:
+        try:
+            wait_sec = _blru_ready_at - time.time()
+            if wait_sec > 0.2:
+                await asyncio.sleep(min(wait_sec, 15.0))
+            if blru_manager.is_enabled() or blru_manager.has_blocking_pending_deletions():
+                res = await asyncio.to_thread(_blru_reconcile_now, False, 1)
+                pub = res.get("published") or []
+                for item in pub:
+                    try:
+                        await notify(
+                            f"🤖 <b>Автовыставление BlRu</b>\n"
+                            f"🆕 Выставлен: <b>{esc(item.get('nickname') or '')}</b> [{esc(item.get('server') or '')}]\n"
+                            f"💰 Цена: <b>{esc(item.get('price'))} ₽</b> · Лот <code>#{esc(item.get('offer_id') or '?')}</code>"
+                        )
+                    except Exception:
+                        pass
+                # Если всё ещё ждём подтверждения исчезновения проданного лота — повторим скоро
+                if blru_manager.has_blocking_pending_deletions():
+                    _schedule_blru_reconcile(delay_sec=10.0)
+        except Exception:
+            log.exception("Ошибка цикла автовыставления BlRu")
+
+        try:
+            _blru_event.clear()
+            timeout = 12.0 if (blru_manager and blru_manager.has_blocking_pending_deletions()) else 75.0
+            await asyncio.wait_for(_blru_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
 
 
 def _is_ticket_closed(status: str) -> bool:
@@ -5144,16 +5301,35 @@ async def _bg_warmup_find(delay: float = 6.0, force_refresh: bool = False):
 
 
 async def _bg_cache_order(oid: str, order_obj=None):
-    """Тихо кэширует новый/обновлённый заказ в фоне для мгновенного /find."""
+    """Тихо кэширует новый/обновлённый заказ в фоне для мгновенного /find и BlRu 24/7."""
+    parsed = None
     try:
         await asyncio.sleep(0.3)
-        await asyncio.to_thread(_cache_sold_order_by_id, str(oid))
-        if order_obj is not None:
+        for attempt in range(2):
+            try:
+                parsed = await asyncio.to_thread(_cache_sold_order_by_id, str(oid))
+                break
+            except Exception as exc:
+                if attempt == 0:
+                    await asyncio.sleep(2.0)
+                else:
+                    log.debug("Не удалось загрузить заказ #%s: %s", oid, exc)
+        if order_obj is not None and parsed is not None:
             meta = _order_meta_from_obj(order_obj)
             with _orders_acc_lock:
                 if str(oid) in orders_acc_cache:
                     orders_acc_cache[str(oid)].update(meta)
-        await asyncio.to_thread(_save_orders_acc_cache)
+                    parsed = dict(orders_acc_cache[str(oid)])
+        if parsed is not None:
+            await asyncio.to_thread(_save_orders_acc_cache)
+    except Exception:
+        pass
+    try:
+        await asyncio.to_thread(_blru_record_order_sync, str(oid), parsed, order_obj)
+        _schedule_blru_reconcile(delay_sec=8.0)
+    except Exception:
+        pass
+    try:
         _invalidate_find_cache(lots=True, sells=True)
         await _bg_warmup_find(delay=0.2, force_refresh=False)
     except Exception:
@@ -7614,6 +7790,7 @@ async def handle_event(event):
                     _seen_new_orders.pop(old_k, None)
         sub_id = getattr(getattr(o, "subcategory", None), "id", None)
         _schedule_purge([int(sub_id), 1442] if sub_id else [1442])
+        _schedule_blru_reconcile(delay_sec=9.0)
         _lots_cache_ts = 0.0
         _invalidate_stats_cache(keep_raw=True)
         _schedule_stats_refresh(4.0)
@@ -7640,6 +7817,8 @@ async def handle_event(event):
         _schedule_stats_refresh(4.0)
         if oid_s:
             _invalidate_find_cache(lots=False, sells=True)
+            if "REFUND" in str(status).upper():
+                await asyncio.to_thread(_blru_record_order_sync, oid_s, prev_rec, o)
         # Подтверждение заказа уже присылает подробное уведомление «✅ Заказ подтверждён» из чата —
         # дублирующее «Статус заказа изменился: CLOSED» пользователю не отправляем.
         if str(status).upper() == "CLOSED":
@@ -7840,6 +8019,10 @@ async def main():
     # Автоподнятие лотов (кнопка «Поднять» по кулдауну)
     asyncio.create_task(raise_loop())
 
+    # 24/7 автовыставление аккаунтов BlRu (очередь, удаление проданных, слоты)
+    if blru_manager is not None:
+        asyncio.create_task(blru_autolist_loop())
+
     # Встроенный HTTP/TLS API-сервер для Telegram Mini App (нефатальный)
     if WEBAPP_ENABLED and WEBAPP_PROXY_SECRET:
         try:
@@ -7892,6 +8075,11 @@ async def main():
                 "_parse_ai_reply": _parse_ai_reply,
                 "AI_SYSTEM_PROMPT": AI_SYSTEM_PROMPT,
                 "LOG_FILE": LOG_FILE,
+                "blru_manager": blru_manager,
+                "_blru_reconcile_now": _blru_reconcile_now,
+                "_blru_publish_now": _blru_publish_now,
+                "_schedule_blru_reconcile": _schedule_blru_reconcile,
+                "_acc_method_retry": _acc_method_retry,
             }
             _webapp_server = _ws_mod.MiniAppServer(_wa_ctx)
             await _webapp_server.start(

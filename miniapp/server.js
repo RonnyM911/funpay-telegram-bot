@@ -96,6 +96,12 @@ async function proxyToBot(req, res) {
   if (req.headers["x-telegram-init-data"]) {
     outHeaders["x-telegram-init-data"] = req.headers["x-telegram-init-data"];
   }
+  if (req.headers["x-blru-token"]) {
+    outHeaders["x-blru-token"] = req.headers["x-blru-token"];
+  }
+  if (req.headers["authorization"]) {
+    outHeaders["authorization"] = req.headers["authorization"];
+  }
 
   const options = {
     protocol: targetUrl.protocol,

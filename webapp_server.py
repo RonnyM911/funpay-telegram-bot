@@ -474,11 +474,29 @@ def parse_offer_form_html(html_text: str, node_id: int, offer_id: int) -> dict:
     }
 
 
-def parse_trade_node_offers(html_text: str, node_id: int) -> tuple[str, list[dict]]:
+_GENERIC_OFFER_HEADERS = {"ваши предложения", "мои предложения", "your offers", "my offers", ""}
+
+
+def _is_black_russia_node(node_id: int, title: str = "") -> bool:
+    t = (title or "").strip().lower()
+    return int(node_id) == 1442 or "black russia" in t or "блек раш" in t
+
+
+def parse_trade_node_offers(html_text: str, node_id: int, default_title: str = "") -> tuple[str, list[dict]]:
     """Парсит https://funpay.com/lots/<node_id>/trade — ВСЕ лоты (активные, выключенные, пустые)."""
     soup = BeautifulSoup(html_text or "", "html.parser")
+    node_title = (default_title or "").strip()
     h1 = soup.select_one("h1")
-    node_title = h1.get_text(" ", strip=True) if h1 else f"Раздел #{node_id}"
+    h1_txt = h1.get_text(" ", strip=True) if h1 else ""
+    if h1_txt and h1_txt.strip().lower() not in _GENERIC_OFFER_HEADERS:
+        node_title = h1_txt
+    if not node_title or node_title.strip().lower() in _GENERIC_OFFER_HEADERS:
+        crumbs = [c.get_text(" ", strip=True) for c in soup.select(".breadcrumb li, ol.breadcrumb li") if c.get_text(strip=True)]
+        crumbs = [c for c in crumbs if c.lower() not in _GENERIC_OFFER_HEADERS and "funpay" not in c.lower()]
+        if crumbs:
+            node_title = " • ".join(crumbs[-2:]) if len(crumbs) >= 2 else crumbs[-1]
+    if not node_title or node_title.strip().lower() in _GENERIC_OFFER_HEADERS:
+        node_title = "Аккаунты Black Russia" if int(node_id) == 1442 else f"Раздел #{node_id}"
     offers = []
     for a in soup.select('a.tc-item[href*="offer="]'):
         href = a.get("href", "")
@@ -720,6 +738,15 @@ class MiniAppServer:
 
     # ---- Router + Auth ----
 
+    def _extract_blru_token(self, headers: dict[str, str]) -> str:
+        tok = str(headers.get("x-blru-token") or "").strip()
+        if tok:
+            return tok
+        auth = str(headers.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return ""
+
     async def dispatch(
         self,
         method: str,
@@ -728,6 +755,32 @@ class MiniAppServer:
         headers: dict[str, str],
         body_bytes: bytes,
     ) -> tuple[int, dict]:
+        # Отдельный канал синхронизации ПК BlRu (без Telegram initData, с криптостойким X-Blru-Token)
+        if path in ("/api/blru/sync", "/api/blru/sync/ping"):
+            mgr = self.ctx.get("blru_manager")
+            expected_secret = str(self.ctx.get("WEBAPP_PROXY_SECRET", "") or "")
+            if headers.get("x-proxy-secret") and not verify_proxy_secret(headers, expected_secret):
+                return 403, {"ok": False, "error": "Forbidden proxy"}
+            if mgr is None or not mgr.verify_sync_token(self._extract_blru_token(headers)):
+                return 403, {"ok": False, "error": "Invalid BlRu sync token"}
+            body_sync: dict = {}
+            if body_bytes:
+                try:
+                    body_sync = json.loads(body_bytes.decode("utf-8"))
+                    if not isinstance(body_sync, dict):
+                        return 400, {"ok": False, "error": "JSON body must be object"}
+                except Exception:
+                    return 400, {"ok": False, "error": "Invalid JSON body"}
+            try:
+                if path == "/api/blru/sync/ping" and method == "GET":
+                    return 200, {"ok": True, "data": await self._api_blru_sync_ping()}
+                if path == "/api/blru/sync" and method == "POST":
+                    return 200, {"ok": True, "data": await self._api_blru_sync(body_sync)}
+                return 405, {"ok": False, "error": f"Method not allowed: {method}"}
+            except Exception as e:
+                log.warning("BlRu sync API %s error: %s", path, e)
+                return 400, {"ok": False, "error": str(e)}
+
         expected_secret = str(self.ctx.get("WEBAPP_PROXY_SECRET", "") or "")
         if not verify_proxy_secret(headers, expected_secret):
             return 403, {"ok": False, "error": "Forbidden"}
@@ -836,7 +889,13 @@ class MiniAppServer:
 
         # 4. Lots
         if method == "GET" and path == "/api/lots":
-            return 200, {"ok": True, "data": await self._api_lots(qs.get("q", ""), qs.get("state", "all"), qs.get("node", ""), force)}
+            scope = (qs.get("scope", "br") or "br").strip().lower()
+            return 200, {"ok": True, "data": await self._api_lots(qs.get("q", ""), qs.get("state", "all"), qs.get("node", ""), force, scope=scope)}
+
+        if method == "GET" and path == "/api/lots/calc":
+            node_id = int(qs.get("node", "1442") or 1442)
+            pr_val = _extract_float(qs.get("price", "0")) or 0.0
+            return 200, {"ok": True, "data": await self._api_lots_calc(node_id, pr_val)}
 
         if method == "GET" and path == "/api/lots/form":
             node_id = int(qs.get("node", "0") or 0)
@@ -899,6 +958,25 @@ class MiniAppServer:
         if method == "GET" and path == "/api/bot/logs":
             lines = max(20, min(300, int(qs.get("lines", "120") or 120)))
             return 200, {"ok": True, "data": await self._api_bot_logs(lines)}
+
+        # 7. BlRu 24/7 Auto-Listing Queue & Pricing
+        if method == "GET" and path == "/api/blru/state":
+            return 200, {"ok": True, "data": await self._api_blru_state()}
+
+        if method == "POST" and path == "/api/blru/settings":
+            return 200, {"ok": True, "data": await self._api_blru_settings(body)}
+
+        if method == "POST" and path == "/api/blru/account/price":
+            return 200, {"ok": True, "data": await self._api_blru_account_price(body)}
+
+        if method == "POST" and path == "/api/blru/account/status":
+            return 200, {"ok": True, "data": await self._api_blru_account_status(body)}
+
+        if method == "POST" and path == "/api/blru/publish":
+            return 200, {"ok": True, "data": await self._api_blru_publish(body)}
+
+        if method == "POST" and path == "/api/blru/reconcile":
+            return 200, {"ok": True, "data": await self._api_blru_reconcile(body)}
 
         return 404, {"ok": False, "error": f"Unknown route: {method} {path}"}
 
@@ -1465,11 +1543,15 @@ class MiniAppServer:
 
     # ---- Lots ----
 
-    async def _api_lots(self, query: str, state: str, node_filter: str, force: bool) -> dict:
-        data = await self._cached("all_lots_full", 120.0, self._load_all_lots_safe, force=force)
+    async def _api_lots(self, query: str, state: str, node_filter: str, force: bool, scope: str = "br") -> dict:
+        only_br = scope != "all"
+        cache_key = "all_lots_br" if only_br else "all_lots_full"
+        data = await self._cached(cache_key, 120.0, lambda: self._load_all_lots_safe(only_br=only_br), force=force)
         q = (query or "").strip().lower()
         items = []
         for it in data["lots"]:
+            if only_br and not _is_black_russia_node(it["node_id"], it["node_title"]):
+                continue
             if state == "active" and (not it["active"] or it["is_empty"]):
                 continue
             if state == "inactive" and it["active"]:
@@ -1482,44 +1564,45 @@ class MiniAppServer:
                 continue
             items.append(it)
 
+        nodes_out = [n for n in data["nodes"] if (not only_br or _is_black_russia_node(n["id"], n["title"]))]
+        all_scoped_total = sum(1 for it in data["lots"] if (not only_br or _is_black_russia_node(it["node_id"], it["node_title"])))
+
         # Ближайший кулдаун поднятия
         unlock_map = self.ctx.get("_raise_node_unlock", {})
         now = time.time()
-        due_cnt = sum(1 for n in data["nodes"] if now >= unlock_map.get(n["id"], 0))
+        due_cnt = sum(1 for n in nodes_out if now >= unlock_map.get(n["id"], 0))
         next_ts = min((t for t in unlock_map.values() if t > now), default=0)
         return {
             "lots": items,
-            "total": len(data["lots"]),
-            "nodes": data["nodes"],
+            "total": all_scoped_total,
+            "nodes": nodes_out,
             "raise_due_count": due_cnt,
             "raise_next_ts": int(next_ts),
         }
 
-    async def _load_all_lots_safe(self) -> dict:
-        """Загружает ВСЕ лоты по всем разделам профиля БЕЗ автоудаления и БЕЗ лимита LOTS_LIMIT."""
+    async def _load_all_lots_safe(self, only_br: bool = False) -> dict:
+        """Загружает лоты профиля БЕЗ автоудаления и БЕЗ лимита LOTS_LIMIT (для only_br — все разделы Black Russia)."""
         acc = self._acc()
         if not acc:
             return {"lots": [], "nodes": []}
-        # Получаем список всех разделов торговли с профиля
+        # Получаем список разделов торговли с профиля
         r_prof = await asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True)
         prof_html = r_prof.content.decode("utf-8", "replace")
         node_ids = sorted({int(x) for x in re.findall(r"/lots/(\d+)/trade", prof_html)})
         known = self.ctx.get("_known_trade_nodes")
         if isinstance(known, set):
             known.update(node_ids)
-            node_ids = sorted(set(node_ids) | set(known))
+            node_ids = sorted(set(node_ids) | set(known) | {1442})
+        elif 1442 not in node_ids:
+            node_ids = sorted(set(node_ids) | {1442})
 
-        # Чтобы не ловить 429 при 96 разделах (где 95 разделов — одиночные гайды),
-        # сначала берём быструю сводку с профиля + детально скрейпим trade-страницы,
-        # приоритетно 1442 (Black Russia) и остальные, или собираем прямо с профиля + trade.
         soup = BeautifulSoup(prof_html, "html.parser")
         nodes: dict[int, str] = {}
         lots: list[dict] = []
         seen_offer_ids: set[int] = set()
-
-        # 1. Детально скрейпим основные разделы (trade-страницы дают и выключенные/пустые лоты!)
-        # Ограничиваем до 12 trade-запросов за вызов если разделов очень много, начиная с Black Russia (1442) и разделов с наибольшим числом лотов
         trade_counts: dict[int, int] = {}
+        prof_buyer_prices: dict[int, tuple[str, float | None]] = {}
+
         for blk in soup.select(".offer"):
             a_tr = blk.select_one('a[href*="/lots/"][href*="/trade"]')
             if not a_tr:
@@ -1529,22 +1612,32 @@ class MiniAppServer:
                 continue
             nid = int(m.group(1))
             title_el = blk.select_one(".offer-list-title h3, .offer-list-title a")
-            nodes[nid] = title_el.get_text(" ", strip=True) if title_el else f"Раздел #{nid}"
+            raw_title = title_el.get_text(" ", strip=True) if title_el else ""
+            if raw_title and raw_title.strip().lower() not in _GENERIC_OFFER_HEADERS:
+                nodes[nid] = raw_title
+            elif nid not in nodes:
+                nodes[nid] = "Аккаунты Black Russia" if nid == 1442 else f"Раздел #{nid}"
             cnt = len(blk.select("a.tc-item"))
             trade_counts[nid] = cnt
+            if only_br and not _is_black_russia_node(nid, nodes[nid]):
+                continue
             for item_a in blk.select("a.tc-item"):
                 href = item_a.get("href", "")
                 mo = re.search(r"id=(\d+)", href)
                 if not mo:
                     continue
                 oid = int(mo.group(1))
+                pr_el = item_a.select_one(".tc-price")
+                pr_txt = pr_el.get_text(" ", strip=True) if pr_el else ""
+                pr_num = _extract_float(pr_txt)
+                if pr_txt:
+                    prof_buyer_prices[oid] = (pr_txt, pr_num)
                 if oid in seen_offer_ids:
                     continue
                 seen_offer_ids.add(oid)
                 srv_el = item_a.select_one(".tc-server")
                 desc_el = item_a.select_one(".tc-desc-text") or item_a.select_one(".tc-desc")
                 amt_el = item_a.select_one(".tc-amount")
-                pr_el = item_a.select_one(".tc-price")
                 amt_txt = amt_el.get_text(" ", strip=True) if amt_el else ""
                 lots.append({
                     "id": oid,
@@ -1555,37 +1648,144 @@ class MiniAppServer:
                     "amount": amt_txt,
                     "is_empty": bool(re.match(r"^0(?:\s*шт\.?)?$", amt_txt)),
                     "active": True,
-                    "price": pr_el.get_text(" ", strip=True) if pr_el else "",
-                    "price_num": _extract_float(pr_el.get_text(" ", strip=True) if pr_el else ""),
+                    "price": pr_txt,
+                    "price_num": pr_num,
+                    "buyer_price": pr_num,
+                    "buyer_price_str": pr_txt,
                 })
 
-        # 2. Для главного раздела (1442) и топ-разделов с >=2 лотами дозагружаем /lots/<nid>/trade
-        # параллельно (не более 3 запросов одновременно), чтобы видеть выключенные и пустые (0 шт.) лоты.
-        priority_nodes = [nid for nid, c in sorted(trade_counts.items(), key=lambda x: -x[1]) if nid == 1442 or c >= 2][:4]
-        if 1442 in node_ids and 1442 not in priority_nodes:
-            priority_nodes = [1442] + priority_nodes[:3]
+        nodes.setdefault(1442, "Аккаунты Black Russia")
+        br_nodes = [nid for nid in node_ids if _is_black_russia_node(nid, nodes.get(nid, ""))]
+        if 1442 not in br_nodes:
+            br_nodes.insert(0, 1442)
+
+        if only_br:
+            scrape_nodes = br_nodes
+        else:
+            extra = [nid for nid, c in sorted(trade_counts.items(), key=lambda x: -x[1]) if c >= 2 and nid not in br_nodes][:4]
+            scrape_nodes = br_nodes + extra
+
         sem = asyncio.Semaphore(3)
 
         async def _scrape_node(nid: int):
             async with sem:
                 try:
                     rt = await asyncio.to_thread(acc.method, "get", f"lots/{nid}/trade", {}, {}, False, True)
-                    return nid, parse_trade_node_offers(rt.content.decode("utf-8", "replace"), nid)
+                    return nid, parse_trade_node_offers(rt.content.decode("utf-8", "replace"), nid, default_title=nodes.get(nid, ""))
                 except Exception as e:
                     log.debug("trade scrape node %s failed: %s", nid, e)
                     return nid, None
 
-        results = await asyncio.gather(*(_scrape_node(nid) for nid in priority_nodes))
+        results = await asyncio.gather(*(_scrape_node(nid) for nid in scrape_nodes))
         for nid, parsed_node in results:
             if not parsed_node:
                 continue
             ntitle, tr_offers = parsed_node
-            nodes[nid] = ntitle
+            if ntitle and ntitle.strip().lower() not in _GENERIC_OFFER_HEADERS:
+                nodes[nid] = ntitle
             lots = [x for x in lots if x["node_id"] != nid]
             lots.extend(tr_offers)
 
-        node_list = [{"id": nid, "title": nodes.get(nid, f"Раздел #{nid}")} for nid in sorted(set(node_ids) | set(nodes.keys()))]
+        # Обогащаем ценой покупателя: с профиля (для активных) или через /lots/calc (для выключенных / без профиля)
+        calc_pairs = []
+        seen_calc_pairs: set[tuple[int, float]] = set()
+        for it in lots:
+            oid = int(it["id"])
+            bp = prof_buyer_prices.get(oid)
+            if bp:
+                it["buyer_price_str"] = bp[0]
+                it["buyer_price"] = bp[1]
+            elif it.get("price_num") and it["price_num"] > 0:
+                pair = (int(it["node_id"]), round(float(it["price_num"]), 2))
+                if pair not in seen_calc_pairs:
+                    seen_calc_pairs.add(pair)
+                    calc_pairs.append(pair)
+
+        calc_map: dict[tuple[int, float], tuple[str, float | None]] = {}
+        if calc_pairs:
+            async def _fetch_pair(nid_val: int, pr_val: float):
+                async with sem:
+                    c = await self._api_lots_calc(nid_val, pr_val)
+                    if c.get("buyer_price_str"):
+                        calc_map[(nid_val, pr_val)] = (c["buyer_price_str"], c.get("buyer_price"))
+            await asyncio.gather(*(_fetch_pair(n, p) for n, p in calc_pairs[:16]))
+            for it in lots:
+                if it.get("buyer_price_str"):
+                    continue
+                if it.get("price_num") and it["price_num"] > 0:
+                    c_hit = calc_map.get((int(it["node_id"]), round(float(it["price_num"]), 2)))
+                    if c_hit:
+                        it["buyer_price_str"] = c_hit[0]
+                        it["buyer_price"] = c_hit[1]
+
+        target_node_ids = br_nodes if only_br else sorted(set(node_ids) | set(nodes.keys()))
+        node_list = [{"id": nid, "title": nodes.get(nid, f"Раздел #{nid}")} for nid in target_node_ids]
         return {"lots": lots, "nodes": node_list}
+
+    async def _api_lots_calc(self, node_id: int, price: float) -> dict:
+        if price <= 0:
+            return {"price": price, "node_id": node_id, "buyer_price": None, "buyer_price_str": "", "methods": []}
+        nid = node_id if node_id > 0 else 1442
+        pkey = f"calc:{nid}:{price:.2f}"
+        now = time.time()
+        entry = self._cache.get(pkey)
+        if entry and entry[0] > now:
+            return entry[1]
+        val = await self._fetch_lot_calc(nid, price)
+        if val.get("buyer_price") is not None:
+            self._cache[pkey] = (now + 1800.0, val)
+        return val
+
+    async def _fetch_lot_calc(self, node_id: int, price: float) -> dict:
+        acc = self._acc()
+        if not acc:
+            return {"price": price, "node_id": node_id, "buyer_price": None, "buyer_price_str": "", "methods": []}
+        try:
+            r = await asyncio.to_thread(
+                acc.method,
+                "post",
+                "lots/calc",
+                {
+                    "x-requested-with": "XMLHttpRequest",
+                    "accept": "application/json, text/javascript, */*; q=0.01",
+                    "referer": f"https://funpay.com/lots/{node_id}/trade",
+                    "origin": "https://funpay.com",
+                },
+                {"nodeId": str(node_id), "price": f"{price:.2f}"},
+            )
+            status = getattr(r, "status_code", 0)
+            if status != 200:
+                log.warning("lots/calc HTTP %s (%s, %.2f): %s", status, node_id, price, (getattr(r, "text", "") or "")[:160])
+                return {"price": price, "node_id": node_id, "buyer_price": None, "buyer_price_str": "", "methods": []}
+            data = r.json()
+        except Exception as e:
+            log.warning("lots/calc failed (%s, %.2f): %s", node_id, price, e)
+            return {"price": price, "node_id": node_id, "buyer_price": None, "buyer_price_str": "", "methods": []}
+
+        raw_methods = data.get("methods") or []
+        raw_methods.sort(key=lambda m: m.get("pos", 999))
+        methods_out = []
+        rub_prices = []
+        for m in raw_methods:
+            name = str(m.get("name") or "").strip()
+            unit = re.sub(r"<[^>]+>", "", str(m.get("unit") or "")).strip()
+            p_raw = m.get("price")
+            p_num = _extract_float(str(p_raw or ""))
+            if name and p_raw is not None:
+                methods_out.append({"name": name, "price": str(p_raw), "unit": unit or "₽", "price_num": p_num})
+            u_low = unit.lower()
+            if p_num is not None and ("₽" in unit or u_low in ("", "rub", "руб", "руб.", "р", "р.")):
+                rub_prices.append((name, p_num))
+
+        buyer_price = min((p for _, p in rub_prices), default=None)
+        buyer_str = f"{buyer_price:.2f} ₽" if buyer_price is not None else ""
+        return {
+            "price": price,
+            "node_id": node_id,
+            "buyer_price": buyer_price,
+            "buyer_price_str": buyer_str,
+            "methods": methods_out[:6],
+        }
 
     async def _api_lot_form(self, node_id: int, offer_id: int) -> dict:
         acc = self._acc()
@@ -1679,6 +1879,7 @@ class MiniAppServer:
             err_msg = j.get("msg") or json.dumps(j.get("errors") or j, ensure_ascii=False)
             raise RuntimeError(f"Ошибка сохранения лота: {err_msg}")
         self._invalidate("all_lots_full")
+        self._invalidate("all_lots_br")
         inv_find = self.ctx.get("_invalidate_find_cache")
         if callable(inv_find):
             inv_find(lots=True)
@@ -1708,6 +1909,7 @@ class MiniAppServer:
                 job["errors"] = [f"#{lid}: {e}" for lid, e in (errs or [])] + [f"#{lid}: цена {p}" for lid, p in (mis or [])]
                 job["status"] = "done"
                 self._invalidate("all_lots_full")
+                self._invalidate("all_lots_br")
             except Exception as e:
                 job["status"] = "error"
                 job["errors"].append(str(e))
@@ -2013,6 +2215,7 @@ class MiniAppServer:
         fn = self.ctx.get("purge_empty_lots")
         res = await asyncio.to_thread(fn)
         self._invalidate("all_lots_full")
+        self._invalidate("all_lots_br")
         return {"result": res}
 
     async def _api_bot_logs(self, lines: int) -> dict:
@@ -2033,3 +2236,118 @@ class MiniAppServer:
                 rows = rows[1:]
             return rows[-limit:]
         return {"lines": await asyncio.to_thread(_read)}
+
+    # ---- BlRu 24/7 Auto-Listing API ----
+
+    def _blru_mgr(self):
+        mgr = self.ctx.get("blru_manager")
+        if mgr is None:
+            raise RuntimeError("Модуль blru_autolist не инициализирован")
+        return mgr
+
+    async def _api_blru_sync_ping(self) -> dict:
+        mgr = self._blru_mgr()
+        acc = self._acc()
+        st = mgr.get_state_for_miniapp()
+        return {
+            "funpay_user": getattr(acc, "username", None) if acc else None,
+            "enabled": bool(st["settings"].get("enabled")),
+            "base_price": st["settings"].get("base_price"),
+            "counts": st["counts"],
+        }
+
+    async def _api_blru_sync(self, body: dict) -> dict:
+        mgr = self._blru_mgr()
+        accounts = body.get("accounts")
+        if not isinstance(accounts, list):
+            raise ValueError("Поле accounts должно быть списком")
+        known_statuses = body.get("known_statuses") if isinstance(body.get("known_statuses"), dict) else None
+        res = await asyncio.to_thread(mgr.upsert_accounts_from_pc, accounts, known_statuses)
+        sched = self.ctx.get("_schedule_blru_reconcile")
+        if callable(sched) and mgr.is_enabled():
+            sched(1.0)
+        return res
+
+    async def _api_blru_state(self) -> dict:
+        mgr = self._blru_mgr()
+        return await asyncio.to_thread(mgr.get_state_for_miniapp)
+
+    async def _api_blru_settings(self, body: dict) -> dict:
+        mgr = self._blru_mgr()
+        settings = await asyncio.to_thread(mgr.update_settings, body)
+        sched = self.ctx.get("_schedule_blru_reconcile")
+        if callable(sched) and settings.get("enabled"):
+            sched(0.5)
+        return {"settings": settings, "counts": mgr.get_state_for_miniapp()["counts"]}
+
+    async def _api_blru_account_price(self, body: dict) -> dict:
+        mgr = self._blru_mgr()
+        fp_key = str(body.get("fp_key") or "").strip()
+        if not fp_key:
+            raise ValueError("Укажите fp_key")
+        res = await asyncio.to_thread(mgr.set_account_price, fp_key, body.get("price"))
+        live_updated = False
+        live_error = ""
+        if body.get("apply_live") and str(res.get("offer_id") or "").isdigit():
+            apply_fn = self.ctx.get("apply_prices")
+            if callable(apply_fn):
+                ok_ids, errs, mis = await asyncio.to_thread(apply_fn, [int(res["offer_id"])], float(res["effective_price"]))
+                live_updated = bool(ok_ids)
+                if not live_updated:
+                    live_error = str(errs or mis or "Не удалось обновить цену на FunPay")
+                else:
+                    self._invalidate("all_lots_br")
+                    self._invalidate("all_lots_full")
+        res["live_updated"] = live_updated
+        if live_error:
+            res["live_error"] = live_error
+        return res
+
+    async def _api_blru_account_status(self, body: dict) -> dict:
+        mgr = self._blru_mgr()
+        fp_key = str(body.get("fp_key") or "").strip()
+        status = str(body.get("status") or "").strip()
+        if not fp_key or not status:
+            raise ValueError("Укажите fp_key и status")
+        res = await asyncio.to_thread(mgr.set_account_status, fp_key, status)
+        sched = self.ctx.get("_schedule_blru_reconcile")
+        if callable(sched) and status == "ready" and mgr.is_enabled():
+            sched(1.0)
+        return res
+
+    async def _api_blru_publish(self, body: dict) -> dict:
+        self._blru_mgr()
+        pub_fn = self.ctx.get("_blru_publish_now")
+        if not callable(pub_fn):
+            raise RuntimeError("Функция публикации BlRu недоступна")
+        fp_key = str(body.get("fp_key") or "").strip() or None
+        custom_price = body.get("price")
+        if custom_price is not None and str(custom_price).strip() != "":
+            custom_price = int(round(float(str(custom_price).replace(",", "."))))
+        else:
+            custom_price = None
+        count = max(1, min(20, int(body.get("count") or 1)))
+        results = await asyncio.to_thread(pub_fn, fp_key, custom_price, count)
+        self._invalidate("all_lots_br")
+        self._invalidate("all_lots_full")
+        ok_items = [r for r in results if r.get("ok")]
+        fail_items = [r for r in results if not r.get("ok")]
+        return {
+            "results": results,
+            "published_count": len(ok_items),
+            "errors": [r.get("message") or r.get("code") for r in fail_items],
+            "state": self._blru_mgr().get_state_for_miniapp(),
+        }
+
+    async def _api_blru_reconcile(self, body: dict) -> dict:
+        self._blru_mgr()
+        rec_fn = self.ctx.get("_blru_reconcile_now")
+        if not callable(rec_fn):
+            raise RuntimeError("Функция сверки BlRu недоступна")
+        force_fill = bool(body.get("fill", False))
+        max_pub = max(1, min(20, int(body.get("max_publish") or 1)))
+        res = await asyncio.to_thread(rec_fn, force_fill, max_pub)
+        self._invalidate("all_lots_br")
+        self._invalidate("all_lots_full")
+        res["state"] = self._blru_mgr().get_state_for_miniapp()
+        return res
