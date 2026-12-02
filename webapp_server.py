@@ -203,6 +203,62 @@ def parse_profile_reviews_html(html_text: str) -> dict:
     }
 
 
+_TICKET_STATUSES = (
+    "В ожидании",
+    "Открыта",
+    "Открыт",
+    "Решена",
+    "Решён",
+    "Решен",
+    "Закрыта",
+    "Закрыт",
+    "Выполнена",
+    "Выполнен",
+    "Отклонена",
+    "Отклонён",
+    "Новая",
+    "Новый",
+)
+_TICKET_STATUS_MAP = {s.lower().replace("ё", "е"): s for s in _TICKET_STATUSES}
+_TICKET_STATUS_RE = re.compile(
+    r"(?<!\w)(" + "|".join(re.escape(s) for s in _TICKET_STATUSES) + r")(?!\w)",
+    re.I,
+)
+_TICKET_DATE_RE = re.compile(r"(?:назад|сегодня|вчера|только что|\d{2}:\d{2}|\d{2}\.\d{2})", re.I)
+
+
+def _match_ticket_status(text: str) -> str:
+    m = _TICKET_STATUS_RE.search((text or "").replace("ё", "е"))
+    if not m:
+        m = _TICKET_STATUS_RE.search(text or "")
+    if not m:
+        return ""
+    key = m.group(1).lower().replace("ё", "е")
+    return _TICKET_STATUS_MAP.get(key, m.group(1))
+
+
+def _pick_ticket_card(a, tid: int):
+    """Выбирает минимальный DOM-контейнер одной заявки (никогда не общий список)."""
+    cur = a
+    best = a
+    for _ in range(4):
+        if cur is None:
+            break
+        sub_ids = {
+            int(x)
+            for sub in cur.select('a[href^="/tickets/"]')
+            for x in re.findall(r"^/tickets/(\d+)$", sub.get("href", ""))
+        }
+        if sub_ids and sub_ids != {tid}:
+            break
+        best = cur
+        txt = cur.get_text(" ", strip=True)
+        if _match_ticket_status(txt) or _TICKET_DATE_RE.search(txt):
+            return cur
+        cur = cur.parent
+    return best
+
+
 def parse_tickets_list_html(html_text: str) -> list[dict]:
     """Парсит https://support.funpay.com/tickets."""
     soup = BeautifulSoup(html_text or "", "html.parser")
@@ -217,25 +273,26 @@ def parse_tickets_list_html(html_text: str) -> list[dict]:
         if tid in seen:
             continue
         seen.add(tid)
-        # Ищем ближайший контейнер строки заявки
-        card = a.find_parent(class_=re.compile(r"ticket|row|card|item|list-group")) or a.parent
+        card = _pick_ticket_card(a, tid)
         raw = card.get_text(" | ", strip=True) if card else a.get_text(" ", strip=True)
-        # Вытаскиваем статус и дату из текста карточки
-        status = ""
-        for st_word in ("В ожидании", "Открыта", "Открыт", "Решена", "Решён", "Закрыта", "Закрыт", "Новая", "Новый"):
-            if st_word.lower() in raw.lower():
-                status = st_word
-                break
-        # Тема обычно последний значимый сегмент
         parts = [p.strip() for p in raw.split("|") if p.strip() and p.strip() != "-"]
+        # Статус сначала ищем в отдельном бейдже/сегменте карточки, потом по границам слов
+        status = ""
+        for p in parts:
+            if p.lower().replace("ё", "е") in _TICKET_STATUS_MAP:
+                status = p
+                break
+        if not status:
+            status = _match_ticket_status(raw)
+        # Тема и время из остальных сегментов этой карточки
         subject = ""
         updated = ""
         for p in parts:
             if f"#{tid}" in p:
                 continue
-            if status and p.lower() == status.lower():
+            if status and p.lower().replace("ё", "е") == status.lower().replace("ё", "е"):
                 continue
-            if not updated and re.search(r"(?:назад|сегодня|вчера|\d{2}:\d{2}|\d{2}\.\d{2})", p, re.I):
+            if not updated and _TICKET_DATE_RE.search(p):
                 updated = p
             elif not subject:
                 subject = p
@@ -258,10 +315,13 @@ def parse_ticket_detail_html(ticket_id: int, html_text: str) -> dict:
     # Поля тикета (статус, номер заказа, тема)
     meta = {}
     body_txt = " ".join(soup.body.get_text(" ", strip=True).split()) if soup.body else ""
-    for st_word in ("В ожидании", "Открыта", "Открыт", "Решена", "Решён", "Закрыта", "Закрыт"):
-        if f"Статус {st_word}" in body_txt:
-            meta["status"] = st_word
-            break
+    m_st = re.search(
+        r"\bСтатус\s+(" + "|".join(re.escape(s) for s in _TICKET_STATUSES) + r")(?!\w)",
+        body_txt,
+        re.I,
+    )
+    if m_st:
+        meta["status"] = _TICKET_STATUS_MAP.get(m_st.group(1).lower().replace("ё", "е"), m_st.group(1))
     oids = sorted(set(re.findall(r"#?((?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,10})\b", body_txt)))
     if oids:
         meta["orders"] = oids[:10]

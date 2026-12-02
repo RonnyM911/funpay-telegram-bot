@@ -21,6 +21,7 @@ Telegram-часть работает по MTProto (как сам клиент Te
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+import hashlib
 import html
 
 # Таймзоны: FunPay отдаёт время в московском (UTC+3), владелец — Самара (UTC+4).
@@ -1611,9 +1612,42 @@ async def purge_loop():
             _purge_full_requested = True
 
 
+def _is_ticket_closed(status: str) -> bool:
+    s = (status or "").lower().replace("ё", "е")
+    return any(w in s for w in ("решен", "закрыт", "выполнен", "отклонен"))
+
+
+def _ticket_stable_updated(updated: str) -> str:
+    """Убирает тикающий относительный суффикс «(14 часов назад)», оставляя фиксированную дату/время."""
+    return re.sub(r"\s*\([^)]*(?:назад|только что|just now|ago)[^)]*\)\s*$", "", updated or "", flags=re.I).strip()
+
+
+def _ticket_comment_sig(comment: dict | None) -> str:
+    if not comment:
+        return ""
+    raw = f"{comment.get('author') or ''}|{comment.get('text') or ''}".strip()
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _fetch_ticket_snapshot(s: _requests.Session, isolate, _ws_mod, tid: int) -> tuple[str, int, bool, str, str]:
+    """Загружает страницу тикета и возвращает (status, comments_count, from_support, last_sig, preview)."""
+    isolate("support.funpay.com")
+    rt = s.get(f"https://support.funpay.com/tickets/{tid}", timeout=15)
+    det = _ws_mod.parse_ticket_detail_html(tid, rt.content.decode("utf-8", "replace"))
+    c_list = det.get("comments") or []
+    c_cnt = len(c_list)
+    last_c = c_list[-1] if c_list else None
+    last_auth = str((last_c or {}).get("author") or "")
+    my_name = (getattr(acc, "username", "") or "").lower()
+    from_support = bool(last_c) and bool(my_name) and (my_name not in last_auth.lower())
+    last_sig = _ticket_comment_sig(last_c)
+    preview = short(str((last_c or {}).get("text") or ""), 280)
+    return str(det.get("status") or ""), c_cnt, from_support, last_sig, preview
+
+
 def _check_support_inbox_alerts() -> list[tuple[int, str]]:
-    """Отслеживает новые тикеты (арбитраж/жалобы) и новые ответы поддержки на support.funpay.com.
-    Возвращает [(ticket_id, html_alert_text)]. Первый проход только запоминает baseline."""
+    """Отслеживает новые тикеты (арбитраж/жалобы) и реальные новые ответы поддержки на support.funpay.com.
+    Возвращает [(ticket_id, html_alert_text)]. Первый проход (или миграция v2) только запоминает baseline."""
     try:
         import webapp_server as _ws_mod
     except Exception:
@@ -1624,70 +1658,111 @@ def _check_support_inbox_alerts() -> list[tuple[int, str]]:
     tlist = _ws_mod.parse_tickets_list_html(r.content.decode("utf-8", "replace"))
     if not tlist:
         return []
-    state = reminders_last.get("__support_inbox__")
-    first_run = not isinstance(state, dict)
-    if first_run:
-        state = {}
+
+    raw_state = reminders_last.get("__support_inbox__")
+    first_run = (not isinstance(raw_state, dict)) or (raw_state.get("__v") != 2)
+    state: dict = {"__v": 2, "__max_tid__": 0} if first_run else dict(raw_state)
+    prev_max_tid = int(state.get("__max_tid__") or 0)
+    seen_max_tid = prev_max_tid
     alerts: list[tuple[int, str]] = []
-    changed = False
-    for t in tlist[:15]:
+    changed = first_run
+    baseline_fetches = 0
+
+    for t in tlist[:25]:
         tid = int(t["id"])
+        seen_max_tid = max(seen_max_tid, tid)
         key = str(tid)
         status = t.get("status") or ""
-        updated = t.get("updated") or ""
+        stable_upd = _ticket_stable_updated(t.get("updated") or "")
         subj = t.get("subject") or f"Заявка #{tid}"
-        prev = state.get(key)
-        # Если тикет не закрыт/не решён или обновился — смотрим число комментариев
-        is_closed = any(w in status.lower() for w in ("решен", "закрыт"))
+        is_closed = _is_ticket_closed(status)
+        prev = state.get(key) if isinstance(state.get(key), dict) else None
+
         if first_run:
-            state[key] = {"status": status, "updated": updated, "comments": 0}
+            c_cnt = None
+            cur_sig = ""
+            real_status = status
+            if not is_closed and baseline_fetches < 15:
+                try:
+                    det_st, c_cnt, _, cur_sig, _ = _fetch_ticket_snapshot(s, isolate, _ws_mod, tid)
+                    if det_st:
+                        real_status = det_st
+                    baseline_fetches += 1
+                except Exception as e:
+                    log.debug("Baseline детали тикета #%s недоступны: %s", tid, e)
+            state[key] = {"status": real_status, "updated": stable_upd, "comments": c_cnt, "sig": cur_sig}
             changed = True
             continue
+
         if prev is None:
-            # Новый тикет! Проверим детали, чтобы не спамить на только что созданный нашим ботом
+            if is_closed:
+                state[key] = {"status": status, "updated": stable_upd, "comments": None, "sig": ""}
+                changed = True
+                continue
             last_bot_ts = float(reminders_last.get("__last_support_ticket__", 0) or 0)
             is_auto_201 = "забыл подтвердить" in subj.lower() and (time.time() - last_bot_ts < 900)
-            state[key] = {"status": status, "updated": updated, "comments": 1}
+            try:
+                det_st, c_cnt, from_support, cur_sig, preview = _fetch_ticket_snapshot(s, isolate, _ws_mod, tid)
+                real_status = det_st or status
+            except Exception as e:
+                log.debug("Не удалось проверить новый тикет #%s: %s", tid, e)
+                state[key] = {"status": status, "updated": stable_upd, "comments": None, "sig": ""}
+                changed = True
+                continue
+            state[key] = {"status": real_status, "updated": stable_upd, "comments": c_cnt, "sig": cur_sig}
             changed = True
-            if not is_auto_201:
+            if (
+                tid > prev_max_tid
+                and not _is_ticket_closed(real_status)
+                and not is_auto_201
+                and from_support
+            ):
                 alerts.append((
                     tid,
                     f"🎫 <b>Новая заявка в поддержке #{tid}</b>\n"
                     f"📌 Тема: {esc(subj)}\n"
-                    f"📊 Статус: <b>{esc(status)}</b>",
+                    f"📊 Статус: <b>{esc(real_status)}</b>"
+                    + (f"\n💬 <i>{esc(preview)}</i>" if preview else ""),
                 ))
             continue
-        # Существующий тикет обновился или сменил статус (например, ответил арбитр/поддержка)
-        if not is_closed or prev.get("status") != status:
-            if prev.get("updated") != updated or prev.get("status") != status:
-                try:
-                    isolate("support.funpay.com")
-                    rt = s.get(f"https://support.funpay.com/tickets/{tid}", timeout=15)
-                    det = _ws_mod.parse_ticket_detail_html(tid, rt.content.decode("utf-8", "replace"))
-                    c_list = det.get("comments") or []
-                    c_cnt = len(c_list)
-                    prev_cnt = int(prev.get("comments") or 0)
-                    last_c = c_list[-1] if c_list else {}
-                    last_auth = str(last_c.get("author") or "")
-                    my_name = (getattr(acc, "username", "") or "").lower()
-                    from_support = bool(last_c) and (not my_name or my_name not in last_auth.lower())
-                    state[key] = {"status": status, "updated": updated, "comments": c_cnt}
-                    changed = True
-                    if (c_cnt > prev_cnt and from_support) or (prev.get("status") != status and prev_cnt > 0):
-                        preview = short(str(last_c.get("text") or ""), 280)
-                        alerts.append((
-                            tid,
-                            f"🎫 <b>Обновление в тикете #{tid}</b> ({esc(status)})\n"
-                            f"📌 {esc(subj)}\n"
-                            + (f"💬 <i>{esc(preview)}</i>" if preview else ""),
-                        ))
-                except Exception as e:
-                    log.debug("Не удалось проверить детали тикета #%s: %s", tid, e)
+
+        # Уже известный тикет: завершённые повторно не трогаем
+        prev_closed = _is_ticket_closed(prev.get("status") or "")
+        if prev_closed and is_closed:
+            continue
+
+        prev_cnt = prev.get("comments")
+        if prev_cnt is None or prev.get("updated") != stable_upd or prev.get("status") != status:
+            try:
+                det_st, c_cnt, from_support, cur_sig, preview = _fetch_ticket_snapshot(s, isolate, _ws_mod, tid)
+                real_status = det_st or status
+                prev_sig = str(prev.get("sig") or "")
+                state[key] = {"status": real_status, "updated": stable_upd, "comments": c_cnt, "sig": cur_sig}
+                changed = True
+                if (
+                    prev_cnt is not None
+                    and c_cnt > int(prev_cnt)
+                    and cur_sig != prev_sig
+                    and from_support
+                ):
+                    alerts.append((
+                        tid,
+                        f"🎫 <b>Обновление в тикете #{tid}</b> ({esc(real_status)})\n"
+                        f"📌 {esc(subj)}\n"
+                        + (f"💬 <i>{esc(preview)}</i>" if preview else ""),
+                    ))
+            except Exception as e:
+                log.debug("Не удалось проверить детали тикета #%s: %s", tid, e)
+
+    if seen_max_tid > prev_max_tid:
+        state["__max_tid__"] = seen_max_tid
+        changed = True
+
     if changed:
-        # Оставляем последние 40 тикетов в состоянии
-        if len(state) > 40:
-            keep = sorted(state.keys(), key=lambda x: int(x) if x.isdigit() else 0)[-40:]
-            state = {k: state[k] for k in keep}
+        tid_keys = sorted((k for k in state if k.isdigit()), key=int)
+        if len(tid_keys) > 60:
+            drop = set(tid_keys[:-60])
+            state = {k: v for k, v in state.items() if k not in drop}
         reminders_last["__support_inbox__"] = state
         _save_reminders()
     return alerts
@@ -5924,7 +5999,7 @@ def is_ignored_bot_user(name: str | None, author_id: int | None = None) -> bool:
 # ---------------------------------------------------------------------------- #
 
 AI_SYSTEM_PROMPT = (
-    "Ты — AI-помощник продавца на площадке FunPay.\n"
+    "Ты — AI-помощник продавца Salomen3000 на площадке FunPay.\n"
     "ГЛАВНОЕ: отвечай КОРОТКО (1–2 простые фразы), вежливым живым языком (НИКОГДА не пиши «Поясни», «освободить вещь» и не смешивай английские слова вроде 'order #...').\n\n"
     "ПЕРЕД КАЖДЫМ ОТВЕТОМ ОЦЕНИ СТЕПЕНЬ СИТУАЦИИ И СВЕРЬСЯ С ПРАВИЛАМИ FUNPAY:\n"
     "1) НАРУШЕНИЕ ПРАВИЛ FUNPAY (высокая критичность):\n"
@@ -6220,8 +6295,8 @@ _RE_AI_SELF_PREFIX = re.compile(
     r"\[[^\]]*(?:ии|ai|нейросет|помощник|bot)[^\]]*\]"
     r"|🤖\s*(?:ИИ-помощник|AI\s*Assistant|Помощник|Бот)\s*[:\-—]?"
     r"|(?:ИИ-помощник|AI\s*Assistant|Нейросеть|Бот)\s*[:\-—]"
-    r"|Здравствуйте!\s*Я\s*нейросеть-помощник\s*продавца(?:\s+\S+)?\.?"
-    r"|Hi!\s*I'?m\s*(?:the\s+seller|\S+)'?s\s*AI\s*assistant\.?"
+    r"|Здравствуйте!\s*Я\s*нейросеть-помощник\s*продавца\s*Salomen3000\.?"
+    r"|Hi!\s*I'?m\s*Salomen3000'?s\s*AI\s*assistant\.?"
     r")+\s*",
     re.I,
 )
