@@ -1049,6 +1049,15 @@
     });
   }
 
+  function getObservedBuyerRatio() {
+    const samples = (state.lotsData.lots || [])
+      .filter((l) => Number(l.price_num) > 0 && Number(l.buyer_price) > 0 && Number(l.buyer_price) >= Number(l.price_num))
+      .map((l) => Number(l.buyer_price) / Number(l.price_num));
+    if (!samples.length) return 1.10;
+    samples.sort((a, b) => a - b);
+    return samples[Math.floor(samples.length / 2)];
+  }
+
   function attachBuyerPricePreview(inputEl, boxEl, nodeId = 1442) {
     if (!inputEl || !boxEl) return;
     let timer = null;
@@ -1057,18 +1066,32 @@
       const raw = String(inputEl.value || "").replace(",", ".").trim();
       const val = parseFloat(raw);
       if (!raw || !Number.isFinite(val) || val <= 0) {
-        boxEl.innerHTML = "";
+        boxEl.innerHTML = `<div class="cred-box" style="margin-top:4px;padding:8px 10px"><span class="small muted">Введи цену — здесь сразу покажется цена у покупателя</span></div>`;
         return;
       }
       const mySeq = ++seq;
-      if (!boxEl.innerHTML) {
-        boxEl.innerHTML = `<div class="small muted">Считаю цену для покупателя...</div>`;
-      }
+      const approx = (val * getObservedBuyerRatio()).toFixed(2);
+      boxEl.innerHTML = `
+        <div class="cred-box" style="margin-top:4px;padding:8px 10px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <span class="small muted">Цена покупателю (примерно):</span>
+            <b style="color:var(--link);font-size:14px">~ ${approx} ₽</b>
+          </div>
+          <div class="small muted" style="margin-top:2px">Уточняю точный расчёт FunPay...</div>
+        </div>
+      `;
       try {
         const res = await api(`/api/lots/calc?node=${nodeId || 1442}&price=${encodeURIComponent(val)}`);
         if (mySeq !== seq) return;
         if (!res || !res.buyer_price_str) {
-          boxEl.innerHTML = "";
+          boxEl.innerHTML = `
+            <div class="cred-box" style="margin-top:4px;padding:8px 10px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <span class="small muted">Цена покупателю (ориентир):</span>
+                <b style="color:var(--link);font-size:14px">~ ${approx} ₽</b>
+              </div>
+            </div>
+          `;
           return;
         }
         const rubMethods = (res.methods || []).filter((m) => /₽|rub|руб/i.test(m.unit || "")).slice(0, 4);
@@ -1082,12 +1105,21 @@
           </div>
         `;
       } catch (_) {
-        if (mySeq === seq) boxEl.innerHTML = "";
+        if (mySeq === seq) {
+          boxEl.innerHTML = `
+            <div class="cred-box" style="margin-top:4px;padding:8px 10px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <span class="small muted">Цена покупателю (ориентир):</span>
+                <b style="color:var(--link);font-size:14px">~ ${approx} ₽</b>
+              </div>
+            </div>
+          `;
+        }
       }
     };
     inputEl.addEventListener("input", () => {
       clearTimeout(timer);
-      timer = setTimeout(render, 220);
+      timer = setTimeout(render, 200);
     });
     render();
   }
@@ -1169,10 +1201,12 @@
   function openBulkPriceModal() {
     const ids = Array.from(state.lotsSelected);
     if (!ids.length) return toast("Сначала отметь галочками нужные лоты");
-    const firstLot = (state.lotsData.lots || []).find((x) => state.lotsSelected.has(x.id));
+    const selLots = (state.lotsData.lots || []).filter((x) => state.lotsSelected.has(x.id));
+    const firstLot = selLots[0];
     const calcNode = (firstLot && firstLot.node_id) ? firstLot.node_id : 1442;
+    const prefill = selLots.length === 1 && firstLot && firstLot.price_num ? String(firstLot.price_num) : "";
     openModal(`💰 Массовая цена (${ids.length} лотов)`, `
-      <div class="field"><label>Новая цена (получишь на счёт, ₽)</label><input id="bp-val" type="number" step="0.01" placeholder="Например: 25" /></div>
+      <div class="field"><label>Новая цена (получишь на счёт, ₽)</label><input id="bp-val" type="number" step="0.01" placeholder="Например: 25" value="${esc(prefill)}" /></div>
       <div id="bp-calc" style="margin:-4px 0 10px"></div>
       <div id="bp-status" class="small muted" style="margin-bottom:10px"></div>
       <button class="btn" id="bp-go">Применить к ${ids.length} лотам</button>
