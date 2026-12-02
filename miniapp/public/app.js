@@ -998,9 +998,12 @@
       <div class="card" style="display:flex;gap:10px;align-items:flex-start">
         <input type="checkbox" class="lot-check" data-chk="${l.id}" ${state.lotsSelected.has(l.id) ? "checked" : ""} />
         <div style="flex:1;min-width:0;cursor:pointer" data-edit-lot="${l.id}" data-node="${l.node_id}">
-          <div style="display:flex;justify-content:space-between;gap:6px">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
             <div class="card-title" style="font-size:14px">${esc(l.title)}</div>
-            <div style="font-weight:700;white-space:nowrap">${esc(l.price)}</div>
+            <div style="text-align:right;white-space:nowrap;flex-shrink:0">
+              <div style="font-weight:700">${esc(l.price)}</div>
+              ${l.buyer_price_str ? `<div class="small muted" style="font-size:11px;margin-top:2px">Покуп.: <b style="color:var(--link)">${esc(l.buyer_price_str)}</b></div>` : ""}
+            </div>
           </div>
           <div class="small muted">
             ${l.server ? `${esc(l.server)} • ` : ""}${esc(nTitle)} • Кол-во: <b>${esc(l.amount || "—")}</b>
@@ -1046,6 +1049,49 @@
     });
   }
 
+  function attachBuyerPricePreview(inputEl, boxEl, nodeId = 1442) {
+    if (!inputEl || !boxEl) return;
+    let timer = null;
+    let seq = 0;
+    const render = async () => {
+      const raw = String(inputEl.value || "").replace(",", ".").trim();
+      const val = parseFloat(raw);
+      if (!raw || !Number.isFinite(val) || val <= 0) {
+        boxEl.innerHTML = "";
+        return;
+      }
+      const mySeq = ++seq;
+      if (!boxEl.innerHTML) {
+        boxEl.innerHTML = `<div class="small muted">Считаю цену для покупателя...</div>`;
+      }
+      try {
+        const res = await api(`/api/lots/calc?node=${nodeId || 1442}&price=${encodeURIComponent(val)}`);
+        if (mySeq !== seq) return;
+        if (!res || !res.buyer_price_str) {
+          boxEl.innerHTML = "";
+          return;
+        }
+        const rubMethods = (res.methods || []).filter((m) => /₽|rub|руб/i.test(m.unit || "")).slice(0, 4);
+        boxEl.innerHTML = `
+          <div class="cred-box" style="margin-top:4px;padding:8px 10px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <span class="small muted">Цена покупателю (от):</span>
+              <b style="color:var(--link);font-size:14px">${esc(res.buyer_price_str)}</b>
+            </div>
+            ${rubMethods.length ? `<div class="small muted" style="margin-top:4px;line-height:1.35">${rubMethods.map((m) => `${esc(m.name)}: <b>${esc(m.price)} ${esc(m.unit)}</b>`).join(" • ")}</div>` : ""}
+          </div>
+        `;
+      } catch (_) {
+        if (mySeq === seq) boxEl.innerHTML = "";
+      }
+    };
+    inputEl.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(render, 220);
+    });
+    render();
+  }
+
   async function openLotEditor(nodeId, offerId) {
     haptic("light");
     openModal(offerId ? `Редактировать лот #${offerId}` : `Новый лот (раздел #${nodeId})`, `<div class="center-msg">Загружаю поля формы FunPay...</div>`);
@@ -1066,9 +1112,10 @@
         <div class="field"><label>Краткое описание (RU)</label><input id="lf-sum-ru" type="text" value="${esc(f.summary_ru)}" /></div>
         <div class="field"><label>Подробное описание (RU)</label><textarea id="lf-desc-ru">${esc(f.desc_ru)}</textarea></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-          <div class="field"><label>Цена (₽)</label><input id="lf-price" type="text" value="${esc(f.price)}" /></div>
+          <div class="field"><label>Цена продавцу (₽)</label><input id="lf-price" type="text" value="${esc(f.price)}" /></div>
           <div class="field"><label>Наличие</label><input id="lf-amt" type="text" value="${esc(f.amount)}" /></div>
         </div>
+        <div id="lf-calc" style="margin:-4px 0 10px"></div>
         <div class="switch-row"><span>Лот активен</span><input id="lf-active" type="checkbox" ${f.active ? "checked" : ""} /></div>
         <div class="switch-row"><span>Автовыдача</span><input id="lf-ad" type="checkbox" ${f.auto_delivery ? "checked" : ""} /></div>
         <div class="field" style="margin-top:8px">
@@ -1084,6 +1131,7 @@
       $("lf-secrets").oninput = () => {
         $("sec-cnt").textContent = String($("lf-secrets").value.split(/\r?\n/).filter((x) => x.trim()).length);
       };
+      attachBuyerPricePreview($("lf-price"), $("lf-calc"), f.node_id || nodeId || 1442);
       $("lf-save").onclick = async () => {
         const extra_fields = {};
         $("modal-body").querySelectorAll("[data-extra]").forEach((el) => { extra_fields[el.dataset.extra] = el.value; });
@@ -1121,11 +1169,15 @@
   function openBulkPriceModal() {
     const ids = Array.from(state.lotsSelected);
     if (!ids.length) return toast("Сначала отметь галочками нужные лоты");
+    const firstLot = (state.lotsData.lots || []).find((x) => state.lotsSelected.has(x.id));
+    const calcNode = (firstLot && firstLot.node_id) ? firstLot.node_id : 1442;
     openModal(`💰 Массовая цена (${ids.length} лотов)`, `
-      <div class="field"><label>Новая цена (₽)</label><input id="bp-val" type="number" step="0.01" placeholder="Например: 25" /></div>
+      <div class="field"><label>Новая цена (получишь на счёт, ₽)</label><input id="bp-val" type="number" step="0.01" placeholder="Например: 25" /></div>
+      <div id="bp-calc" style="margin:-4px 0 10px"></div>
       <div id="bp-status" class="small muted" style="margin-bottom:10px"></div>
       <button class="btn" id="bp-go">Применить к ${ids.length} лотам</button>
     `, () => {
+      attachBuyerPricePreview($("bp-val"), $("bp-calc"), calcNode);
       $("bp-go").onclick = async () => {
         const pr = $("bp-val").value;
         if (!pr || Number(pr) <= 0) return toast("Введи цену > 0");
