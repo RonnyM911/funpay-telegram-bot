@@ -331,5 +331,123 @@ class TestAiContextAndManualHandoff(unittest.TestCase):
         self.assertIn("по вашему заказу", greet_order[0])
 
 
+class TestSupportTicketClassificationAndFilter(unittest.TestCase):
+    @staticmethod
+    def _order_html(items: list[tuple[str, str]]) -> str:
+        rows = []
+        for author, txt in items:
+            rows.append(
+                f'<div class="chat-msg-item">'
+                f'<div class="chat-msg-author-link">{author}</div>'
+                f'<div class="chat-msg-text">{txt}</div>'
+                f'</div>'
+            )
+        return f"<html><body>{''.join(rows)}</body></html>"
+
+    def test_classify_support_order_excludes_question_and_ai_escalation(self):
+        orig_acc = bot.acc
+        try:
+            # 1. Реальный кейс #XCBWEFXU («А где машины» + «Сейчас позову продавца») -> dispute (исключён)
+            html_xcbw = self._order_html([
+                ("оповещение", "Покупатель Bonam оплатил заказ #XCBWEFXU."),
+                ("Salomen3000", "Данные от твоего аккаунта отправлены ниже. Ник: A Пароль: B"),
+                ("Bonam", "А где машины"),
+                ("Salomen3000", "[🤖 ИИ-помощник] Сейчас позову продавца, он уточнит детали по имуществу в чате!"),
+                ("Salomen3000", "Привет, незабудь подтвердить заказ"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_xcbw),
+            )
+            cat, _ = bot._classify_support_order("XCBWEFXU", "Bonam", set())
+            self.assertEqual(cat, "dispute")
+
+            # 2. Неотвеченный нейтральный вопрос без жалобы -> ambiguous (не попадёт в авто-тикет)
+            html_q = self._order_html([
+                ("оповещение", "Покупатель Test оплатил заказ #ORD12345."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник X Пароль Y"),
+                ("Test", "Какая машина в слоте?"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_q),
+            )
+            cat_q, _ = bot._classify_support_order("ORD12345", "Test", set())
+            self.assertEqual(cat_q, "ambiguous")
+
+            # 3. Товар выдан + покупатель ответил «спс норм» + напоминалка -> clean
+            html_clean = self._order_html([
+                ("оповещение", "Покупатель Good оплатил заказ #ORD77777."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник X Пароль Y"),
+                ("Good", "спс норм"),
+                ("Salomen3000", "Привет, незабудь подтвердить заказ"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_clean),
+            )
+            cat_clean, _ = bot._classify_support_order("ORD77777", "Good", set())
+            self.assertEqual(cat_clean, "clean")
+        finally:
+            bot.acc = orig_acc
+
+    def test_check_support_tickets_skips_ambiguous_by_default_and_clean_format(self):
+        orig_acc = bot.acc
+        orig_rem = dict(bot.reminders_last)
+        orig_inc = bot.SUPPORT_INCLUDE_AMBIGUOUS
+        submitted: list[dict] = []
+
+        class _FakeTicketSess:
+            def __init__(self):
+                self.headers = {}
+
+            def get(self, url, timeout=15):
+                if url.endswith("/tickets/new/1"):
+                    return SimpleNamespace(status_code=200, content=b'<input name="ticket[_token]" value="tok123">')
+                return SimpleNamespace(status_code=200, content=b'<a href="/tickets/999">')
+
+            def post(self, url, data=None, timeout=15):
+                submitted.append(dict(data or {}))
+                return SimpleNamespace(status_code=200, content=b"{}")
+
+        try:
+            bot.SUPPORT_INCLUDE_AMBIGUOUS = False
+            bot.reminders_last.clear()
+            paid_ts = 1_000_000.0
+            now_ts = paid_ts + 30 * 3600
+            orders = [
+                SimpleNamespace(id="AMB11111", buyer_username="BuyerA", html="", date=None),
+                SimpleNamespace(id="CLN22222", buyer_username="BuyerB", html="", date=None),
+            ]
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_sells=lambda state="paid": (None, orders),
+            )
+            fake_s = _FakeTicketSess()
+            with patch.object(bot.time, "time", return_value=now_ts), \
+                 patch.object(bot, "_order_paid_ts", return_value=paid_ts), \
+                 patch.object(bot, "_support_session", return_value=(fake_s, lambda _: None)), \
+                 patch.object(bot, "_inspect_support_tickets", return_value=(set(), {}, set())), \
+                 patch.object(bot, "_save_reminders", lambda: None), \
+                 patch.object(bot, "_ticket_list_ids", side_effect=[{100}, {100, 101}]), \
+                 patch.object(
+                     bot, "_classify_support_order",
+                     side_effect=lambda oid, buyer, d: ("ambiguous", "неотвеченный вопрос") if oid == "AMB11111" else ("clean", "ok"),
+                 ):
+                events = bot.check_support_tickets()
+
+            self.assertEqual(len(submitted), 1)
+            self.assertEqual(submitted[0]["ticket[fields][2]"], "CLN22222")
+            self.assertNotIn("AMB11111", submitted[0]["ticket[comment][body_html]"])
+            self.assertNotIn("Список 1", submitted[0]["ticket[comment][body_html]"])
+            self.assertNotIn("Список, где ситуации неоднозначные", submitted[0]["ticket[comment][body_html]"])
+            self.assertTrue(any("AMB11111" in ev and "НЕ отправлен" in ev for ev in events))
+        finally:
+            bot.SUPPORT_INCLUDE_AMBIGUOUS = orig_inc
+            bot.reminders_last.clear()
+            bot.reminders_last.update(orig_rem)
+            bot.acc = orig_acc
+
+
 if __name__ == "__main__":
     unittest.main()

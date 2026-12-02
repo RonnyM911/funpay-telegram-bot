@@ -106,6 +106,9 @@ REMINDER_INTERVAL_HOURS = float(os.getenv("REMINDER_INTERVAL_HOURS", "4"))
 SUPPORT_CONFIRM_HOURS = float(os.getenv("SUPPORT_CONFIRM_HOURS", "24"))
 # Как часто (в минутах) проверять: не перевалил ли какой-то заказ за срок
 SUPPORT_CHECK_MINUTES = float(os.getenv("SUPPORT_CHECK_MINUTES", "10"))
+# Автоотправка неоднозначных заказов (где есть неотвеченные вопросы покупателя) выключена по умолчанию,
+# иначе FunPay сразу переводит такие заказы в арбитраж на 3-5 суток. 1 = включать в авто-тикет.
+SUPPORT_INCLUDE_AMBIGUOUS = os.getenv("SUPPORT_INCLUDE_AMBIGUOUS", "0").strip().lower() in ("1", "true", "yes")
 PURGE_INTERVAL_MINUTES = float(os.getenv("PURGE_INTERVAL_MINUTES", "60"))
 PURGE_ENABLED = int(os.getenv("PURGE_ENABLED", "1"))
 TG_REMOTE_DEDUP = int(os.getenv("TG_REMOTE_DEDUP", "0"))
@@ -1105,18 +1108,22 @@ def _inspect_support_tickets(s: _requests.Session, isolate) -> tuple[set[int], d
         if re.match(r"^/tickets/\d+$", href) and href not in seen_hrefs:
             seen_hrefs.append(href)
 
-    for href in seen_hrefs[:8]:
+    for href in seen_hrefs[:15]:
         try:
             isolate("support.funpay.com")
             rt = s.get(f"https://support.funpay.com{href}", timeout=15)
             th = rt.content.decode("utf-8", "replace")
             st = BeautifulSoup(th, "html.parser")
             body_txt = " ".join(st.body.get_text(" ", strip=True).split()) if st.body else ""
+            low_body = body_txt.lower()
             tid = int(href.rsplit("/", 1)[-1])
             is_dispute_ticket = (
-                "проблема с покупателем" in body_txt.lower()
-                or "передан в службу арбитража" in body_txt.lower()
-                or "передан в арбитраж" in body_txt.lower()
+                "проблема с покупателем" in low_body
+                or "передан в службу арбитража" in low_body
+                or "службу арбитража" in low_body
+                or "передан в арбитраж" in low_body
+                or "недостаточно полномочий, чтобы подтвердить" in low_body
+                or "ответственный сотрудник подтвердит заказ" in low_body
             )
             # Берём номера заказов из поля «Номер заказа» или текста #OID (исключая чисто цифровые ID тикетов)
             raw_oids = set(re.findall(r"#(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,10}\b", body_txt))
@@ -1139,22 +1146,26 @@ _SUPPORT_DISPUTE_RE = re.compile(
     r"(передан в арбитраж|передан на рассмотрение|службу арбитража|арбитраж|"
     r"неверный пароль|пароль неверный|пароль не подходит|не подходит пароль|"
     r"неверные данные|не могу войти|аккаунт в бане|забанен|бан|"
-    r"верните деньги|верни деньги|возврат средств|хочу возврат|"
+    r"такого аккаунта не(?:т|ту|\s+существует)|уч[её]тн\w*\s+запис\w*\s+не\s+найден|"
+    r"не\s+заходит|ошибка\s+входа|кикнуло|не\s+тот\s+аккаунт|"
+    r"где\s+(?:машин\w*|вирт\w*|баланс|деньги|уровень|лвл|имущ\w*|донат\w*)|"
+    r"нет\s+(?:машин\w*|вирт\w*|денег|имущества)|"
+    r"верните деньги|верни деньги|возврат средств|хочу возврат|вернуть аккаунт|можно вернуть|"
     r"обман|мошенник|скам|кидок|не подтвержу)",
     re.I,
 )
 _CLEAN_ACK_RE = re.compile(
-    r"^(?:ок|окей|ok|okay|спс|спасибо|благодарю|thx|thanks|взял|получил|"
-    r"заш[её]л|зашло|работает|норм|нормас|топ|класс|супер|отлично|гуд|good|угу|да|\+)+[!.\s❤️👍🔥]*$",
+    r"^(?:\s*(?:ок|окей|ok|okay|спс|спасибо|благодарю|thx|thanks|взял|получил|"
+    r"вс[её]|заш[её]л|зашло|работает|норм|нормас|топ|класс|супер|отлично|гуд|good|угу|да|\+)[!.,❤️👍🔥]*)+$",
     re.I,
 )
 
 
 def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tuple[str, str]:
     """Возвращает (категория, причина):
-    - 'dispute': спор / арбитраж / плохой отзыв (<=3★) — ИСКЛЮЧИТЬ из мульти-заявки!
-    - 'ambiguous': в чате есть вопросы/сомнения покупателя — Список 2.
-    - 'clean': товар выдан, претензий от покупателя нет — Список 1."""
+    - 'dispute': спор / арбитраж / плохой отзыв (<=3★) / жалоба с запросом видео — ИСКЛЮЧИТЬ!
+    - 'ambiguous': в чате есть неотвеченные вопросы/сомнения покупателя — не слать в тикет без ответа.
+    - 'clean': товар выдан, претензий и неотвеченных вопросов от покупателя нет."""
     if oid in dispute_oids:
         return "dispute", "уже есть тикет/арбитраж"
     try:
@@ -1177,6 +1188,8 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
     delivered = False
     buyer_msgs: list[str] = []
     all_after_paid: list[str] = []
+    unanswered_buyer_msgs: list[str] = []
+    ai_escalated_waiting = False
     cur_author = ""
 
     for el in soup.select(".chat-msg-item"):
@@ -1188,7 +1201,8 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
         txt = " ".join((body_el or el).get_text(" ", strip=True).split())
         if not txt:
             continue
-        if f"#{oid}" in txt and ("оплатил заказ" in txt.lower() or "paid for order" in txt.lower()):
+        low_txt = txt.lower()
+        if f"#{oid.lower()}" in low_txt and ("оплатил заказ" in low_txt or "paid for order" in low_txt):
             paid_seen = True
             continue
         if not paid_seen:
@@ -1199,26 +1213,57 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
                 return "dispute", "сообщение поддержки/арбитража в чате"
             continue
         if my_name and cur_author.startswith(my_name):
-            # Игнорируем напоминания, смотрим факт выдачи товара
-            if "подтвердить заказ" not in txt.lower():
-                delivered = True
+            # Игнорируем автонапоминания про подтверждение заказа
+            if (
+                "незабудь подтвердить" in low_txt
+                or "не забудь подтвердить" in low_txt
+                or "подтвердить заказ" in low_txt
+                or "огромное спасибо за отзыв" in low_txt
+            ):
+                continue
+            delivered = True
+            is_ai_msg = (
+                "ии-помощник" in low_txt
+                or "ai assistant" in low_txt
+                or "🤖" in txt
+            )
+            if is_ai_msg and (
+                "позову продавца" in low_txt
+                or "передал продавцу" in low_txt
+                or "видео с момента покупки" in low_txt
+                or "уточнит детали" in low_txt
+            ):
+                ai_escalated_waiting = True
+            elif not is_ai_msg:
+                # Живой ответ продавца закрывает ожидание и старые вопросы (до возможного нового отклика покупателя)
+                ai_escalated_waiting = False
+                unanswered_buyer_msgs.clear()
             continue
         # Сообщение покупателя (или с именем buyer)
         if not my_name or (buyer_l and buyer_l in cur_author) or not cur_author.startswith(my_name):
-            if el.select_one("img, a[href*='sfunpay.com']"):
-                buyer_msgs.append("[скриншот] " + txt)
-            else:
-                buyer_msgs.append(txt)
+            is_img = bool(el.select_one("img, a[href*='sfunpay.com']"))
+            msg_repr = ("[скриншот] " + txt) if is_img else txt
+            buyer_msgs.append(msg_repr)
             all_after_paid.append(txt)
+            if not _CLEAN_ACK_RE.match(txt.strip()) or is_img:
+                unanswered_buyer_msgs.append(msg_repr)
+            elif not unanswered_buyer_msgs:
+                ai_escalated_waiting = False
 
     if any(_SUPPORT_DISPUTE_RE.search(t) for t in all_after_paid):
         return "dispute", "спор/жалоба в переписке"
-
-    non_trivial = [t for t in buyer_msgs if not _CLEAN_ACK_RE.match(t.strip())]
+    if ai_escalated_waiting:
+        return "dispute", "ИИ позвал продавца / ожидается разбор проблемы"
     if not delivered:
         return "ambiguous", "нет явной выдачи в переписке"
+    if unanswered_buyer_msgs:
+        return "ambiguous", f"неотвеченный вопрос покупателя: {unanswered_buyer_msgs[-1][:60]}"
+    non_trivial = [t for t in buyer_msgs if not _CLEAN_ACK_RE.match(t.strip())]
     if non_trivial:
-        return "ambiguous", f"вопрос/комментарий покупателя: {non_trivial[0][:60]}"
+        # Даже если продавец ответил, проверим, что покупатель подтвердил («спс/ок») после ответа, иначе оставим ambiguous
+        last_b = buyer_msgs[-1].strip() if buyer_msgs else ""
+        if not _CLEAN_ACK_RE.match(last_b):
+            return "ambiguous", f"вопрос/комментарий покупателя: {non_trivial[-1][:60]}"
     return "clean", "товар выдан, претензий нет"
 
 
@@ -1283,9 +1328,27 @@ def send_support_ticket(
         raise RuntimeError("не удалось получить CSRF-токен формы заявки")
 
     ids_str = ", ".join(oid for oid, _ in all_orders)
-    if len(all_orders) == 1 and clean_orders:
-        body = SUPPORT_TEXT.format(order=clean_orders[0][0], buyer=clean_orders[0][1],
-                                   hours=SUPPORT_CONFIRM_HOURS)
+    if len(all_orders) == 1:
+        single_oid, single_buyer = all_orders[0]
+        body = SUPPORT_TEXT.format(
+            order=single_oid, buyer=single_buyer, hours=SUPPORT_CONFIRM_HOURS
+        )
+    elif clean_orders and not ambiguous_orders:
+        c_lines = "<br>".join(f"• #{oid} (покупатель {html_escape_basic(buyer)})" for oid, buyer in clean_orders)
+        body = (
+            f"Здравствуйте! Перечисленные заказы оплачены и выполнены более {SUPPORT_CONFIRM_HOURS:.0f} ч назад, "
+            f"товар передан полностью, вопросов и претензий от покупателей в переписке нет — на напоминания не отвечают.<br><br>"
+            f"{c_lines}<br><br>"
+            f"Прошу подтвердить заказы вручную. Спасибо!"
+        )
+    elif ambiguous_orders and not clean_orders:
+        a_lines = "<br>".join(f"• #{oid} (покупатель {html_escape_basic(buyer)})" for oid, buyer in ambiguous_orders)
+        body = (
+            f"Здравствуйте! Перечисленные заказы оплачены и выполнены более {SUPPORT_CONFIRM_HOURS:.0f} ч назад, "
+            f"покупатели не подтверждают выполнение и не отвечают на напоминания в чате.<br><br>"
+            f"{a_lines}<br><br>"
+            f"Прошу проверить и подтвердить заказы вручную. Спасибо!"
+        )
     else:
         c_lines = "<br>".join(f"• #{oid} (покупатель {html_escape_basic(buyer)})" for oid, buyer in clean_orders) or "нет"
         a_lines = "<br>".join(f"• #{oid} (покупатель {html_escape_basic(buyer)})" for oid, buyer in ambiguous_orders) or "нет"
@@ -1472,6 +1535,17 @@ def check_support_tickets() -> list[str]:
             _save_reminders()
             log.info("Поддержка: заказ #%s (%s) исключён из мульти-заявки (%s)", oid, buyer, reason)
             events_out.append(f"⚠️ Заказ <b>#{oid}</b> ({esc(buyer)}) исключён из мульти-заявки: {esc(reason)}")
+            continue
+
+        if cat != "clean" and not SUPPORT_INCLUDE_AMBIGUOUS:
+            log.info("Поддержка: заказ #%s (%s) отложен (%s) — неоднозначные не отправляются автоматически", oid, buyer, reason)
+            if not reminders_last.get(f"{oid}:ambiguous_notified"):
+                reminders_last[f"{oid}:ambiguous_notified"] = now
+                _save_reminders()
+                events_out.append(
+                    f"⏸ Заказ <b>#{oid}</b> ({esc(buyer)}) НЕ отправлен в авто-тикет: {esc(reason)}. "
+                    f"Ответь покупателю в чате, чтобы заказ не ушёл в арбитраж на 3–5 суток."
+                )
             continue
 
         # Если уже есть тикет «В ожидании» по этому заказу — отвечаем прямо в него
