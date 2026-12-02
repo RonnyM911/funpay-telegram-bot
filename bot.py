@@ -53,6 +53,11 @@ except ImportError:
     SetBotMenuButtonRequest = None
     BotMenuButton = None
 try:
+    from telethon.tl.types import InlineButtonTypeWebView, KeyboardInlineButton
+except ImportError:
+    InlineButtonTypeWebView = None
+    KeyboardInlineButton = None
+try:
     from telethon.tl.types import KeyboardButtonWebView
 except ImportError:
     try:
@@ -124,11 +129,15 @@ _webapp_server = None
 
 
 def _webapp_btn(text: str, query: str = ""):
-    """Создаёт WebApp-кнопку с deep-link, если задан WEBAPP_URL (безопасно для тестов и старых версий Telethon)."""
+    """Создаёт WebApp-кнопку с deep-link, если задан WEBAPP_URL (совместимо с Telethon 1.36+ и 1.46+)."""
     url = globals().get("WEBAPP_URL", "")
     if not url:
         return None
     full = f"{url}?{query}" if query else url
+    inline_btn = globals().get("KeyboardInlineButton")
+    inline_wv = globals().get("InlineButtonTypeWebView")
+    if inline_btn is not None and inline_wv is not None:
+        return inline_btn(text=text, type=inline_wv(url=full))
     kb_cls = globals().get("KeyboardButtonWebView")
     if kb_cls is not None:
         return kb_cls(text=text, url=full)

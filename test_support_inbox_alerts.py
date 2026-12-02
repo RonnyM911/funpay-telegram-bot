@@ -542,6 +542,51 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertEqual(t3, "ok-2")
         self.assertEqual(sess_calls, 2)
 
+    def test_webapp_btn_supports_telethon_146_and_legacy(self):
+        orig_url = bot.WEBAPP_URL
+        orig_ib = getattr(bot, "KeyboardInlineButton", None)
+        orig_iwv = getattr(bot, "InlineButtonTypeWebView", None)
+        orig_kb = getattr(bot, "KeyboardButtonWebView", None)
+        try:
+            bot.WEBAPP_URL = "https://miniapp.example.com"
+
+            # 1. Telethon 1.46+ (Layer 233): KeyboardInlineButton + InlineButtonTypeWebView
+            class _InlineWv:
+                def __init__(self, url):
+                    self.url = url
+
+            class _InlineBtn:
+                def __init__(self, text, type):
+                    self.text = text
+                    self.type = type
+
+            bot.KeyboardInlineButton = _InlineBtn
+            bot.InlineButtonTypeWebView = _InlineWv
+            bot.KeyboardButtonWebView = None
+            btn = bot._webapp_btn("📱 Заказ в Mini App", "tab=order&order_id=ABC")
+            self.assertIsInstance(btn, _InlineBtn)
+            self.assertEqual(btn.text, "📱 Заказ в Mini App")
+            self.assertIsInstance(btn.type, _InlineWv)
+            self.assertEqual(btn.type.url, "https://miniapp.example.com?tab=order&order_id=ABC")
+
+            # 2. Telethon 1.36–1.40 fallback: KeyboardButtonWebView
+            class _LegacyBtn:
+                def __init__(self, text, url):
+                    self.text = text
+                    self.url = url
+
+            bot.KeyboardInlineButton = None
+            bot.InlineButtonTypeWebView = None
+            bot.KeyboardButtonWebView = _LegacyBtn
+            btn2 = bot._webapp_btn("📱 Чат")
+            self.assertIsInstance(btn2, _LegacyBtn)
+            self.assertEqual(btn2.url, "https://miniapp.example.com")
+        finally:
+            bot.WEBAPP_URL = orig_url
+            bot.KeyboardInlineButton = orig_ib
+            bot.InlineButtonTypeWebView = orig_iwv
+            bot.KeyboardButtonWebView = orig_kb
+
 
 if __name__ == "__main__":
     unittest.main()
