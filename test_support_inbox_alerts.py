@@ -609,6 +609,36 @@ class TestMiniAppFixes(unittest.TestCase):
         finally:
             bot.WEBAPP_URL = orig_url
 
+    def test_load_chats_raw_extracts_avatar_and_time_filters_default(self):
+        import asyncio
+
+        html_real = (
+            '<a class="contact-item unread" data-id="10">'
+            '<div class="avatar-photo" style="background-image: url(https://sfunpay.com/s/avatar/ab/cd/test.jpg)"></div>'
+            '<div class="contact-item-time">22:15</div>'
+            '</a>'
+        )
+        html_default = (
+            '<a class="contact-item" data-id="11">'
+            '<div class="avatar-photo" style="background-image: url(/img/layout/avatar.png)"></div>'
+            '<div class="contact-item-time">вчера</div>'
+            '</a>'
+        )
+        fake_chats = [
+            SimpleNamespace(id=10, name="BuyerOne", last_message_text="привет", unread=True, html=html_real),
+            SimpleNamespace(id=11, name="BuyerTwo", last_message_text="ок", unread=False, html=html_default),
+        ]
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: SimpleNamespace(request_chats=lambda: fake_chats),
+        })
+        res = asyncio.run(srv._load_chats_raw())
+        self.assertEqual(res[0]["avatar"], "https://sfunpay.com/s/avatar/ab/cd/test.jpg")
+        self.assertEqual(res[0]["time"], "22:15")
+        self.assertEqual(res[1]["avatar"], "")
+        self.assertEqual(res[1]["time"], "вчера")
+        self.assertEqual(srv._chat_avatars.get(10), "https://sfunpay.com/s/avatar/ab/cd/test.jpg")
+        self.assertNotIn(11, srv._chat_avatars)
+
 
 if __name__ == "__main__":
     unittest.main()

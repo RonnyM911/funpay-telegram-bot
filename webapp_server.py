@@ -535,6 +535,7 @@ class MiniAppServer:
         self._started_at = time.time()
         self._support_sess: tuple[float, Any, Any] | None = None
         self._prewarm_task: asyncio.Task | None = None
+        self._chat_avatars: dict[int, str] = {}
 
     def _cget(self, key: str, default=None):
         val = self.ctx.get(key, default)
@@ -985,6 +986,33 @@ class MiniAppServer:
             items.append(row)
         return {"chats": items, "unread_total": unread_total, "escalated_total": esc_total}
 
+    @staticmethod
+    def _extract_avatar_url(raw_html: str) -> str:
+        if not raw_html:
+            return ""
+        m = re.search(r'class="[^"]*avatar-photo[^"]*"[^>]*style="[^"]*url\((["\']?)([^)"\']+)\1\)', raw_html, re.I)
+        if not m:
+            m = re.search(r'background-image\s*:\s*url\((["\']?)([^)"\']+)\1\)', raw_html, re.I)
+        if not m:
+            m = re.search(r'<img[^>]+class="[^"]*avatar[^"]*"[^>]+src="([^"]+)"', raw_html, re.I)
+        if not m:
+            return ""
+        url = m.group(m.lastindex or 1).strip()
+        if not url or "avatar.png" in url or "/img/layout/" in url or "noavatar" in url.lower():
+            return ""
+        if url.startswith("//"):
+            return "https:" + url
+        if url.startswith("/"):
+            return "https://funpay.com" + url
+        return url
+
+    @staticmethod
+    def _extract_chat_time(raw_html: str) -> str:
+        if not raw_html:
+            return ""
+        m = re.search(r'class="[^"]*contact-item-time[^"]*"[^>]*>([^<]+)<', raw_html, re.I)
+        return m.group(1).strip() if m else ""
+
     async def _load_chats_raw(self) -> list[dict]:
         acc = self._acc()
         if not acc:
@@ -996,14 +1024,20 @@ class MiniAppServer:
             for c in (chats or []):
                 cid = int(getattr(c, "id", 0) or 0)
                 nm = str(getattr(c, "name", "") or f"Chat #{cid}")
+                c_html = str(getattr(c, "html", "") or "")
+                avatar = self._extract_avatar_url(c_html)
+                tm = self._extract_chat_time(c_html)
                 if cid:
                     remember(cid, nm)
+                    if avatar:
+                        self._chat_avatars[cid] = avatar
                 out.append({
                     "id": cid,
                     "name": nm,
+                    "avatar": avatar,
                     "last_text": str(getattr(c, "last_message_text", "") or "")[:180],
                     "unread": bool(getattr(c, "unread", False)),
-                    "time": "",
+                    "time": tm,
                 })
             return out
         except Exception:
@@ -1020,10 +1054,14 @@ class MiniAppServer:
                 msg_el = a.select_one(".contact-item-message")
                 tm_el = a.select_one(".contact-item-time")
                 nm = nm_el.get_text(" ", strip=True) if nm_el else f"Chat #{cid}"
+                avatar = self._extract_avatar_url(str(a))
                 remember(cid, nm)
+                if avatar:
+                    self._chat_avatars[cid] = avatar
                 out.append({
                     "id": cid,
                     "name": nm,
+                    "avatar": avatar,
                     "last_text": (msg_el.get_text(" ", strip=True) if msg_el else "")[:180],
                     "unread": "unread" in (a.get("class") or []),
                     "time": tm_el.get_text(" ", strip=True) if tm_el else "",
@@ -1076,6 +1114,7 @@ class MiniAppServer:
         return {
             "chat_id": chat_id,
             "chat_name": cname or f"Chat #{chat_id}",
+            "avatar": self._chat_avatars.get(chat_id, ""),
             "ai_paused_sec": max(0, int(self.ctx.get("_ai_manual_pause_until", {}).get(chat_id, 0) - now)),
             "ai_muted_sec": max(0, int(self.ctx.get("_ai_muted_until", {}).get(chat_id, 0) - now)),
             "escalated": (now - self.ctx.get("_ai_escalated", {}).get(chat_id, 0)) < float(self.ctx.get("AI_ESCALATION_PAUSE", 1800)),
@@ -1861,10 +1900,12 @@ class MiniAppServer:
                 _safe_top(),
                 asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
             )
-            rev_info = parse_profile_reviews_html(r_prof.content.decode("utf-8", "replace"))
+            prof_html = r_prof.content.decode("utf-8", "replace")
+            rev_info = parse_profile_reviews_html(prof_html)
             return {
                 "username": getattr(acc, "username", ""),
                 "user_id": getattr(acc, "id", 0),
+                "avatar": self._extract_avatar_url(prof_html),
                 "balance": bal,
                 "rating": rev_info["rating"],
                 "reviews_count": rev_info["reviews_count"],

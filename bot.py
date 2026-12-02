@@ -7850,7 +7850,7 @@ async def main():
                 "BOT_TOKEN": BOT_TOKEN,
                 "TG_USER_ID": TG_USER_ID,
                 "get_acc": lambda: acc,
-                "PRESETS": [p for _, p in QUICK_REPLIES] if "QUICK_REPLIES" in globals() else [],
+                "PRESETS": [{"label": lbl, "text": txt} for lbl, txt in PRESET_REPLIES] if "PRESET_REPLIES" in globals() else [],
                 "chat_names": chat_names,
                 "remember_chat": remember_chat,
                 "orders_acc_cache": orders_acc_cache,

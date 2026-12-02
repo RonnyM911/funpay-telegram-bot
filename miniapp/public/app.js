@@ -55,7 +55,7 @@
     pollTimer: null,
   };
 
-  const CACHE_PREFIX = "fp_cache_v1:";
+  const CACHE_PREFIX = "fp_cache_v2:";
   const memCache = new Map();
   function getCached(key) {
     if (memCache.has(key)) return memCache.get(key);
@@ -80,9 +80,20 @@
   const view = $("view");
   const topTitle = $("topbar-title");
   const topSub = $("topbar-sub");
+  const topAvatar = $("topbar-avatar");
   const topActions = $("topbar-actions");
   const btnBack = $("btn-back");
   const tabbar = $("tabbar");
+
+  const SVG_ICONS = {
+    refresh: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
+    attach: `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`,
+    bolt: `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+    send: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>`,
+    dots: `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>`,
+    key: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>`,
+    plus: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+  };
 
   function haptic(kind = "light") {
     try {
@@ -234,10 +245,19 @@
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
   }
 
-  function setHeader(title, sub = "", actionsHtml = "", showBack = false) {
+  function setHeader(title, sub = "", actionsHtml = "", showBack = false, avatarHtml = "") {
     topTitle.textContent = title;
     topSub.textContent = sub;
     topActions.innerHTML = actionsHtml;
+    if (topAvatar) {
+      if (avatarHtml) {
+        topAvatar.innerHTML = avatarHtml;
+        topAvatar.classList.remove("hidden");
+      } else {
+        topAvatar.innerHTML = "";
+        topAvatar.classList.add("hidden");
+      }
+    }
     btnBack.classList.toggle("hidden", !showBack);
     if (tg && tg.BackButton) {
       if (showBack) tg.BackButton.show();
@@ -275,15 +295,33 @@
   }
 
   function avatarColor(name) {
-    const cols = ["#4b8bbe", "#e06c75", "#98c379", "#d19a66", "#c678dd", "#56b6c2", "#e5c07b"];
+    const cols = [
+      "linear-gradient(135deg,#5a9bd5,#3a74ad)",
+      "linear-gradient(135deg,#e06c75,#b84550)",
+      "linear-gradient(135deg,#52b788,#2d8a61)",
+      "linear-gradient(135deg,#d19a66,#ad6d36)",
+      "linear-gradient(135deg,#b57edc,#8046ab)",
+      "linear-gradient(135deg,#4db6ac,#29857c)",
+      "linear-gradient(135deg,#e5b567,#bd842d)",
+    ];
     let h = 0;
     for (let i = 0; i < (name || "").length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
     return cols[Math.abs(h) % cols.length];
   }
 
+  function renderAvatar(name, avatarUrl = "", size = 44) {
+    const init = (name || "?").replace(/^[^A-Za-zА-Яа-я0-9]+/, "").slice(0, 2).toUpperCase() || "?";
+    const fsz = Math.max(12, Math.round(size * 0.37));
+    const fbStyle = `background:${avatarColor(name)};font-size:${fsz}px`;
+    if (avatarUrl) {
+      return `<div class="avatar-wrap" style="width:${size}px;height:${size}px"><img class="avatar-img" src="${esc(avatarUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex'" /><span class="avatar-fb" style="display:none;${fbStyle}">${esc(init)}</span></div>`;
+    }
+    return `<div class="avatar-wrap" style="width:${size}px;height:${size}px"><span class="avatar-fb" style="${fbStyle}">${esc(init)}</span></div>`;
+  }
+
   // ==================== TAB 1: CHATS ====================
   async function renderChatsTab(force = false) {
-    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="icon-btn" id="act-refresh">🔄</button>`, false);
+    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="icon-btn" id="act-refresh" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("act-refresh").onclick = () => renderChatsTab(true);
 
     view.innerHTML = `
@@ -353,19 +391,18 @@
       return;
     }
     box.innerHTML = list.map((c) => {
-      const init = (c.name || "?").slice(0, 2).toUpperCase();
       const badges = [
-        c.escalated ? `<span class="tag esc">🆘</span>` : "",
+        c.escalated ? `<span class="tag esc">SOS</span>` : "",
         c.ai_paused ? `<span class="tag pause">пауза AI</span>` : "",
         c.ai_muted ? `<span class="tag muted-t">мут AI</span>` : "",
         c.banned ? `<span class="tag esc">бан</span>` : "",
       ].join("");
       return `
-        <div class="chat-row" data-cid="${c.id}" data-name="${esc(c.name)}">
-          <div class="avatar" style="background:${avatarColor(c.name)}">${esc(init)}</div>
+        <div class="chat-row ${c.unread ? "unread" : ""}" data-cid="${c.id}" data-name="${esc(c.name)}" data-av="${esc(c.avatar || "")}">
+          ${renderAvatar(c.name, c.avatar || "", 46)}
           <div class="chat-main">
             <div class="chat-top">
-              <div class="chat-name">${esc(c.name)}${badges}</div>
+              <div class="chat-name"><span>${esc(c.name)}</span>${badges}</div>
               <div class="chat-time">${esc(c.time)}</div>
             </div>
             <div class="chat-bot">
@@ -376,13 +413,44 @@
         </div>`;
     }).join("");
     box.querySelectorAll(".chat-row").forEach((el) => {
-      el.onclick = () => openChat(Number(el.dataset.cid), el.dataset.name);
+      el.onclick = () => openChat(Number(el.dataset.cid), el.dataset.name, el.dataset.av || "");
     });
   }
 
-  async function openChat(chatId, chatName = "") {
+  function renderChatMessages(box, msgs, scrollBottom) {
+    if (!box) return;
+    if (!msgs.length) {
+      box.innerHTML = `<div class="center-msg">Сообщений нет</div>`;
+      return;
+    }
+    const prevNearBottom = scrollBottom || (box.scrollHeight - box.scrollTop - box.clientHeight < 100);
+    let lastSenderKey = null;
+    box.innerHTML = msgs.map((m) => {
+      if (m.is_system) {
+        lastSenderKey = "sys";
+        return `<div class="msg-sys">${esc(m.text)}</div>`;
+      }
+      const senderKey = m.from_me ? "me" : "in";
+      const grp = senderKey !== lastSenderKey ? " group-start" : "";
+      lastSenderKey = senderKey;
+      const imgHtml = m.image ? `<img src="${esc(m.image)}" data-full="${esc(m.image)}" loading="lazy" />` : "";
+      const txtHtml = m.text ? `<div class="bubble-text">${esc(m.text)}</div>` : "";
+      const timeHtml = m.time ? `<div class="bubble-meta">${esc(m.time)}</div>` : "";
+      return `<div class="bubble ${senderKey}${grp}">${imgHtml}${txtHtml}${timeHtml}</div>`;
+    }).join("");
+    box.querySelectorAll("img[data-full]").forEach((im) => { im.onclick = () => openLightbox(im.dataset.full); });
+    if (prevNearBottom) {
+      requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+    }
+  }
+
+  async function openChat(chatId, chatName = "", chatAvatar = "") {
     haptic("light");
     stopPolling();
+    if (!chatAvatar) {
+      const hit = (state.chats || []).find((x) => Number(x.id) === Number(chatId));
+      if (hit && hit.avatar) chatAvatar = hit.avatar;
+    }
     state.subView = { type: "chat", chatId, chatName };
     state.activeChatId = chatId;
     state.activeChatName = chatName || `Chat #${chatId}`;
@@ -392,8 +460,9 @@
     setHeader(
       state.activeChatName,
       "Загружаю сообщения...",
-      `<button class="chip-btn primary" id="btn-chat-creds">🔑 Заказ</button><button class="icon-btn" id="btn-chat-menu">⋮</button>`,
-      true
+      `<button class="chip-btn primary" id="btn-chat-creds">${SVG_ICONS.key}<span>Заказ</span></button><button class="icon-btn" id="btn-chat-menu" title="Действия">${SVG_ICONS.dots}</button>`,
+      true,
+      renderAvatar(state.activeChatName, chatAvatar, 36)
     );
     $("btn-chat-creds").onclick = () => openChatOrdersDrawer(chatId, state.activeChatName);
     $("btn-chat-menu").onclick = () => openChatActionsModal(chatId, state.activeChatName);
@@ -402,24 +471,32 @@
       <div id="msg-list" class="msg-list"><div class="center-msg">Загружаю переписку...</div></div>
       <div class="composer">
         <input id="chat-file" type="file" accept="image/*" class="hidden" />
-        <button id="btn-attach" class="icon-btn" title="Отправить фото">📎</button>
-        <button id="btn-presets" class="icon-btn" title="Шаблоны">⚡</button>
+        <button id="btn-attach" class="icon-btn" title="Отправить фото">${SVG_ICONS.attach}</button>
+        <button id="btn-presets" class="icon-btn" title="Шаблоны">${SVG_ICONS.bolt}</button>
         <textarea id="chat-input" rows="1" placeholder="Написать сообщение..."></textarea>
-        <button id="btn-send" class="icon-btn" style="color:var(--link);font-weight:700">➤</button>
+        <button id="btn-send" class="send-btn" title="Отправить">${SVG_ICONS.send}</button>
       </div>
     `;
 
     const inp = $("chat-input");
+    const resizeInp = () => {
+      inp.style.height = "auto";
+      inp.style.height = Math.min(inp.scrollHeight, 112) + "px";
+    };
+    inp.addEventListener("input", resizeInp);
+
     const doSend = async () => {
       const txt = inp.value.trim();
       if (!txt) return;
       inp.value = "";
+      resizeInp();
       try {
         await api(`/api/chats/${chatId}/messages`, { method: "POST", body: { text: txt } });
         haptic("ok");
-        await refreshActiveChat(false);
+        await refreshActiveChat(true);
       } catch (e) {
         inp.value = txt;
+        resizeInp();
         haptic("err");
         toast(`⚠️ ${e.message}`);
       }
@@ -439,7 +516,7 @@
         await api(`/api/chats/${chatId}/image`, { method: "POST", body: { image_base64: comp.base64, filename: comp.filename } });
         haptic("ok");
         toast("✅ Фото отправлено");
-        await refreshActiveChat(false);
+        await refreshActiveChat(true);
       } catch (err) {
         haptic("err");
         toast(`⚠️ ${err.message}`);
@@ -448,16 +525,28 @@
     $("btn-presets").onclick = () => {
       const presets = (state.bootstrap && state.bootstrap.presets) || [];
       if (!presets.length) return toast("Шаблоны не заданы");
-      openModal("⚡ Быстрые ответы", presets.map((p, i) => `<button class="btn secondary" style="margin-bottom:8px;text-align:left;font-weight:400" data-pi="${i}">${esc(p)}</button>`).join(""), (body) => {
+      openModal("⚡ Быстрые ответы", presets.map((p, i) => {
+        const lbl = typeof p === "string" ? `Шаблон ${i + 1}` : (p.label || `Шаблон ${i + 1}`);
+        const txt = typeof p === "string" ? p : (p.text || "");
+        return `<button class="btn secondary" style="margin-bottom:8px;text-align:left;font-weight:400" data-pi="${i}"><div style="font-weight:600;margin-bottom:2px">${esc(lbl)}</div><div class="small muted">${esc(txt)}</div></button>`;
+      }).join(""), (body) => {
         body.querySelectorAll("button").forEach((b) => {
           b.onclick = () => {
-            inp.value = presets[Number(b.dataset.pi)];
+            const p = presets[Number(b.dataset.pi)];
+            inp.value = typeof p === "string" ? p : (p.text || "");
+            resizeInp();
             closeModal();
             inp.focus();
           };
         });
       });
     };
+
+    const cachedChat = getCached(`chat:${chatId}`);
+    if (cachedChat && Array.isArray(cachedChat.messages)) {
+      state.activeChatMsgs = cachedChat.messages;
+      renderChatMessages($("msg-list"), state.activeChatMsgs, true);
+    }
 
     await refreshActiveChat(true);
     state.pollTimer = setInterval(() => {
@@ -472,39 +561,25 @@
       const data = await api(`/api/chats/${cid}/messages`);
       if (state.activeChatId !== cid) return;
       state.activeChatName = data.chat_name || state.activeChatName;
+      if (data.avatar && topAvatar) {
+        topAvatar.innerHTML = renderAvatar(state.activeChatName, data.avatar, 36);
+        topAvatar.classList.remove("hidden");
+      }
       const subParts = [];
-      if (data.escalated) subParts.push("🆘 AI позвал тебя");
+      if (data.escalated) subParts.push("SOS • зовёт продавца");
       if (data.ai_paused_sec > 0) subParts.push(`AI на паузе ${Math.ceil(data.ai_paused_sec / 60)} мин`);
       if (data.ai_muted_sec > 0) subParts.push(`AI замьючен`);
-      if (data.banned) subParts.push("🚫 Забанен");
+      if (data.banned) subParts.push("Забанен");
       topTitle.textContent = state.activeChatName;
       topSub.textContent = subParts.join(" • ") || "FunPay чат";
 
       const prevCount = state.activeChatMsgs.length;
       state.activeChatMsgs = data.messages || [];
+      setCached(`chat:${cid}`, data);
       const box = $("msg-list");
-      if (!box) return;
-      const nearBottom = scrollBottom || (box.scrollHeight - box.scrollTop - box.clientHeight < 90);
-      box.innerHTML = state.activeChatMsgs.length
-        ? state.activeChatMsgs.map((m) => {
-            if (m.is_system) {
-              return `<div class="msg-sys">${esc(m.text)}</div>`;
-            }
-            const imgHtml = m.image ? `<img src="${esc(m.image)}" data-full="${esc(m.image)}" />` : "";
-            return `
-              <div class="bubble ${m.from_me ? "out" : "in"}">
-                ${imgHtml}
-                <div>${esc(m.text)}</div>
-                <div class="bubble-meta">${esc(m.time)}</div>
-              </div>`;
-          }).join("")
-        : `<div class="center-msg">Сообщений нет</div>`;
-      box.querySelectorAll("img[data-full]").forEach((im) => { im.onclick = () => openLightbox(im.dataset.full); });
-      if (nearBottom || state.activeChatMsgs.length > prevCount) {
-        box.scrollTop = box.scrollHeight;
-      }
+      renderChatMessages(box, state.activeChatMsgs, scrollBottom || state.activeChatMsgs.length > prevCount);
     } catch (e) {
-      if (!silent) toast(`⚠️ ${e.message}`);
+      if (!silent && !state.activeChatMsgs.length) toast(`⚠️ ${e.message}`);
     }
   }
 
@@ -578,7 +653,7 @@
 
   // ==================== TAB 2: ORDERS ====================
   async function renderOrdersTab(force = false) {
-    setHeader("Заказы", "Продажи и покупки", `<button class="icon-btn" id="ord-ref">🔄</button>`, false);
+    setHeader("Заказы", "Продажи и покупки", `<button class="icon-btn" id="ord-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("ord-ref").onclick = () => renderOrdersTab(true);
 
     view.innerHTML = `
@@ -756,7 +831,7 @@
 
   // ==================== TAB 3: LOTS ====================
   async function renderLotsTab(force = false) {
-    setHeader("Лоты", "Все разделы и автовыдача", `<button class="chip-btn primary" id="lot-new">➕ Новый</button><button class="icon-btn" id="lot-ref">🔄</button>`, false);
+    setHeader("Лоты", "Все разделы и автовыдача", `<button class="chip-btn primary" id="lot-new">${SVG_ICONS.plus}<span>Новый</span></button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("lot-ref").onclick = () => renderLotsTab(true);
     $("lot-new").onclick = openNewLotPicker;
 
@@ -1004,7 +1079,7 @@
   }
 
   async function renderTicketsTab(force = false) {
-    setHeader("Запросы", "support.funpay.com", `<button class="chip-btn primary" id="t-new">➕ Заявка</button><button class="icon-btn" id="t-ref">🔄</button>`, false);
+    setHeader("Запросы", "support.funpay.com", `<button class="chip-btn primary" id="t-new">${SVG_ICONS.plus}<span>Заявка</span></button><button class="icon-btn" id="t-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("t-ref").onclick = () => renderTicketsTab(true);
     $("t-new").onclick = () => openNewTicketModal("", "");
     view.innerHTML = `<div id="tickets-list"><div class="center-msg">Загружаю заявки...</div></div>`;
@@ -1125,7 +1200,7 @@
 
   // ==================== TAB 5: PROFILE / FINANCE / REVIEWS / BOT ====================
   async function renderMoreTab(force = false) {
-    setHeader("Профиль и бот", state.bootstrap ? state.bootstrap.username : "", `<button class="icon-btn" id="m-ref">🔄</button>`, false);
+    setHeader("Профиль и бот", state.bootstrap ? state.bootstrap.username : "", `<button class="icon-btn" id="m-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("m-ref").onclick = () => renderMoreTab(true);
 
     view.innerHTML = `
@@ -1160,7 +1235,7 @@
     box.innerHTML = `
       <div class="card">
         <div style="display:flex;align-items:center;gap:12px">
-          <div class="avatar" style="width:52px;height:52px;font-size:20px">${esc((p.username || "FP").slice(0, 2).toUpperCase())}</div>
+          ${renderAvatar(p.username || "FP", p.avatar || "", 52)}
           <div>
             <div class="card-title" style="font-size:17px">${esc(p.username)}</div>
             <div class="small muted">⭐ ${esc(p.rating || "—")} • ${esc(p.reviews_count || "")}</div>
