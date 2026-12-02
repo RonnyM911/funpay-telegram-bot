@@ -55,6 +55,87 @@
     pollTimer: null,
   };
 
+  const UI_PREFS_KEY = "fp_ui_prefs_v1";
+  const DEFAULT_UI_PREFS = {
+    theme: "midnight",
+    accent: "#3b82f6",
+    wallpaper: "glow",
+    radius: 16,
+    fontSize: 14.5,
+    compact: false,
+    highContrast: true,
+    showAvatars: true,
+  };
+  const THEME_PRESETS = [
+    { id: "midnight", name: "Контрастная", bg2: "#080d14", bg: "#151f2e", dot: "#3b82f6", bar: "#0f1722" },
+    { id: "amoled", name: "AMOLED Чёрная", bg2: "#000000", bg: "#12161f", dot: "#3b82f6", bar: "#090c12" },
+    { id: "tgdark", name: "Синий Telegram", bg2: "#0e1621", bg: "#17212b", dot: "#60a5fa", bar: "#17212b" },
+    { id: "light", name: "Светлая", bg2: "#e7edf5", bg: "#ffffff", dot: "#2563eb", bar: "#ffffff" },
+    { id: "telegram", name: "Авто (Telegram)", bg2: "#17212b", bg: "#22303f", dot: "#60a5fa", bar: "#17212b" },
+  ];
+  const ACCENT_PRESETS = [
+    { id: "#3b82f6", name: "Синий" },
+    { id: "#8b5cf6", name: "Фиолетовый" },
+    { id: "#10b981", name: "Изумруд" },
+    { id: "#06b6d4", name: "Бирюза" },
+    { id: "#f43f5e", name: "Малина" },
+    { id: "#f59e0b", name: "Янтарь" },
+  ];
+
+  function loadUiPrefs() {
+    try {
+      const raw = localStorage.getItem(UI_PREFS_KEY);
+      return raw ? { ...DEFAULT_UI_PREFS, ...JSON.parse(raw) } : { ...DEFAULT_UI_PREFS };
+    } catch (_) {
+      return { ...DEFAULT_UI_PREFS };
+    }
+  }
+  function saveUiPrefs(prefs) {
+    try { localStorage.setItem(UI_PREFS_KEY, JSON.stringify(prefs)); } catch (_) {}
+  }
+  function hexToRgba(hex, alpha) {
+    const m = String(hex || "").replace("#", "").match(/^([0-9a-f]{6})$/i);
+    if (!m) return `rgba(59, 130, 246, ${alpha})`;
+    const n = parseInt(m[1], 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  }
+  function shadeHex(hex, delta) {
+    const m = String(hex || "").replace("#", "").match(/^([0-9a-f]{6})$/i);
+    if (!m) return "#2563eb";
+    const n = parseInt(m[1], 16);
+    const clamp = (v) => Math.max(0, Math.min(255, v));
+    const r = clamp(((n >> 16) & 255) + delta);
+    const g = clamp(((n >> 8) & 255) + delta);
+    const b = clamp((n & 255) + delta);
+    return "#" + [r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  }
+  function applyUiPrefs(prefs = loadUiPrefs()) {
+    const root = document.documentElement;
+    const body = document.body;
+    root.dataset.theme = prefs.theme || "midnight";
+    root.dataset.hc = prefs.highContrast ? "1" : "0";
+    const accent = /^#[0-9a-f]{6}$/i.test(prefs.accent || "") ? prefs.accent : "#3b82f6";
+    root.style.setProperty("--accent", accent);
+    root.style.setProperty("--accent-2", shadeHex(accent, -26));
+    root.style.setProperty("--accent-soft", hexToRgba(accent, 0.18));
+    root.style.setProperty("--bubble-radius", `${Number(prefs.radius) || 16}px`);
+    root.style.setProperty("--card-radius", `${Math.min(18, Math.max(10, (Number(prefs.radius) || 16) - 1))}px`);
+    root.style.setProperty("--msg-font-size", `${Number(prefs.fontSize) || 14.5}px`);
+    body.dataset.wallpaper = prefs.wallpaper || "glow";
+    body.classList.toggle("compact", Boolean(prefs.compact));
+    body.classList.toggle("no-avatars", prefs.showAvatars === false);
+
+    const preset = THEME_PRESETS.find((t) => t.id === root.dataset.theme);
+    try {
+      if (tg && preset && root.dataset.theme !== "telegram") {
+        if (typeof tg.setHeaderColor === "function") tg.setHeaderColor(preset.bar);
+        if (typeof tg.setBackgroundColor === "function") tg.setBackgroundColor(preset.bg2);
+      }
+    } catch (_) {}
+    return prefs;
+  }
+  applyUiPrefs();
+
   const CACHE_PREFIX = "fp_cache_v2:";
   const memCache = new Map();
   function getCached(key) {
@@ -93,6 +174,7 @@
     dots: `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>`,
     key: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>`,
     plus: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+    settings: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
   };
 
   function haptic(kind = "light") {
@@ -319,9 +401,20 @@
     return `<div class="avatar-wrap" style="width:${size}px;height:${size}px"><span class="avatar-fb" style="${fbStyle}">${esc(init)}</span></div>`;
   }
 
+  function openSettingsPage() {
+    haptic("light");
+    stopPolling();
+    state.subView = null;
+    state.activeChatId = null;
+    state.moreSub = "settings";
+    view.classList.remove("chat-mode");
+    switchTab("more");
+  }
+
   // ==================== TAB 1: CHATS ====================
   async function renderChatsTab(force = false) {
-    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="icon-btn" id="act-refresh" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="icon-btn" id="act-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="act-refresh" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    $("act-settings").onclick = openSettingsPage;
     $("act-refresh").onclick = () => renderChatsTab(true);
 
     view.innerHTML = `
@@ -1198,9 +1291,10 @@
     });
   }
 
-  // ==================== TAB 5: PROFILE / FINANCE / REVIEWS / BOT ====================
+  // ==================== TAB 5: PROFILE / FINANCE / REVIEWS / BOT / SETTINGS ====================
   async function renderMoreTab(force = false) {
-    setHeader("Профиль и бот", state.bootstrap ? state.bootstrap.username : "", `<button class="icon-btn" id="m-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    setHeader("Профиль и бот", state.bootstrap ? state.bootstrap.username : "", `<button class="icon-btn" id="m-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="m-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    $("m-settings").onclick = () => { state.moreSub = "settings"; renderMoreTab(false); };
     $("m-ref").onclick = () => renderMoreTab(true);
 
     view.innerHTML = `
@@ -1210,6 +1304,7 @@
           <button class="pill ${state.moreSub === "finance" ? "active" : ""}" data-ms="finance">💳 Финансы</button>
           <button class="pill ${state.moreSub === "reviews" ? "active" : ""}" data-ms="reviews">⭐ Отзывы</button>
           <button class="pill ${state.moreSub === "bot" ? "active" : ""}" data-ms="bot">🤖 Бот и AI</button>
+          <button class="pill ${state.moreSub === "settings" ? "active" : ""}" data-ms="settings">🎨 Настройки</button>
         </div>
       </div>
       <div id="more-body"><div class="center-msg">Загружаю...</div></div>
@@ -1221,6 +1316,7 @@
     if (state.moreSub === "overview") await drawProfileOverview(force);
     else if (state.moreSub === "finance") await drawFinance(force);
     else if (state.moreSub === "reviews") await drawReviews(force);
+    else if (state.moreSub === "settings") drawSettings();
     else await drawBotControl();
   }
 
@@ -1435,6 +1531,164 @@
       });
       $("btn-log-ref").onclick = () => drawBotControl();
     } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+  }
+
+  function drawSettings() {
+    const box = $("more-body");
+    if (!box) return;
+    let prefs = loadUiPrefs();
+
+    const wallpapers = [
+      { id: "glow", label: "Свечение" },
+      { id: "dots", label: "Точки" },
+      { id: "grid", label: "Сетка" },
+      { id: "none", label: "Чистый" },
+    ];
+    const radii = [
+      { v: 10, label: "Острые" },
+      { v: 16, label: "Средние" },
+      { v: 22, label: "Мягкие" },
+    ];
+    const fonts = [
+      { v: 13.5, label: "Мелкий" },
+      { v: 14.5, label: "Обычный" },
+      { v: 16, label: "Крупный" },
+    ];
+
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-title">👀 Предпросмотр чата</div>
+        <div class="preview-chat">
+          <div class="msg-sys">Сегодня</div>
+          <div class="bubble in group-start">
+            <div class="bubble-text">Привет! Заказ ещё актуален?</div>
+            <div class="bubble-meta">22:14</div>
+          </div>
+          <div class="bubble me group-start">
+            <div class="bubble-text">Да, всё готово, вот данные 👇</div>
+            <div class="bubble-meta">22:15</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">🎨 Тема интерфейса</div>
+        <div class="theme-grid">
+          ${THEME_PRESETS.map((t) => `
+            <button class="theme-card ${prefs.theme === t.id ? "active" : ""}" data-set-theme="${t.id}">
+              <span class="theme-swatch" style="background:${t.bg2}">
+                <span class="theme-swatch-dot" style="background:${t.bg}"></span>
+              </span>
+              <span>${esc(t.name)}</span>
+            </button>
+          `).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">✨ Акцент и цвет моих сообщений</div>
+        <div class="swatch-row">
+          ${ACCENT_PRESETS.map((c) => `
+            <button class="swatch ${String(prefs.accent).toLowerCase() === c.id ? "active" : ""}" data-set-accent="${c.id}" style="background:${c.id}" title="${esc(c.name)}"></button>
+          `).join("")}
+          <label class="color-picker-wrap" title="Свой цвет">
+            <input id="custom-accent-picker" type="color" value="${esc(prefs.accent || "#3b82f6")}" />
+          </label>
+        </div>
+
+        <div class="card-title" style="margin-top:14px">🖼 Фон чата</div>
+        <div class="seg-group cols-4">
+          ${wallpapers.map((w) => `
+            <button class="seg-btn ${prefs.wallpaper === w.id ? "active" : ""}" data-set-wp="${w.id}">${esc(w.label)}</button>
+          `).join("")}
+        </div>
+
+        <div class="card-title" style="margin-top:14px">🫧 Скругление пузырей</div>
+        <div class="seg-group">
+          ${radii.map((r) => `
+            <button class="seg-btn ${Number(prefs.radius) === r.v ? "active" : ""}" data-set-rad="${r.v}">${esc(r.label)}</button>
+          `).join("")}
+        </div>
+
+        <div class="card-title" style="margin-top:14px">🔤 Размер текста в чате</div>
+        <div class="seg-group">
+          ${fonts.map((f) => `
+            <button class="seg-btn ${Number(prefs.fontSize) === f.v ? "active" : ""}" data-set-fs="${f.v}">${esc(f.label)}</button>
+          `).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">⚙️ Детали интерфейса</div>
+        <div class="switch-row">
+          <div>
+            <b>Выделять границы и пузыри</b>
+            <div class="small muted">Чёткие рамки, чтобы ничего не сливалось</div>
+          </div>
+          <input id="set-hc" type="checkbox" ${prefs.highContrast ? "checked" : ""} />
+        </div>
+        <div class="switch-row">
+          <div>
+            <b>Компактный режим списков</b>
+            <div class="small muted">Больше чатов и заказов на экране</div>
+          </div>
+          <input id="set-compact" type="checkbox" ${prefs.compact ? "checked" : ""} />
+        </div>
+        <div class="switch-row">
+          <div>
+            <b>Аватарки в списке чатов</b>
+            <div class="small muted">Показывать фото или инициалы покупателей</div>
+          </div>
+          <input id="set-avatars" type="checkbox" ${prefs.showAvatars !== false ? "checked" : ""} />
+        </div>
+        <div class="row-actions" style="margin-top:12px">
+          <button class="btn secondary" id="btn-reset-ui">Сбросить оформление по умолчанию</button>
+        </div>
+      </div>
+    `;
+
+    const updatePrefs = (patch, rerender = true) => {
+      prefs = { ...loadUiPrefs(), ...patch };
+      saveUiPrefs(prefs);
+      applyUiPrefs(prefs);
+      haptic("light");
+      if (rerender) drawSettings();
+    };
+
+    box.querySelectorAll("[data-set-theme]").forEach((b) => {
+      b.onclick = () => updatePrefs({ theme: b.dataset.setTheme });
+    });
+    box.querySelectorAll("[data-set-accent]").forEach((b) => {
+      b.onclick = () => updatePrefs({ accent: b.dataset.setAccent });
+    });
+    const picker = $("custom-accent-picker");
+    if (picker) {
+      picker.oninput = (e) => {
+        prefs = { ...loadUiPrefs(), accent: e.target.value };
+        saveUiPrefs(prefs);
+        applyUiPrefs(prefs);
+        box.querySelectorAll("[data-set-accent]").forEach((x) => x.classList.remove("active"));
+      };
+    }
+    box.querySelectorAll("[data-set-wp]").forEach((b) => {
+      b.onclick = () => updatePrefs({ wallpaper: b.dataset.setWp });
+    });
+    box.querySelectorAll("[data-set-rad]").forEach((b) => {
+      b.onclick = () => updatePrefs({ radius: Number(b.dataset.setRad) });
+    });
+    box.querySelectorAll("[data-set-fs]").forEach((b) => {
+      b.onclick = () => updatePrefs({ fontSize: Number(b.dataset.setFs) });
+    });
+    $("set-hc").onchange = (e) => updatePrefs({ highContrast: e.target.checked }, false);
+    $("set-compact").onchange = (e) => updatePrefs({ compact: e.target.checked }, false);
+    $("set-avatars").onchange = (e) => updatePrefs({ showAvatars: e.target.checked }, false);
+    $("btn-reset-ui").onclick = () => {
+      saveUiPrefs({ ...DEFAULT_UI_PREFS });
+      applyUiPrefs({ ...DEFAULT_UI_PREFS });
+      haptic("ok");
+      toast("Сброшено по умолчанию");
+      drawSettings();
+    };
   }
 
   function renderTab(tab, force) {
