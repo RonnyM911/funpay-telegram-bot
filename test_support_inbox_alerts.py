@@ -449,5 +449,41 @@ class TestSupportTicketClassificationAndFilter(unittest.TestCase):
             bot.acc = orig_acc
 
 
+class TestMiniAppFixes(unittest.TestCase):
+    def test_load_balance_supports_balance_object(self):
+        import asyncio
+
+        bal_obj = SimpleNamespace(total_rub=5516.68, total_usd=1.25, total_eur=0.0, available_rub=4856.68)
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: SimpleNamespace(username="Salomen3000", id=1),
+            "_get_balance_safe": lambda: bal_obj,
+        })
+        res = asyncio.run(srv._load_balance())
+        self.assertAlmostEqual(res["rub"], 5516.68)
+        self.assertAlmostEqual(res["avail_rub"], 4856.68)
+        self.assertAlmostEqual(res["usd"], 1.25)
+
+    def test_order_server_extracts_server_and_guide_game(self):
+        self.assertEqual(bot._order_server(SimpleNamespace(description="№59 Kemerovo, 🔥 KEMEROVO | 3 УРОВЕНЬ")), "KEMEROVO")
+        self.assertEqual(bot._order_server(SimpleNamespace(description="PC, 💎 ГАЙД И НАСТРОЙКИ: Rust ⚡ АВТОВЫДАЧА 24/7")), "RUST")
+        self.assertEqual(bot._order_server(SimpleNamespace(description="💎🔥 ГАЙДЫ И СХЕМЫ: Counter-Strike 2 (CS 2) ⚡ АВТОВЫДАЧА")), "COUNTER-STRIKE 2 (CS 2)")
+
+    def test_bot_logs_tail_reads_only_end(self):
+        import asyncio
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+            for i in range(5000):
+                tf.write(f"2026-12-02 12:00:00 | INFO | line-{i}\n")
+            path = tf.name
+        try:
+            srv = ws.MiniAppServer({"LOG_FILE": path})
+            res = asyncio.run(srv._api_bot_logs(10))
+            self.assertEqual(len(res["lines"]), 10)
+            self.assertTrue(res["lines"][-1].endswith("line-4999"))
+        finally:
+            os.remove(path)
+
+
 if __name__ == "__main__":
     unittest.main()

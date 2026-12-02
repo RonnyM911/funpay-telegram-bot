@@ -2402,11 +2402,14 @@ def _fmt_hm(seconds: float) -> str:
 
 
 def _order_server(order) -> str:
-    """Имя сервера из описания заказа: '№24 SPB, 🔥 SPB | ...' -> 'SPB'."""
-    m = re.match(r"\s*№\d+\s+([^,|·]+)", str(order.description or ""))
+    """Имя сервера или игры из описания заказа: '№24 SPB, 🔥 SPB | ...' -> 'SPB'."""
+    desc = str(getattr(order, "description", None) or "")
+    m = re.search(r"№\s*\d+\s+([^,|·]+)", desc)
+    if not m:
+        m = re.search(r"(?:ГАЙД\w*|СХЕМ\w*|НАСТРОЙК\w*)[^:]*:\s*([^⚡,|·]+)", desc, re.I)
     name = m.group(1).strip() if m else ""
-    name = re.sub(r"[^\w\s\-\.]", "", name).strip()
-    return name.upper()[:24] if name else "—"
+    name = re.sub(r"[^\w\s\-\.\(\)]", "", name).strip()
+    return name.upper()[:24] if name else "ПРОЧЕЕ"
 
 
 def collect_top(days: int = 30, progress=None) -> list[dict]:

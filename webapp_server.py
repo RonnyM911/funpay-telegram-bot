@@ -582,8 +582,13 @@ class MiniAppServer:
             ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ssl_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+            try:
+                ssl_ctx.set_alpn_protocols(["http/1.1"])
+            except Exception:
+                pass
         self._server = await asyncio.start_server(
-            self._handle_conn, host=host, port=port, ssl=ssl_ctx, limit=65536
+            self._handle_conn, host=host, port=port, ssl=ssl_ctx, limit=65536,
+            reuse_address=True, backlog=64,
         )
         proto = "HTTPS (TLS)" if ssl_ctx else "HTTP"
         log.info("MiniApp API запущен: %s на %s:%s", proto, host, port)
@@ -879,11 +884,22 @@ class MiniAppServer:
         acc = self._acc()
         if not acc:
             return {"rub": 0.0, "usd": 0.0, "eur": 0.0}
+        b = None
         fn = self.ctx.get("_get_balance_safe")
         if callable(fn):
-            b = await asyncio.to_thread(fn)
+            try:
+                b = await asyncio.to_thread(fn)
+            except Exception:
+                b = None
+        if b is not None:
             if isinstance(b, (int, float)):
                 return {"rub": float(b), "usd": 0.0, "eur": 0.0}
+            return {
+                "rub": float(getattr(b, "total_rub", 0) or 0),
+                "usd": float(getattr(b, "total_usd", 0) or 0),
+                "eur": float(getattr(b, "total_eur", 0) or 0),
+                "avail_rub": float(getattr(b, "available_rub", 0) or 0),
+            }
         try:
             bobj = await asyncio.to_thread(acc.get_balance)
             return {
@@ -1910,8 +1926,17 @@ class MiniAppServer:
         log_file = self.ctx.get("LOG_FILE")
         if not log_file or not os.path.isfile(log_file):
             return {"lines": []}
+        limit = max(1, min(int(lines or 100), 400))
         def _read():
-            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                data = f.readlines()
-            return [x.rstrip("\r\n") for x in data[-lines:]]
+            size = os.path.getsize(log_file)
+            offset = max(0, size - 65536)
+            with open(log_file, "rb") as f:
+                if offset:
+                    f.seek(offset)
+                raw = f.read()
+            text = raw.decode("utf-8", errors="replace")
+            rows = text.splitlines()
+            if offset > 0 and len(rows) > 1:
+                rows = rows[1:]
+            return rows[-limit:]
         return {"lines": await asyncio.to_thread(_read)}

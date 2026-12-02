@@ -26,7 +26,9 @@ html, body {
 }
 
 #app {
-  display: flex; flex-direction: column; height: 100vh; height: 100dvh; width: 100%;
+  display: flex; flex-direction: column;
+  height: 100vh; height: 100dvh; height: var(--tg-viewport-stable-height, 100dvh);
+  width: 100%; min-height: 0;
 }
 
 /* Top bar */
@@ -53,7 +55,7 @@ html, body {
 #tabbar {
   display: grid; grid-template-columns: repeat(5, 1fr);
   background: var(--bg); border-top: 1px solid var(--border);
-  padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
+  padding: 7px 4px max(16px, calc(10px + env(safe-area-inset-bottom, 0px)));
   flex-shrink: 0;
 }
 #tabbar.hidden { display: none; }

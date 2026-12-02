@@ -86,23 +86,49 @@
   }
 
   async function api(path, opts = {}) {
-    const headers = {
-      "Content-Type": "application/json",
-      "X-Telegram-Init-Data": tg ? (tg.initData || "") : "",
-      ...(opts.headers || {}),
-    };
-    const res = await fetch(path, {
-      method: opts.method || "GET",
-      headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
-    const text = await res.text();
-    let json;
-    try { json = JSON.parse(text); } catch (_) { throw new Error(`HTTP ${res.status}`); }
-    if (!res.ok || !json.ok) {
-      throw new Error(json.error || `Ошибка HTTP ${res.status}`);
+    const method = (opts.method || "GET").toUpperCase();
+    const isIdempotent = method === "GET" || method === "HEAD";
+    const maxAttempts = isIdempotent ? 2 : 1;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const headers = {
+          "Content-Type": "application/json",
+          "X-Telegram-Init-Data": tg ? (tg.initData || "") : "",
+          ...(opts.headers || {}),
+        };
+        const res = await fetch(path, {
+          method,
+          headers,
+          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        });
+        const text = await res.text();
+        let json;
+        try { json = JSON.parse(text); } catch (_) {
+          const err = new Error(`HTTP ${res.status}`);
+          if (res.status >= 500 && attempt < maxAttempts) { lastErr = err; await new Promise((r) => setTimeout(r, 400)); continue; }
+          throw err;
+        }
+        if (!res.ok || !json.ok) {
+          const err = new Error(json.error || `Ошибка HTTP ${res.status}`);
+          if ((json.retryable || res.status >= 502) && attempt < maxAttempts) {
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 450));
+            continue;
+          }
+          throw err;
+        }
+        return json.data;
+      } catch (e) {
+        lastErr = e;
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        throw e;
+      }
     }
-    return json.data;
+    throw lastErr || new Error("Ошибка сети");
   }
 
   function compressImageToBase64(file, maxDim = 1600, quality = 0.82) {
@@ -1025,7 +1051,11 @@
       const p = await api(`/api/profile?refresh=${force ? 1 : 0}`);
       state.profile = p;
       const st = p.stats || {};
-      const day = st.day || {}; const wk = st.week || {}; const mo = st.month || {};
+      const day = st.today || st.day || {}; const wk = st.week || {}; const mo = st.month || {};
+      const daySum = day.revenue ?? day.sum ?? 0;
+      const wkSum = wk.revenue ?? wk.sum ?? 0;
+      const moSum = mo.revenue ?? mo.sum ?? 0;
+      const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
       box.innerHTML = `
         <div class="card">
           <div style="display:flex;align-items:center;gap:12px">
@@ -1042,15 +1072,15 @@
           </div>
         </div>
         <div class="stat-grid">
-          <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${Math.round(day.sum || 0)} ₽</div><div class="small muted">${day.sold || 0} продаж</div></div>
-          <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${Math.round(wk.sum || 0)} ₽</div><div class="small muted">${wk.sold || 0} продаж</div></div>
-          <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${Math.round(mo.sum || 0)} ₽</div><div class="small muted">${mo.sold || 0} продаж</div></div>
-          <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${st.unconfirmed || 0}</div><div class="small muted">в ожидании</div></div>
+          <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${Math.round(daySum)} ₽</div><div class="small muted">${day.sold || 0} продаж</div></div>
+          <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${Math.round(wkSum)} ₽</div><div class="small muted">${wk.sold || 0} продаж</div></div>
+          <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${Math.round(moSum)} ₽</div><div class="small muted">${mo.sold || 0} продаж</div></div>
+          <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${pendCnt}</div><div class="small muted">в ожидании</div></div>
         </div>
         <div class="card">
           <div class="card-title">🏆 Топ серверов (30 дн)</div>
           ${(p.top_servers || []).length
-            ? p.top_servers.map((s) => `<div class="card-row"><span>${esc(s.server)}</span><b>${s.count} шт • ${Math.round(s.sum || 0)} ₽</b></div>`).join("")
+            ? p.top_servers.map((s) => `<div class="card-row"><span>${esc(s.server)}</span><b>${s.count} шт • ${Math.round((s.revenue ?? s.sum) || 0)} ₽</b></div>`).join("")
             : `<div class="small muted">Нет данных</div>`}
         </div>
       `;
@@ -1102,7 +1132,9 @@
   async function drawBotControl() {
     const box = $("more-body");
     try {
-      const [st, logs] = await Promise.all([api("/api/bot/status"), api("/api/bot/logs?lines=100")]);
+      const st = await api("/api/bot/status");
+      let logs = { lines: [] };
+      try { logs = await api("/api/bot/logs?lines=100"); } catch (logErr) { logs = { lines: [`⚠️ Не удалось загрузить логи: ${logErr.message}`] }; }
       const upMin = Math.floor((st.uptime_sec || 0) / 60);
       box.innerHTML = `
         <div class="card">

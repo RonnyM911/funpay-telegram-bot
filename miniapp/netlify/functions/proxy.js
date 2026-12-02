@@ -66,42 +66,60 @@ exports.handler = async function handler(event) {
   }
 
   return await new Promise((resolve) => {
-    const upstream = transport.request(options, (upRes) => {
-      const chunks = [];
-      upRes.on("data", (c) => chunks.push(c));
-      upRes.on("end", () => {
-        const respBuf = Buffer.concat(chunks);
-        resolve({
-          statusCode: upRes.statusCode || 502,
-          headers: {
-            "Content-Type": upRes.headers["content-type"] || "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-          },
-          body: respBuf.toString("base64"),
-          isBase64Encoded: true,
+    const canRetry = method === "GET" || method === "HEAD";
+    let attempts = 0;
+    const doRequest = () => {
+      attempts += 1;
+      let settled = false;
+      const upstream = transport.request(options, (upRes) => {
+        const chunks = [];
+        upRes.on("data", (c) => chunks.push(c));
+        upRes.on("end", () => {
+          if (settled) return;
+          settled = true;
+          const respBuf = Buffer.concat(chunks);
+          resolve({
+            statusCode: upRes.statusCode || 502,
+            headers: {
+              "Content-Type": upRes.headers["content-type"] || "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+            body: respBuf.toString("base64"),
+            isBase64Encoded: true,
+          });
         });
       });
-    });
 
-    upstream.on("timeout", () => {
-      upstream.destroy(new Error("UPSTREAM_TIMEOUT"));
-    });
-
-    upstream.on("error", (err) => {
-      resolve({
-        statusCode: 502,
-        headers: { "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify({
-          ok: false,
-          error: `Сервер бота недоступен (${err.code || err.message})`,
-          retryable: true,
-        }),
+      upstream.on("timeout", () => {
+        upstream.destroy(new Error("UPSTREAM_TIMEOUT"));
       });
-    });
 
-    if (bodyBuf.length > 0) {
-      upstream.write(bodyBuf);
-    }
-    upstream.end();
+      upstream.on("error", (err) => {
+        if (settled) return;
+        const code = err.code || err.message || "";
+        const isTransient = /ECONNRESET|EPIPE|ETIMEDOUT|ECONNABORTED|UPSTREAM_TIMEOUT/i.test(code);
+        if (canRetry && isTransient && attempts < 2) {
+          settled = true;
+          setTimeout(doRequest, 300);
+          return;
+        }
+        settled = true;
+        resolve({
+          statusCode: 502,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({
+            ok: false,
+            error: `Сервер бота недоступен (${code})`,
+            retryable: true,
+          }),
+        });
+      });
+
+      if (bodyBuf.length > 0) {
+        upstream.write(bodyBuf);
+      }
+      upstream.end();
+    };
+    doRequest();
   });
 };

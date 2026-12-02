@@ -79,38 +79,56 @@ module.exports = async function handler(req, res) {
   }
 
   await new Promise((resolve) => {
-    const upstream = transport.request(options, (upRes) => {
-      const respChunks = [];
-      upRes.on("data", (c) => respChunks.push(c));
-      upRes.on("end", () => {
-        res.statusCode = upRes.statusCode || 502;
-        res.setHeader("Content-Type", upRes.headers["content-type"] || "application/json; charset=utf-8");
-        res.setHeader("Cache-Control", "no-store");
-        res.end(Buffer.concat(respChunks));
+    const canRetry = req.method === "GET" || req.method === "HEAD";
+    let attempts = 0;
+    const doRequest = () => {
+      attempts += 1;
+      let settled = false;
+      const upstream = transport.request(options, (upRes) => {
+        const respChunks = [];
+        upRes.on("data", (c) => respChunks.push(c));
+        upRes.on("end", () => {
+          if (settled) return;
+          settled = true;
+          res.statusCode = upRes.statusCode || 502;
+          res.setHeader("Content-Type", upRes.headers["content-type"] || "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          res.end(Buffer.concat(respChunks));
+          resolve();
+        });
+      });
+
+      upstream.on("timeout", () => {
+        upstream.destroy(new Error("UPSTREAM_TIMEOUT"));
+      });
+
+      upstream.on("error", (err) => {
+        if (settled) return;
+        const code = err.code || err.message || "";
+        const isTransient = /ECONNRESET|EPIPE|ETIMEDOUT|ECONNABORTED|UPSTREAM_TIMEOUT/i.test(code);
+        if (canRetry && isTransient && attempts < 2) {
+          settled = true;
+          setTimeout(doRequest, 300);
+          return;
+        }
+        settled = true;
+        res.statusCode = 502;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: `Сервер бота недоступен (${code})`,
+            retryable: true,
+          })
+        );
         resolve();
       });
-    });
 
-    upstream.on("timeout", () => {
-      upstream.destroy(new Error("UPSTREAM_TIMEOUT"));
-    });
-
-    upstream.on("error", (err) => {
-      res.statusCode = 502;
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.end(
-        JSON.stringify({
-          ok: false,
-          error: `Сервер бота недоступен (${err.code || err.message})`,
-          retryable: true,
-        })
-      );
-      resolve();
-    });
-
-    if (bodyBuf.length > 0) {
-      upstream.write(bodyBuf);
-    }
-    upstream.end();
+      if (bodyBuf.length > 0) {
+        upstream.write(bodyBuf);
+      }
+      upstream.end();
+    };
+    doRequest();
   });
 };
