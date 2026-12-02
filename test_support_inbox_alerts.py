@@ -587,6 +587,28 @@ class TestMiniAppFixes(unittest.TestCase):
             bot.InlineButtonTypeWebView = orig_iwv
             bot.KeyboardButtonWebView = orig_kb
 
+    def test_sys_notify_dedup_and_chat_buttons_include_miniapp(self):
+        bot._recent_sys_notify.clear()
+        t0 = 1_700_000_000.0
+        # 1. Sweep claimed NEW_FEEDBACK for #LSVJKYLM -> Runner event for same order is deduplicated
+        self.assertTrue(bot._claim_sys_notify(306495113, bot.enums.MessageTypes.NEW_FEEDBACK, "Покупатель dhraid228 написал отзыв к заказу #LSVJKYLM .", now_ts=t0))
+        self.assertFalse(bot._claim_sys_notify(306495113, bot.enums.MessageTypes.NEW_FEEDBACK, "Покупатель dhraid228 написал отзыв к заказу #LSVJKYLM.", now_ts=t0 + 10.0))
+        # Different event type on same order (e.g. ORDER_CONFIRMED) is NOT blocked
+        self.assertTrue(bot._claim_sys_notify(306495113, bot.enums.MessageTypes.ORDER_CONFIRMED, "Покупатель dhraid228 подтвердил заказ #LSVJKYLM.", now_ts=t0 + 10.0))
+
+        # 2. _build_chat_buttons adds Mini App deep link (order or chat)
+        orig_url = bot.WEBAPP_URL
+        try:
+            bot.WEBAPP_URL = "https://miniapp.example.com"
+            rows_ord = bot._build_chat_buttons(306495113, "отзыв #LSVJKYLM", include_ban=True)
+            self.assertEqual(len(rows_ord), 2)
+            self.assertEqual(len(rows_ord[1]), 2)
+            rows_chat = bot._build_chat_buttons(306495113, "привет", include_ban=False)
+            self.assertEqual(len(rows_chat), 2)
+            self.assertEqual(len(rows_chat[1]), 1)
+        finally:
+            bot.WEBAPP_URL = orig_url
+
 
 if __name__ == "__main__":
     unittest.main()

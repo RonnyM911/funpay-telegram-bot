@@ -2708,6 +2708,43 @@ def _mark_auto_sent(chat_id: int, signature: str):
 
 
 _seen_feedback_ids: set[int] = set()   # системные сообщения об отзывах, уже показанные
+_recent_sys_notify: dict[tuple[int, str, str], float] = {}
+
+
+def _claim_sys_notify(chat_id: int, mtype, raw_text: str = "", ttl: float = 180.0, now_ts: float | None = None) -> bool:
+    """Дедупликация системных уведомлений (отзыв/подтверждение/возврат) между обходчиком и Runner."""
+    now = time.time() if now_ts is None else now_ts
+    cutoff = now - ttl
+    for k in [k for k, ts in _recent_sys_notify.items() if ts < cutoff]:
+        del _recent_sys_notify[k]
+    m = re.search(r"#([A-Za-z0-9]{5,})", raw_text or "")
+    sig = m.group(1).upper() if m else _norm(raw_text)[:80]
+    key = (int(chat_id), getattr(mtype, "name", str(mtype)), sig)
+    if key in _recent_sys_notify:
+        return False
+    _recent_sys_notify[key] = now
+    return True
+
+
+def _build_chat_buttons(chat_id: int, raw_text: str = "", include_ban: bool = False) -> list:
+    """Единая клавиатура для чатовых/системных уведомлений с кнопкой Mini App."""
+    row1 = [
+        Button.inline("✉️ Ответить", f"reply:{chat_id}".encode()),
+        Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
+    ]
+    oid_m = re.search(r"#([A-Za-z0-9]{5,})", raw_text or "")
+    wb = None
+    if callable(globals().get("_webapp_btn")):
+        if oid_m:
+            wb = _webapp_btn("📱 Заказ в Mini App", f"tab=order&order_id={oid_m.group(1)}")
+        else:
+            wb = _webapp_btn("📱 В Mini App", f"tab=chat&chat_id={chat_id}")
+    row2 = []
+    if wb:
+        row2.append(wb)
+    if include_ban:
+        row2.append(Button.inline("🚫 Забанить", f"ban:{chat_id}".encode()))
+    return [row1, row2] if row2 else [row1]
 
 
 async def _notify_missed_feedback(chat_id: int) -> int:
@@ -2732,16 +2769,13 @@ async def _notify_missed_feedback(chat_id: int) -> int:
             _seen_feedback_ids.add(m.id)
             continue
         _seen_feedback_ids.add(m.id)
+        if not _claim_sys_notify(chat_id, mtype, m.text or ""):
+            continue
         shown += 1
         review_block, auto_status = await _collect_review_and_autoreply(chat_id, m.text or "", mtype)
         body = esc(review_block) if review_block else ""
         header = "⭐ <b>Новый отзыв</b>\n📄 Чат: <i>" + esc(chat_names.get(chat_id, str(chat_id))) + "</i>"
-        buttons = [[
-            Button.inline("✉️ Ответить", f"reply:{chat_id}".encode()),
-            Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
-        ], [
-            Button.inline("🚫 Забанить", f"ban:{chat_id}".encode()),
-        ]]
+        buttons = _build_chat_buttons(chat_id, m.text or "", include_ban=True)
         await notify(fit_text(f"{header}\n{body}{auto_status}", 4000), buttons)
         if shown:
             break  # обычно отзыв один; глубже не копаем
@@ -3245,15 +3279,15 @@ async def notify_sweep_hit(c, prefix: str = "💬 <b>Новое сообщени
         except Exception as e:
             log.warning("Обходчик: не удалось проверить автора в чате %s: %s", c.id, e)
 
+    if mtype and mtype is not enums.MessageTypes.NON_SYSTEM:
+        if not _claim_sys_notify(c.id, mtype, c.last_message_text or ""):
+            sweep_seen[c.id] = _norm(c.last_message_text)
+            return False
+
     label = NOTIFY_SYSTEM_TYPES.get(mtype) if mtype else None
     header = label or prefix
     body = f"👤 От: <b>{esc(c.name)}</b>\n\n{esc(short(c.last_message_text))}"
-    buttons = [[
-        Button.inline("✉️ Ответить", f"reply:{c.id}".encode()),
-        Button.url("🔗 Открыть на FunPay", chat_url(c.id)),
-    ], [
-        Button.inline("🚫 Забанить", f"ban:{c.id}".encode()),
-    ]]
+    buttons = _build_chat_buttons(c.id, c.last_message_text or "", include_ban=True)
     review_block, auto_status = await _collect_review_and_autoreply(c.id, c.last_message_text or "", mtype)
     if review_block:
         body += esc(review_block)
@@ -7507,14 +7541,7 @@ async def handle_event(event):
 
         if mtype is enums.MessageTypes.NON_SYSTEM:
             remember_chat(m.chat_id, chat_name(m))
-            wb_chat = _webapp_btn("📱 В Mini App", f"tab=chat&chat_id={m.chat_id}") if callable(globals().get("_webapp_btn")) else None
-            row2 = [Button.inline("🚫 Забанить", f"ban:{m.chat_id}".encode())]
-            if wb_chat:
-                row2.insert(0, wb_chat)
-            buttons = [[
-                Button.inline("✉️ Ответить", f"reply:{m.chat_id}".encode()),
-                Button.url("🔗 Открыть на FunPay", chat_url(m.chat_id)),
-            ], row2]
+            buttons = _build_chat_buttons(m.chat_id, "", include_ban=True)
             header = (
                 "💬 <b>Новое сообщение на FunPay</b>\n"
                 f"👤 От: <b>{esc(author_name(m))}</b>\n"
@@ -7554,11 +7581,10 @@ async def handle_event(event):
         if label:
             if mtype is enums.MessageTypes.NEW_FEEDBACK and getattr(m, "id", None):
                 _seen_feedback_ids.add(m.id)
+            if not _claim_sys_notify(m.chat_id, mtype, m.text or ""):
+                return
             remember_chat(m.chat_id, chat_name(m))
-            buttons = [[
-                Button.inline("✉️ Ответить", f"reply:{m.chat_id}".encode()),
-                Button.url("🔗 Открыть на FunPay", chat_url(m.chat_id)),
-            ]]
+            buttons = _build_chat_buttons(m.chat_id, m.text or "", include_ban=False)
             text = (
                 f"{label}\n"
                 f"📄 Чат: <i>{esc(chat_name(m))}</i>\n\n"
