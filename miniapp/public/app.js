@@ -924,7 +924,7 @@
 
   // ==================== TAB 3: LOTS ====================
   async function renderLotsTab(force = false) {
-    setHeader("Лоты", "Все разделы и автовыдача", `<button class="chip-btn primary" id="lot-new">${SVG_ICONS.plus}<span>Новый</span></button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    setHeader("Лоты • Black Russia", "Все слоты по Black Russia", `<button class="chip-btn primary" id="lot-new">${SVG_ICONS.plus}<span>Новый</span></button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("lot-ref").onclick = () => renderLotsTab(true);
     $("lot-new").onclick = openNewLotPicker;
 
@@ -934,7 +934,7 @@
           <button class="chip-btn success" id="btn-raise-all">⬆️ Поднять все</button>
           <button class="chip-btn" id="btn-bulk-price">💰 Массовая цена (<span id="sel-cnt">${state.lotsSelected.size}</span>)</button>
         </div>
-        <input id="lot-q" class="search-input" type="text" placeholder="Поиск по названию, серверу или ID..." value="${esc(state.lotsQuery)}" />
+        <input id="lot-q" class="search-input" type="text" placeholder="Поиск по серверу (Yellow, Black...), нику или ID..." value="${esc(state.lotsQuery)}" />
         <div class="pills">
           <button class="pill ${state.lotsState === "all" ? "active" : ""}" data-ls="all">Все</button>
           <button class="pill ${state.lotsState === "active" ? "active" : ""}" data-ls="active">Активные</button>
@@ -942,7 +942,7 @@
           <button class="pill ${state.lotsState === "empty" ? "active" : ""}" data-ls="empty">Пустые (0 шт)</button>
         </div>
       </div>
-      <div id="lots-list"><div class="center-msg">Загружаю лоты...</div></div>
+      <div id="lots-list"><div class="center-msg">Загружаю лоты Black Russia...</div></div>
     `;
     $("lot-q").oninput = (e) => { state.lotsQuery = e.target.value; drawLots(); };
     view.querySelectorAll("[data-ls]").forEach((p) => {
@@ -958,19 +958,19 @@
     };
     $("btn-bulk-price").onclick = openBulkPriceModal;
 
-    const cKey = `lots:${state.lotsState}`;
+    const cKey = `lots:br:${state.lotsState}`;
     const cached = !force ? getCached(cKey) : null;
     if (cached) {
       state.lotsData = cached;
-      topSub.textContent = `Всего: ${cached.total} • разделов: ${(cached.nodes || []).length}`;
+      topSub.textContent = `Black Russia • ${cached.total} шт.`;
       drawLots();
     }
     try {
-      const fresh = await api(`/api/lots?state=${state.lotsState}&refresh=${force ? 1 : 0}`);
+      const fresh = await api(`/api/lots?scope=br&state=${state.lotsState}&refresh=${force ? 1 : 0}`);
       setCached(cKey, fresh);
       if (state.tab === "lots" && !state.subView) {
         state.lotsData = fresh;
-        topSub.textContent = `Всего: ${fresh.total} • разделов: ${(fresh.nodes || []).length}`;
+        topSub.textContent = `Black Russia • ${fresh.total} шт.`;
         drawLots();
       }
     } catch (e) {
@@ -984,14 +984,17 @@
     const box = $("lots-list");
     if (!box) return;
     const q = state.lotsQuery.trim().toLowerCase();
-    const list = (state.lotsData.lots || []).filter((l) =>
-      !q || l.title.toLowerCase().includes(q) || l.server.toLowerCase().includes(q) || l.node_title.toLowerCase().includes(q) || String(l.id).includes(q)
-    );
+    const list = (state.lotsData.lots || []).filter((l) => {
+      const nTitle = (l.node_title && l.node_title !== "Ваши предложения") ? l.node_title : "Аккаунты Black Russia";
+      return !q || l.title.toLowerCase().includes(q) || l.server.toLowerCase().includes(q) || nTitle.toLowerCase().includes(q) || String(l.id).includes(q);
+    });
     if (!list.length) {
-      box.innerHTML = `<div class="center-msg">Лотов не найдено</div>`;
+      box.innerHTML = `<div class="center-msg">Лотов Black Russia не найдено</div>`;
       return;
     }
-    box.innerHTML = list.map((l) => `
+    box.innerHTML = list.map((l) => {
+      const nTitle = (l.node_title && l.node_title !== "Ваши предложения") ? l.node_title : "Аккаунты Black Russia";
+      return `
       <div class="card" style="display:flex;gap:10px;align-items:flex-start">
         <input type="checkbox" class="lot-check" data-chk="${l.id}" ${state.lotsSelected.has(l.id) ? "checked" : ""} />
         <div style="flex:1;min-width:0;cursor:pointer" data-edit-lot="${l.id}" data-node="${l.node_id}">
@@ -1000,12 +1003,13 @@
             <div style="font-weight:700;white-space:nowrap">${esc(l.price)}</div>
           </div>
           <div class="small muted">
-            ${l.server ? `${esc(l.server)} • ` : ""}${esc(l.node_title)} • Кол-во: <b>${esc(l.amount || "—")}</b>
+            ${l.server ? `${esc(l.server)} • ` : ""}${esc(nTitle)} • Кол-во: <b>${esc(l.amount || "—")}</b>
             ${!l.active ? `<span class="tag pause">Выкл</span>` : ""}
             ${l.is_empty ? `<span class="tag esc">0 шт</span>` : ""}
           </div>
         </div>
-      </div>`).join("");
+      </div>`;
+    }).join("");
     box.querySelectorAll("[data-chk]").forEach((cb) => {
       cb.onchange = () => {
         const lid = Number(cb.dataset.chk);
