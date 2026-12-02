@@ -484,6 +484,64 @@ class TestMiniAppFixes(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_profile_concurrent_and_support_session_reuse(self):
+        import asyncio
+
+        bal_obj = SimpleNamespace(total_rub=100.0, total_usd=0.0, total_eur=0.0, available_rub=100.0)
+
+        class _Resp:
+            def __init__(self, html="", status_code=200, url="https://support.funpay.com/"):
+                self.content = html.encode("utf-8")
+                self.text = html
+                self.status_code = status_code
+                self.url = url
+
+        fake_acc = SimpleNamespace(
+            username="Salomen3000",
+            id=42,
+            method=lambda m, p, *_a, **_k: _Resp("<div></div>"),
+        )
+        sess_calls = 0
+
+        class _Sess:
+            def __init__(self, idx):
+                self.idx = idx
+
+            def get(self, url, timeout=15):
+                if self.idx == 1 and "expired" in url:
+                    return _Resp("", status_code=403, url="https://funpay.com/account/login")
+                return _Resp(f"ok-{self.idx}", status_code=200, url=url)
+
+        def make_sess():
+            nonlocal sess_calls
+            sess_calls += 1
+            return _Sess(sess_calls), lambda _host: None
+
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: fake_acc,
+            "_get_balance_safe": lambda: bal_obj,
+            "collect_stats": lambda: {"today": {"sold": 1, "revenue": 21.0}},
+            "collect_top": lambda days=30: [{"server": "BLUE", "count": 2, "revenue": 42.0}],
+            "_support_session": make_sess,
+        })
+
+        prof = asyncio.run(srv._api_profile(False))
+        self.assertEqual(prof["username"], "Salomen3000")
+        self.assertEqual(prof["stats"]["today"]["sold"], 1)
+        self.assertEqual(prof["top_servers"][0]["server"], "BLUE")
+
+        async def _check_support():
+            r1, _, _ = await srv._support_get("https://support.funpay.com/hc/en-us/requests")
+            r2, _, _ = await srv._support_get("https://support.funpay.com/hc/en-us/requests/1")
+            r3, _, _ = await srv._support_get("https://support.funpay.com/expired")
+            return r1.text, r2.text, r3.text
+
+        t1, t2, t3 = asyncio.run(_check_support())
+        self.assertEqual(t1, "ok-1")
+        self.assertEqual(t2, "ok-1")
+        self.assertEqual(t3, "ok-2")
+        self.assertEqual(sess_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

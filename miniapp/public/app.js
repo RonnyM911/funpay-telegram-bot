@@ -55,6 +55,27 @@
     pollTimer: null,
   };
 
+  const CACHE_PREFIX = "fp_cache_v1:";
+  const memCache = new Map();
+  function getCached(key) {
+    if (memCache.has(key)) return memCache.get(key);
+    try {
+      const raw = localStorage.getItem(CACHE_PREFIX + key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      memCache.set(key, parsed);
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+  function setCached(key, val) {
+    memCache.set(key, val);
+    try {
+      localStorage.setItem(CACHE_PREFIX + key, JSON.stringify(val));
+    } catch (_) {}
+  }
+
   const $ = (id) => document.getElementById(id);
   const view = $("view");
   const topTitle = $("topbar-title");
@@ -250,7 +271,7 @@
   function switchTab(tab) {
     state.tab = tab;
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-    renderTab(tab, true);
+    renderTab(tab, false);
   }
 
   function avatarColor(name) {
@@ -292,18 +313,33 @@
     }, 15000);
   }
 
-  async function loadChats(force = false, silent = false) {
-    try {
-      const data = await api(`/api/chats?filter=${encodeURIComponent(state.chatFilter)}&q=${encodeURIComponent(state.chatQuery)}&refresh=${force ? 1 : 0}`);
-      state.chats = data.chats || [];
-      const b = $("badge-chats");
+  function applyChatsPayload(data) {
+    state.chats = data.chats || [];
+    const b = $("badge-chats");
+    if (b) {
       if (data.unread_total > 0) {
         b.textContent = data.unread_total > 99 ? "99+" : String(data.unread_total);
         b.classList.remove("hidden");
       } else b.classList.add("hidden");
-      drawChatsList();
+    }
+    drawChatsList();
+  }
+
+  async function loadChats(force = false, silent = false) {
+    const qTrim = state.chatQuery.trim();
+    const cKey = `chats:${state.chatFilter}`;
+    const cached = !force && !qTrim ? getCached(cKey) : null;
+    if (cached && !silent) {
+      applyChatsPayload(cached);
+    }
+    try {
+      const data = await api(`/api/chats?filter=${encodeURIComponent(state.chatFilter)}&q=${encodeURIComponent(state.chatQuery)}&refresh=${force ? 1 : 0}`);
+      if (!qTrim) setCached(cKey, data);
+      if (state.tab === "chats" && !state.subView) applyChatsPayload(data);
     } catch (e) {
-      if (!silent) $("chats-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!silent && !cached && $("chats-list")) {
+        $("chats-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      }
     }
   }
 
@@ -576,35 +612,52 @@
     await loadOrders(force);
   }
 
+  function drawOrdersList(box) {
+    if (!box) return;
+    if (!state.ordersList.length) {
+      box.innerHTML = `<div class="center-msg">Заказов не найдено</div>`;
+      return;
+    }
+    box.innerHTML = state.ordersList.map((o) => {
+      const stCls = o.state === "paid" ? "pause" : (o.state === "refunded" ? "esc" : "ok");
+      const stLbl = o.status_text || (o.state === "paid" ? "Оплачен" : o.state === "refunded" ? "Возврат" : "Закрыт");
+      const who = state.ordersType === "sales" ? o.buyer : o.seller;
+      return `
+        <div class="card" data-oid="${esc(o.id)}" style="cursor:pointer">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div class="card-title">#${esc(o.id)} <span class="tag ${stCls}">${esc(stLbl)}</span></div>
+            <div style="font-weight:700">${esc(o.price)} ${esc(o.currency || "")}</div>
+          </div>
+          <div class="small" style="margin:3px 0">${esc(o.description)}</div>
+          <div class="small muted">${esc(who)} • ${esc(o.date)}${o.creds_preview ? ` • 🔑 ${esc(o.creds_preview)}` : ""}</div>
+        </div>`;
+    }).join("");
+    box.querySelectorAll("[data-oid]").forEach((el) => {
+      el.onclick = () => openOrderDetail(el.dataset.oid);
+    });
+  }
+
   async function loadOrders(force = false) {
     const box = $("orders-list");
     if (!box) return;
+    const qTrim = state.ordersQuery.trim();
+    const cKey = `orders:${state.ordersType}:${state.ordersState}`;
+    const cached = !force && !qTrim ? getCached(cKey) : null;
+    if (cached) {
+      state.ordersList = cached.orders || [];
+      drawOrdersList(box);
+    }
     try {
       const d = await api(`/api/orders?type=${state.ordersType}&state=${state.ordersState}&q=${encodeURIComponent(state.ordersQuery)}&refresh=${force ? 1 : 0}`);
-      state.ordersList = d.orders || [];
-      if (!state.ordersList.length) {
-        box.innerHTML = `<div class="center-msg">Заказов не найдено</div>`;
-        return;
+      if (!qTrim) setCached(cKey, d);
+      if (state.tab === "orders" && !state.subView) {
+        state.ordersList = d.orders || [];
+        drawOrdersList($("orders-list"));
       }
-      box.innerHTML = state.ordersList.map((o) => {
-        const stCls = o.state === "paid" ? "pause" : (o.state === "refunded" ? "esc" : "ok");
-        const stLbl = o.status_text || (o.state === "paid" ? "Оплачен" : o.state === "refunded" ? "Возврат" : "Закрыт");
-        const who = state.ordersType === "sales" ? o.buyer : o.seller;
-        return `
-          <div class="card" data-oid="${esc(o.id)}" style="cursor:pointer">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <div class="card-title">#${esc(o.id)} <span class="tag ${stCls}">${esc(stLbl)}</span></div>
-              <div style="font-weight:700">${esc(o.price)} ${esc(o.currency || "")}</div>
-            </div>
-            <div class="small" style="margin:3px 0">${esc(o.description)}</div>
-            <div class="small muted">${esc(who)} • ${esc(o.date)}${o.creds_preview ? ` • 🔑 ${esc(o.creds_preview)}` : ""}</div>
-          </div>`;
-      }).join("");
-      box.querySelectorAll("[data-oid]").forEach((el) => {
-        el.onclick = () => openOrderDetail(el.dataset.oid);
-      });
     } catch (e) {
-      box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!cached && $("orders-list")) {
+        $("orders-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      }
     }
   }
 
@@ -737,12 +790,25 @@
     };
     $("btn-bulk-price").onclick = openBulkPriceModal;
 
-    try {
-      state.lotsData = await api(`/api/lots?state=${state.lotsState}&refresh=${force ? 1 : 0}`);
-      topSub.textContent = `Всего: ${state.lotsData.total} • разделов: ${(state.lotsData.nodes || []).length}`;
+    const cKey = `lots:${state.lotsState}`;
+    const cached = !force ? getCached(cKey) : null;
+    if (cached) {
+      state.lotsData = cached;
+      topSub.textContent = `Всего: ${cached.total} • разделов: ${(cached.nodes || []).length}`;
       drawLots();
+    }
+    try {
+      const fresh = await api(`/api/lots?state=${state.lotsState}&refresh=${force ? 1 : 0}`);
+      setCached(cKey, fresh);
+      if (state.tab === "lots" && !state.subView) {
+        state.lotsData = fresh;
+        topSub.textContent = `Всего: ${fresh.total} • разделов: ${(fresh.nodes || []).length}`;
+        drawLots();
+      }
     } catch (e) {
-      $("lots-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!cached && $("lots-list")) {
+        $("lots-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      }
     }
   }
 
@@ -915,34 +981,49 @@
   }
 
   // ==================== TAB 4: SUPPORT TICKETS ====================
+  function drawTicketsList(box) {
+    if (!box) return;
+    if (!state.tickets.length) {
+      box.innerHTML = `<div class="center-msg">Заявок пока нет</div>`;
+      return;
+    }
+    box.innerHTML = state.tickets.map((t) => {
+      const stCls = /решен|закрыт/i.test(t.status) ? "ok" : /ожидан/i.test(t.status) ? "pause" : "esc";
+      return `
+        <div class="card" data-tid="${t.id}" style="cursor:pointer">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div class="card-title">#${t.id} <span class="tag ${stCls}">${esc(t.status)}</span></div>
+            <div class="small muted">${esc(t.updated)}</div>
+          </div>
+          <div class="small" style="margin-top:3px">${esc(t.subject)}</div>
+        </div>`;
+    }).join("");
+    box.querySelectorAll("[data-tid]").forEach((el) => {
+      el.onclick = () => openTicketDetail(Number(el.dataset.tid));
+    });
+  }
+
   async function renderTicketsTab(force = false) {
     setHeader("Запросы", "support.funpay.com", `<button class="chip-btn primary" id="t-new">➕ Заявка</button><button class="icon-btn" id="t-ref">🔄</button>`, false);
     $("t-ref").onclick = () => renderTicketsTab(true);
     $("t-new").onclick = () => openNewTicketModal("", "");
     view.innerHTML = `<div id="tickets-list"><div class="center-msg">Загружаю заявки...</div></div>`;
+    const cached = !force ? getCached("tickets") : null;
+    if (cached) {
+      state.tickets = cached.tickets || [];
+      drawTicketsList($("tickets-list"));
+    }
     try {
       const d = await api(`/api/tickets?refresh=${force ? 1 : 0}`);
-      state.tickets = d.tickets || [];
-      if (!state.tickets.length) {
-        $("tickets-list").innerHTML = `<div class="center-msg">Заявок пока нет</div>`;
-        return;
+      setCached("tickets", d);
+      if (state.tab === "tickets" && !state.subView) {
+        state.tickets = d.tickets || [];
+        drawTicketsList($("tickets-list"));
       }
-      $("tickets-list").innerHTML = state.tickets.map((t) => {
-        const stCls = /решен|закрыт/i.test(t.status) ? "ok" : /ожидан/i.test(t.status) ? "pause" : "esc";
-        return `
-          <div class="card" data-tid="${t.id}" style="cursor:pointer">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <div class="card-title">#${t.id} <span class="tag ${stCls}">${esc(t.status)}</span></div>
-              <div class="small muted">${esc(t.updated)}</div>
-            </div>
-            <div class="small" style="margin-top:3px">${esc(t.subject)}</div>
-          </div>`;
-      }).join("");
-      $("tickets-list").querySelectorAll("[data-tid]").forEach((el) => {
-        el.onclick = () => openTicketDetail(Number(el.dataset.tid));
-      });
     } catch (e) {
-      $("tickets-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!cached && $("tickets-list")) {
+        $("tickets-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      }
     }
   }
 
@@ -1068,69 +1149,100 @@
     else await drawBotControl();
   }
 
+  function renderProfileBox(box, p) {
+    if (!box || !p) return;
+    const st = p.stats || {};
+    const day = st.today || st.day || {}; const wk = st.week || {}; const mo = st.month || {};
+    const daySum = day.revenue ?? day.sum ?? 0;
+    const wkSum = wk.revenue ?? wk.sum ?? 0;
+    const moSum = mo.revenue ?? mo.sum ?? 0;
+    const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
+    box.innerHTML = `
+      <div class="card">
+        <div style="display:flex;align-items:center;gap:12px">
+          <div class="avatar" style="width:52px;height:52px;font-size:20px">${esc((p.username || "FP").slice(0, 2).toUpperCase())}</div>
+          <div>
+            <div class="card-title" style="font-size:17px">${esc(p.username)}</div>
+            <div class="small muted">⭐ ${esc(p.rating || "—")} • ${esc(p.reviews_count || "")}</div>
+          </div>
+        </div>
+        <div class="cred-box" style="margin-top:10px">
+          <div class="cred-line"><span>Баланс ₽</span><b style="font-size:17px">${(p.balance?.rub || 0).toFixed(2)} ₽</b></div>
+          ${p.balance?.usd ? `<div class="cred-line"><span>USD</span><b>${p.balance.usd.toFixed(2)} $</b></div>` : ""}
+          ${p.balance?.eur ? `<div class="cred-line"><span>EUR</span><b>${p.balance.eur.toFixed(2)} €</b></div>` : ""}
+        </div>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${Math.round(daySum)} ₽</div><div class="small muted">${day.sold || 0} продаж</div></div>
+        <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${Math.round(wkSum)} ₽</div><div class="small muted">${wk.sold || 0} продаж</div></div>
+        <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${Math.round(moSum)} ₽</div><div class="small muted">${mo.sold || 0} продаж</div></div>
+        <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${pendCnt}</div><div class="small muted">в ожидании</div></div>
+      </div>
+      <div class="card">
+        <div class="card-title">🏆 Топ серверов (30 дн)</div>
+        ${(p.top_servers || []).length
+          ? p.top_servers.map((s) => `<div class="card-row"><span>${esc(s.server)}</span><b>${s.count} шт • ${Math.round((s.revenue ?? s.sum) || 0)} ₽</b></div>`).join("")
+          : `<div class="small muted">Нет данных</div>`}
+      </div>
+    `;
+  }
+
   async function drawProfileOverview(force) {
     const box = $("more-body");
+    const cached = !force ? (state.profile || getCached("profile")) : null;
+    if (cached) {
+      state.profile = cached;
+      renderProfileBox(box, cached);
+    }
     try {
       const p = await api(`/api/profile?refresh=${force ? 1 : 0}`);
       state.profile = p;
-      const st = p.stats || {};
-      const day = st.today || st.day || {}; const wk = st.week || {}; const mo = st.month || {};
-      const daySum = day.revenue ?? day.sum ?? 0;
-      const wkSum = wk.revenue ?? wk.sum ?? 0;
-      const moSum = mo.revenue ?? mo.sum ?? 0;
-      const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
-      box.innerHTML = `
-        <div class="card">
-          <div style="display:flex;align-items:center;gap:12px">
-            <div class="avatar" style="width:52px;height:52px;font-size:20px">${esc((p.username || "FP").slice(0, 2).toUpperCase())}</div>
-            <div>
-              <div class="card-title" style="font-size:17px">${esc(p.username)}</div>
-              <div class="small muted">⭐ ${esc(p.rating || "—")} • ${esc(p.reviews_count || "")}</div>
-            </div>
+      setCached("profile", p);
+      if (state.tab === "more" && state.moreSub === "overview" && !state.subView) {
+        renderProfileBox($("more-body"), p);
+      }
+    } catch (e) {
+      if (!cached && $("more-body")) $("more-body").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderFinanceBox(box, f) {
+    if (!box || !f) return;
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-title">Баланс: ${(f.balance?.rub || 0).toFixed(2)} ₽</div>
+        <div class="small muted" style="margin-top:4px">История операций с FunPay (вывод выполняется на сайте из-за подтверждения по почте).</div>
+        <div class="row-actions"><a class="chip-btn" href="https://funpay.com/account/balance" target="_blank">🔗 Страница баланса на FunPay</a></div>
+      </div>
+      ${(f.transactions || []).map((t) => `
+        <div class="card" ${t.order_id ? `data-foid="${esc(t.order_id)}" style="cursor:pointer"` : ""}>
+          <div style="display:flex;justify-content:space-between">
+            <div class="card-title" style="font-size:14px">${esc(t.title)}</div>
+            <b style="color:${t.amount.includes("-") ? "var(--danger)" : "var(--success)"}">${esc(t.amount)}</b>
           </div>
-          <div class="cred-box" style="margin-top:10px">
-            <div class="cred-line"><span>Баланс ₽</span><b style="font-size:17px">${(p.balance?.rub || 0).toFixed(2)} ₽</b></div>
-            ${p.balance?.usd ? `<div class="cred-line"><span>USD</span><b>${p.balance.usd.toFixed(2)} $</b></div>` : ""}
-            ${p.balance?.eur ? `<div class="cred-line"><span>EUR</span><b>${p.balance.eur.toFixed(2)} €</b></div>` : ""}
-          </div>
-        </div>
-        <div class="stat-grid">
-          <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${Math.round(daySum)} ₽</div><div class="small muted">${day.sold || 0} продаж</div></div>
-          <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${Math.round(wkSum)} ₽</div><div class="small muted">${wk.sold || 0} продаж</div></div>
-          <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${Math.round(moSum)} ₽</div><div class="small muted">${mo.sold || 0} продаж</div></div>
-          <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${pendCnt}</div><div class="small muted">в ожидании</div></div>
-        </div>
-        <div class="card">
-          <div class="card-title">🏆 Топ серверов (30 дн)</div>
-          ${(p.top_servers || []).length
-            ? p.top_servers.map((s) => `<div class="card-row"><span>${esc(s.server)}</span><b>${s.count} шт • ${Math.round((s.revenue ?? s.sum) || 0)} ₽</b></div>`).join("")
-            : `<div class="small muted">Нет данных</div>`}
-        </div>
-      `;
-    } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+          <div class="small muted">${esc(t.date)} • ${esc(t.status)}</div>
+        </div>`).join("") || `<div class="center-msg">Операций нет</div>`}
+    `;
+    box.querySelectorAll("[data-foid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.foid); });
   }
 
   async function drawFinance(force) {
     const box = $("more-body");
+    const cached = !force ? (state.finance || getCached("finance")) : null;
+    if (cached) {
+      state.finance = cached;
+      renderFinanceBox(box, cached);
+    }
     try {
       const f = await api(`/api/finance?refresh=${force ? 1 : 0}`);
-      box.innerHTML = `
-        <div class="card">
-          <div class="card-title">Баланс: ${(f.balance?.rub || 0).toFixed(2)} ₽</div>
-          <div class="small muted" style="margin-top:4px">История операций с FunPay (вывод выполняется на сайте из-за подтверждения по почте).</div>
-          <div class="row-actions"><a class="chip-btn" href="https://funpay.com/account/balance" target="_blank">🔗 Страница баланса на FunPay</a></div>
-        </div>
-        ${(f.transactions || []).map((t) => `
-          <div class="card" ${t.order_id ? `data-foid="${esc(t.order_id)}" style="cursor:pointer"` : ""}>
-            <div style="display:flex;justify-content:space-between">
-              <div class="card-title" style="font-size:14px">${esc(t.title)}</div>
-              <b style="color:${t.amount.includes("-") ? "var(--danger)" : "var(--success)"}">${esc(t.amount)}</b>
-            </div>
-            <div class="small muted">${esc(t.date)} • ${esc(t.status)}</div>
-          </div>`).join("") || `<div class="center-msg">Операций нет</div>`}
-      `;
-      box.querySelectorAll("[data-foid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.foid); });
-    } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+      state.finance = f;
+      setCached("finance", f);
+      if (state.tab === "more" && state.moreSub === "finance" && !state.subView) {
+        renderFinanceBox($("more-body"), f);
+      }
+    } catch (e) {
+      if (!cached && $("more-body")) $("more-body").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
   }
 
   async function drawReviews(force) {
@@ -1155,9 +1267,10 @@
   async function drawBotControl() {
     const box = $("more-body");
     try {
-      const st = await api("/api/bot/status");
-      let logs = { lines: [] };
-      try { logs = await api("/api/bot/logs?lines=100"); } catch (logErr) { logs = { lines: [`⚠️ Не удалось загрузить логи: ${logErr.message}`] }; }
+      const [st, logs] = await Promise.all([
+        api("/api/bot/status"),
+        api("/api/bot/logs?lines=100").catch((logErr) => ({ lines: [`⚠️ Не удалось загрузить логи: ${logErr.message}`] })),
+      ]);
       const upMin = Math.floor((st.uptime_sec || 0) / 60);
       box.innerHTML = `
         <div class="card">
@@ -1259,11 +1372,21 @@
 
   // ==================== BOOT & DEEP LINKS ====================
   async function init() {
-    try {
-      state.bootstrap = await api("/api/bootstrap");
-    } catch (e) {
-      toast(`⚠️ ${e.message}`, 4000);
-    }
+    const cachedBoot = getCached("bootstrap");
+    if (cachedBoot) state.bootstrap = cachedBoot;
+
+    api("/api/bootstrap").then((b) => {
+      state.bootstrap = b;
+      setCached("bootstrap", b);
+      if (state.tab === "chats" && !state.subView && topSub) {
+        topSub.textContent = `${b.username} • ${Math.round(b.balance?.rub || 0)} ₽`;
+      } else if (state.tab === "more" && !state.subView && topSub) {
+        topSub.textContent = b.username || "";
+      }
+    }).catch((e) => {
+      if (!state.bootstrap) toast(`⚠️ ${e.message}`, 4000);
+    });
+
     const sp = new URLSearchParams(window.location.search);
     const tab = sp.get("tab");
     if (tab === "chat" && sp.get("chat_id")) {

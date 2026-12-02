@@ -2,10 +2,34 @@ const fs = require("fs");
 const path = require("path");
 const http = require("http");
 const https = require("https");
+const zlib = require("zlib");
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 4.4 * 1024 * 1024;
+const httpsAgent = new https.Agent({ keepAlive: false, maxCachedSessions: 32 });
+
+function sendCompressed(req, res, statusCode, contentType, cacheControl, bodyBuf) {
+  const buf = Buffer.isBuffer(bodyBuf) ? bodyBuf : Buffer.from(String(bodyBuf || ""), "utf8");
+  const ae = String(req.headers["accept-encoding"] || "");
+  const isCompressible = /text|javascript|json|css|svg/i.test(contentType);
+  res.statusCode = statusCode;
+  res.setHeader("Content-Type", contentType);
+  if (cacheControl) res.setHeader("Cache-Control", cacheControl);
+  if (isCompressible && buf.length > 512 && /\bgzip\b/i.test(ae)) {
+    zlib.gzip(buf, { level: 6 }, (err, gz) => {
+      if (err) {
+        res.end(buf);
+        return;
+      }
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Vary", "Accept-Encoding");
+      res.end(gz);
+    });
+    return;
+  }
+  res.end(buf);
+}
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -81,6 +105,7 @@ async function proxyToBot(req, res) {
     method: req.method,
     headers: outHeaders,
     timeout: 26000,
+    agent: isHttps ? httpsAgent : undefined,
   };
 
   if (isHttps && tlsCaB64) {
@@ -101,10 +126,14 @@ async function proxyToBot(req, res) {
         upRes.on("end", () => {
           if (settled) return;
           settled = true;
-          res.statusCode = upRes.statusCode || 502;
-          res.setHeader("Content-Type", upRes.headers["content-type"] || "application/json; charset=utf-8");
-          res.setHeader("Cache-Control", "no-store");
-          res.end(Buffer.concat(respChunks));
+          sendCompressed(
+            req,
+            res,
+            upRes.statusCode || 502,
+            upRes.headers["content-type"] || "application/json; charset=utf-8",
+            "no-store",
+            Buffer.concat(respChunks)
+          );
           resolve();
         });
       });
@@ -144,8 +173,9 @@ async function proxyToBot(req, res) {
   });
 }
 
-function serveStatic(reqPath, res) {
-  let clean = decodeURIComponent((reqPath || "/").split("?")[0]);
+function serveStatic(req, res, rawUrl) {
+  const [rawPath, rawQuery = ""] = String(rawUrl || "/").split("?");
+  let clean = decodeURIComponent(rawPath || "/");
   if (clean === "/") clean = "/index.html";
   const resolved = path.resolve(PUBLIC_DIR, "." + clean);
   const rel = path.relative(PUBLIC_DIR, resolved);
@@ -154,10 +184,16 @@ function serveStatic(reqPath, res) {
     targetFile = path.join(PUBLIC_DIR, "index.html");
   }
   const ext = path.extname(targetFile).toLowerCase();
-  res.statusCode = 200;
-  res.setHeader("Content-Type", MIME_TYPES[ext] || "application/octet-stream");
-  res.setHeader("Cache-Control", ext === ".html" ? "no-store" : "no-cache");
-  fs.createReadStream(targetFile).pipe(res);
+  const hasVersion = /(?:^|&)v=/.test(rawQuery);
+  const cacheControl = ext === ".html" ? "no-store" : (hasVersion ? "public, max-age=3600" : "no-cache");
+  fs.readFile(targetFile, (err, buf) => {
+    if (err) {
+      res.statusCode = 500;
+      res.end("Read error");
+      return;
+    }
+    sendCompressed(req, res, 200, MIME_TYPES[ext] || "application/octet-stream", cacheControl, buf);
+  });
 }
 
 let tgSdkCache = { body: null, fetchedAt: 0 };
@@ -204,19 +240,24 @@ function fetchTelegramSdk() {
   });
 }
 
-async function serveTelegramSdk(res) {
+async function warmTelegramSdk() {
   const now = Date.now();
-  if (!tgSdkCache.body || now - tgSdkCache.fetchedAt > 12 * 3600 * 1000) {
-    const fresh = await fetchTelegramSdk();
-    if (fresh) {
-      tgSdkCache = { body: fresh, fetchedAt: now };
-    }
-  }
+  if (tgSdkCache.body && now - tgSdkCache.fetchedAt <= 12 * 3600 * 1000) return;
+  const fresh = await fetchTelegramSdk();
+  if (fresh) tgSdkCache = { body: fresh, fetchedAt: Date.now() };
+}
+
+async function serveTelegramSdk(req, res) {
+  await warmTelegramSdk();
   const out = tgSdkCache.body || TG_SDK_FALLBACK;
-  res.statusCode = 200;
-  res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-  res.setHeader("Cache-Control", tgSdkCache.body ? "public, max-age=3600" : "no-store");
-  res.end(out);
+  sendCompressed(
+    req,
+    res,
+    200,
+    "application/javascript; charset=utf-8",
+    tgSdkCache.body ? "public, max-age=3600" : "no-store",
+    Buffer.from(out, "utf8")
+  );
 }
 
 const server = http.createServer(async (req, res) => {
@@ -228,16 +269,17 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (pathname === "/telegram-web-app.js") {
-    await serveTelegramSdk(res);
+    await serveTelegramSdk(req, res);
     return;
   }
   if (pathname === "/health" || pathname.startsWith("/api/")) {
     await proxyToBot(req, res);
     return;
   }
-  serveStatic(pathname, res);
+  serveStatic(req, res, req.url || "/");
 });
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`FunPay Mini App listening on 0.0.0.0:${PORT}`);
+  setTimeout(() => { warmTelegramSdk().catch(() => {}); }, 50);
 });

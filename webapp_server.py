@@ -533,6 +533,8 @@ class MiniAppServer:
         self._jobs: dict[str, dict] = {}
         self._server: asyncio.AbstractServer | None = None
         self._started_at = time.time()
+        self._support_sess: tuple[float, Any, Any] | None = None
+        self._prewarm_task: asyncio.Task | None = None
 
     def _cget(self, key: str, default=None):
         val = self.ctx.get(key, default)
@@ -592,9 +594,46 @@ class MiniAppServer:
         )
         proto = "HTTPS (TLS)" if ssl_ctx else "HTTP"
         log.info("MiniApp API запущен: %s на %s:%s", proto, host, port)
+        try:
+            self._prewarm_task = asyncio.create_task(self._prewarm())
+        except Exception:
+            pass
         return self._server
 
+    async def _prewarm(self):
+        """Тихий фоновый прогрев базовых кэшей, чтобы первый экран открывался мгновенно."""
+        await asyncio.sleep(8.0)
+        try:
+            acc = self._acc()
+            if acc:
+                await self._cached("balance", 60.0, self._load_balance)
+                await asyncio.sleep(1.0)
+                await self._cached("chats_list", 15.0, self._load_chats_raw)
+        except Exception as e:
+            log.debug("MiniApp prewarm skipped: %s", e)
+
+    async def _get_support_sess(self, force: bool = False):
+        now = time.time()
+        if not force and self._support_sess is not None and (now - self._support_sess[0]) < 720.0:
+            return self._support_sess[1], self._support_sess[2]
+        sess_fn = self.ctx.get("_support_session")
+        s, isolate = await asyncio.to_thread(sess_fn)
+        self._support_sess = (time.time(), s, isolate)
+        return s, isolate
+
+    async def _support_get(self, url: str):
+        s, isolate = await self._get_support_sess(False)
+        isolate("support.funpay.com")
+        r = await asyncio.to_thread(s.get, url, timeout=15)
+        if r.status_code in (401, 403) or "funpay.com/account/login" in str(getattr(r, "url", "")):
+            s, isolate = await self._get_support_sess(True)
+            isolate("support.funpay.com")
+            r = await asyncio.to_thread(s.get, url, timeout=15)
+        return r, s, isolate
+
     async def stop(self):
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            self._prewarm_task.cancel()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -914,7 +953,7 @@ class MiniAppServer:
     # ---- Chats ----
 
     async def _api_chats(self, query: str, flt: str, force: bool) -> dict:
-        raw_chats = await self._cached("chats_list", 8.0, self._load_chats_raw, force=force)
+        raw_chats = await self._cached("chats_list", 15.0, self._load_chats_raw, force=force)
         now = time.time()
         esc_map = self.ctx.get("_ai_escalated", {})
         pause_map = self.ctx.get("_ai_manual_pause_until", {})
@@ -1388,7 +1427,7 @@ class MiniAppServer:
     # ---- Lots ----
 
     async def _api_lots(self, query: str, state: str, node_filter: str, force: bool) -> dict:
-        data = await self._cached("all_lots_full", 45.0, self._load_all_lots_safe, force=force)
+        data = await self._cached("all_lots_full", 120.0, self._load_all_lots_safe, force=force)
         q = (query or "").strip().lower()
         items = []
         for it in data["lots"]:
@@ -1481,21 +1520,30 @@ class MiniAppServer:
                     "price_num": _extract_float(pr_el.get_text(" ", strip=True) if pr_el else ""),
                 })
 
-        # 2. Для главного раздела (1442) и топ-разделов с >=2 лотами дозагружаем /lots/<nid>/trade,
-        # чтобы видеть выключенные и пустые (0 шт.) лоты!
-        priority_nodes = [nid for nid, c in sorted(trade_counts.items(), key=lambda x: -x[1]) if nid == 1442 or c >= 2][:6]
+        # 2. Для главного раздела (1442) и топ-разделов с >=2 лотами дозагружаем /lots/<nid>/trade
+        # параллельно (не более 3 запросов одновременно), чтобы видеть выключенные и пустые (0 шт.) лоты.
+        priority_nodes = [nid for nid, c in sorted(trade_counts.items(), key=lambda x: -x[1]) if nid == 1442 or c >= 2][:4]
         if 1442 in node_ids and 1442 not in priority_nodes:
-            priority_nodes.insert(0, 1442)
-        for nid in priority_nodes:
-            try:
-                rt = await asyncio.to_thread(acc.method, "get", f"lots/{nid}/trade", {}, {}, False, True)
-                ntitle, tr_offers = parse_trade_node_offers(rt.content.decode("utf-8", "replace"), nid)
-                nodes[nid] = ntitle
-                # Заменяем записи этого раздела более полными данными (вкл. выключенные/пустые)
-                lots = [x for x in lots if x["node_id"] != nid]
-                lots.extend(tr_offers)
-            except Exception as e:
-                log.debug("trade scrape node %s failed: %s", nid, e)
+            priority_nodes = [1442] + priority_nodes[:3]
+        sem = asyncio.Semaphore(3)
+
+        async def _scrape_node(nid: int):
+            async with sem:
+                try:
+                    rt = await asyncio.to_thread(acc.method, "get", f"lots/{nid}/trade", {}, {}, False, True)
+                    return nid, parse_trade_node_offers(rt.content.decode("utf-8", "replace"), nid)
+                except Exception as e:
+                    log.debug("trade scrape node %s failed: %s", nid, e)
+                    return nid, None
+
+        results = await asyncio.gather(*(_scrape_node(nid) for nid in priority_nodes))
+        for nid, parsed_node in results:
+            if not parsed_node:
+                continue
+            ntitle, tr_offers = parsed_node
+            nodes[nid] = ntitle
+            lots = [x for x in lots if x["node_id"] != nid]
+            lots.extend(tr_offers)
 
         node_list = [{"id": nid, "title": nodes.get(nid, f"Раздел #{nid}")} for nid in sorted(set(node_ids) | set(nodes.keys()))]
         return {"lots": lots, "nodes": node_list}
@@ -1632,19 +1680,13 @@ class MiniAppServer:
 
     async def _api_tickets_list(self, force: bool) -> dict:
         async def _load():
-            sess_fn = self.ctx.get("_support_session")
-            s, isolate = await asyncio.to_thread(sess_fn)
-            isolate("support.funpay.com")
-            r = await asyncio.to_thread(s.get, "https://support.funpay.com/tickets", timeout=15)
+            r, _, _ = await self._support_get("https://support.funpay.com/tickets")
             return parse_tickets_list_html(r.content.decode("utf-8", "replace"))
-        tickets = await self._cached("tickets_list", 25.0, _load, force=force)
+        tickets = await self._cached("tickets_list", 45.0, _load, force=force)
         return {"tickets": tickets}
 
     async def _api_ticket_detail(self, ticket_id: int) -> dict:
-        sess_fn = self.ctx.get("_support_session")
-        s, isolate = await asyncio.to_thread(sess_fn)
-        isolate("support.funpay.com")
-        r = await asyncio.to_thread(s.get, f"https://support.funpay.com/tickets/{ticket_id}", timeout=15)
+        r, _, _ = await self._support_get(f"https://support.funpay.com/tickets/{ticket_id}")
         return parse_ticket_detail_html(ticket_id, r.content.decode("utf-8", "replace"))
 
     async def _upload_support_attachments(self, s, isolate, page_html: str, attachments: list[dict]) -> list[str]:
@@ -1796,22 +1838,29 @@ class MiniAppServer:
     async def _api_profile(self, force: bool) -> dict:
         async def _load():
             acc = self._acc()
-            bal = await self._load_balance()
-            stats = {}
-            top = []
-            try:
-                st_fn = self.ctx.get("collect_stats")
-                if callable(st_fn):
-                    stats = await asyncio.to_thread(st_fn)
-            except Exception as e:
-                log.debug("profile collect_stats failed: %s", e)
-            try:
-                top_fn = self.ctx.get("collect_top")
-                if callable(top_fn):
-                    top = await asyncio.to_thread(top_fn, 30)
-            except Exception as e:
-                log.debug("profile collect_top failed: %s", e)
-            r_prof = await asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True)
+            st_fn = self.ctx.get("collect_stats")
+            top_fn = self.ctx.get("collect_top")
+
+            async def _safe_stats():
+                try:
+                    return await asyncio.to_thread(st_fn) if callable(st_fn) else {}
+                except Exception as e:
+                    log.debug("profile collect_stats failed: %s", e)
+                    return {}
+
+            async def _safe_top():
+                try:
+                    return await asyncio.to_thread(top_fn, 30) if callable(top_fn) else []
+                except Exception as e:
+                    log.debug("profile collect_top failed: %s", e)
+                    return []
+
+            bal, stats, top, r_prof = await asyncio.gather(
+                self._cached("balance", 60.0, self._load_balance, force=force),
+                _safe_stats(),
+                _safe_top(),
+                asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
+            )
             rev_info = parse_profile_reviews_html(r_prof.content.decode("utf-8", "replace"))
             return {
                 "username": getattr(acc, "username", ""),
@@ -1821,19 +1870,22 @@ class MiniAppServer:
                 "reviews_count": rev_info["reviews_count"],
                 "reviews": rev_info["reviews"],
                 "stats": stats,
-                "top_servers": top[:15],
+                "top_servers": (top or [])[:15],
             }
-        return await self._cached("profile", 45.0, _load, force=force)
+        return await self._cached("profile", 120.0, _load, force=force)
 
     async def _api_finance(self, force: bool) -> dict:
         async def _load():
             acc = self._acc()
-            r = await asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True)
+            r, bal = await asyncio.gather(
+                asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True),
+                self._cached("balance", 60.0, self._load_balance, force=force),
+            )
             return {
-                "balance": await self._load_balance(),
+                "balance": bal,
                 "transactions": parse_finance_html(r.content.decode("utf-8", "replace")),
             }
-        return await self._cached("finance", 45.0, _load, force=force)
+        return await self._cached("finance", 90.0, _load, force=force)
 
     async def _api_bot_status(self) -> dict:
         now = time.time()
