@@ -285,6 +285,53 @@ class BlruAutoListTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["offer_id"], "889911")
 
+    def test_level_filter_and_per_level_prices(self):
+        self.mgr.upsert_accounts_from_pc([
+            {"nickname": "Lvl3_Acc", "password": "P3", "server": "PLATINUM", "level": 3, "balance": 100000, "loot": "VIP", "created_at": "2026-12-01 10:00:00"},
+            {"nickname": "Lvl4_Acc", "password": "P4", "server": "YELLOW", "level": 4, "balance": 200000, "loot": "VIP", "created_at": "2026-12-01 10:01:00"},
+            {"nickname": "Lvl5_Acc", "password": "P5", "server": "PLATINUM", "level": 5, "balance": 300000, "loot": "VIP", "created_at": "2026-12-01 10:02:00"},
+        ])
+        self.mgr.update_settings({
+            "base_price": 30,
+            "allowed_levels": [4, 5],
+            "level_prices": {"3": 21, "4": 45, "5": 80},
+            "queue_order": "level_desc",
+        })
+        st = self.mgr.get_state_for_miniapp()
+        by_n = {a["nickname"]: a for a in st["accounts"]}
+        self.assertEqual(by_n["Lvl3_Acc"]["effective_price"], 21)
+        self.assertFalse(by_n["Lvl3_Acc"]["eligible"])
+        self.assertEqual(by_n["Lvl4_Acc"]["effective_price"], 45)
+        self.assertTrue(by_n["Lvl4_Acc"]["eligible"])
+        self.assertEqual(by_n["Lvl5_Acc"]["effective_price"], 80)
+        self.assertEqual(st["counts"]["eligible_ready"], 2)
+
+        # Индивидуальная цена главнее уровневой
+        self.mgr.set_account_price(by_n["Lvl5_Acc"]["fp_key"], 99)
+        st2 = self.mgr.get_state_for_miniapp()
+        by_n2 = {a["nickname"]: a for a in st2["accounts"]}
+        self.assertEqual(by_n2["Lvl5_Acc"]["effective_price"], 99)
+        self.assertEqual(by_n2["Lvl5_Acc"]["price_source"], "custom")
+
+        # С учётом allowed_levels=[4, 5] и queue_order="level_desc" первым выставится Lvl5_Acc (за 99₽)
+        acc = MagicMock()
+        def _fake_method(method, ep, hdrs, payload, *_args):
+            if "offerEdit" in ep:
+                return _make_resp(SAMPLE_FORM_HTML)
+            if ep == "lots/offerSave":
+                return _make_resp(json_data={"done": True, "offer_id": 555001})
+            if ep == "lots/1442/trade":
+                return _make_resp(_trade_html([]))
+            raise AssertionError(ep)
+        acc.method.side_effect = _fake_method
+        pub = self.mgr.publish_account_to_funpay(acc)
+        self.assertTrue(pub["ok"], pub)
+        self.assertEqual(pub["nickname"], "Lvl5_Acc")
+        self.assertEqual(pub["price"], 99)
+
+        groups = self.mgr.get_on_sale_price_groups()
+        self.assertEqual(groups, {99: [555001]})
+
 
 if __name__ == "__main__":
     unittest.main()

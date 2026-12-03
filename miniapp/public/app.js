@@ -50,7 +50,9 @@
     lotsSelected: new Set(),
     blruState: null,
     blruFilter: "ready",
+    blruLevelFilter: "all",
     blruQuery: "",
+    blruAdvOpen: false,
     tickets: [],
     profile: null,
     finance: null,
@@ -58,6 +60,42 @@
     moreSub: "overview",
     pollTimer: null,
   };
+
+  function updateBlruBadge(data) {
+    const el = $("badge-blru");
+    if (!el) return;
+    const cnt = data && data.counts ? Number(data.counts.eligible_ready ?? data.counts.ready ?? 0) : 0;
+    if (cnt > 0) {
+      el.textContent = cnt > 99 ? "99+" : String(cnt);
+      el.classList.remove("hidden");
+    } else {
+      el.classList.add("hidden");
+    }
+  }
+
+  // Мобильная клавиатура прячет нижнюю панель, чтобы не перекрывать поля; колесо мыши скроллит .pills
+  document.addEventListener("focusin", (e) => {
+    const t = e.target;
+    if (!t || !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+    if (t.type === "checkbox" || t.type === "color" || t.type === "file") return;
+    if (t.id !== "chat-input") document.body.classList.add("kb-open");
+  });
+  document.addEventListener("focusout", () => {
+    setTimeout(() => {
+      const a = document.activeElement;
+      if (!a || !/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.type === "checkbox") {
+        document.body.classList.remove("kb-open");
+      }
+    }, 80);
+  });
+  document.addEventListener("wheel", (e) => {
+    const pills = e.target && e.target.closest ? e.target.closest(".pills") : null;
+    if (!pills || pills.classList.contains("pills-wrap")) return;
+    if (pills.scrollWidth > pills.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      pills.scrollLeft += e.deltaY;
+      e.preventDefault();
+    }
+  }, { passive: false });
 
   const UI_PREFS_KEY = "fp_ui_prefs_v1";
   const DEFAULT_UI_PREFS = {
@@ -928,26 +966,18 @@
 
   // ==================== TAB 3: LOTS ====================
   async function renderLotsTab(force = false) {
-    if (state.lotsMode === "blru") {
-      return renderBlruQueueView(force);
-    }
-    const blruReadyCnt = state.blruState && state.blruState.counts ? state.blruState.counts.ready : null;
     setHeader("Лоты • Black Russia", "Все слоты по Black Russia", `<button class="chip-btn primary" id="lot-new">${SVG_ICONS.plus}<span>Новый</span></button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("lot-ref").onclick = () => renderLotsTab(true);
     $("lot-new").onclick = openNewLotPicker;
 
     view.innerHTML = `
       <div class="sticky-tools">
-        <div class="pills" style="padding-top:0;margin-bottom:8px">
-          <button class="pill active" data-lm="funpay">🏷 На FunPay</button>
-          <button class="pill" data-lm="blru">🤖 Очередь BlRu${blruReadyCnt !== null ? ` (${blruReadyCnt})` : ""}</button>
-        </div>
         <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
           <button class="chip-btn success" id="btn-raise-all">⬆️ Поднять все</button>
           <button class="chip-btn" id="btn-bulk-price">💰 Массовая цена (<span id="sel-cnt">${state.lotsSelected.size}</span>)</button>
         </div>
         <input id="lot-q" class="search-input" type="text" placeholder="Поиск по серверу (Yellow, Black...), нику или ID..." value="${esc(state.lotsQuery)}" />
-        <div class="pills">
+        <div class="pills pills-wrap">
           <button class="pill ${state.lotsState === "all" ? "active" : ""}" data-ls="all">Все</button>
           <button class="pill ${state.lotsState === "active" ? "active" : ""}" data-ls="active">Активные</button>
           <button class="pill ${state.lotsState === "inactive" ? "active" : ""}" data-ls="inactive">Выключенные</button>
@@ -956,9 +986,6 @@
       </div>
       <div id="lots-list"><div class="center-msg">Загружаю лоты Black Russia...</div></div>
     `;
-    view.querySelectorAll("[data-lm]").forEach((p) => {
-      p.onclick = () => { state.lotsMode = p.dataset.lm; renderLotsTab(false); };
-    });
     $("lot-q").oninput = (e) => { state.lotsQuery = e.target.value; drawLots(); };
     view.querySelectorAll("[data-ls]").forEach((p) => {
       p.onclick = () => { state.lotsState = p.dataset.ls; renderLotsTab(false); };
@@ -1041,13 +1068,14 @@
   }
 
   async function renderBlruQueueView(force = false) {
-    setHeader("Очередь BlRu • 24/7", "Автовыставление после продаж", `<button class="chip-btn" id="blru-sync-info">🔗 ПК</button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    setHeader("Автовыставление • BlRu", "Очередь и настройки 24/7", `<button class="chip-btn" id="blru-sync-info">🔗 ПК</button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("lot-ref").onclick = () => renderBlruQueueView(true);
     $("blru-sync-info").onclick = openBlruSyncModal;
 
     const cached = !force ? (state.blruState || getCached("blru:state")) : null;
     if (cached) {
       state.blruState = cached;
+      updateBlruBadge(cached);
       drawBlruQueueShell(cached);
     } else {
       view.innerHTML = `<div class="center-msg">Загружаю базу аккаунтов BlRu...</div>`;
@@ -1056,7 +1084,8 @@
       const fresh = await api("/api/blru/state");
       state.blruState = fresh;
       setCached("blru:state", fresh);
-      if (state.tab === "lots" && state.lotsMode === "blru" && !state.subView) {
+      updateBlruBadge(fresh);
+      if ((state.tab === "blru" || (state.tab === "lots" && state.lotsMode === "blru")) && !state.subView) {
         drawBlruQueueShell(fresh);
       }
     } catch (e) {
@@ -1071,6 +1100,15 @@
   function drawBlruQueueShell(data) {
     const st = data.settings || {};
     const cnt = data.counts || {};
+    const lvlCounts = cnt.level_counts || {};
+    const allowedLvls = Array.isArray(st.allowed_levels) ? st.allowed_levels.map(Number) : [];
+    const lvlPrices = st.level_prices || {};
+    const allLevelsSet = new Set([2, 3, 4, 5, 6]);
+    Object.keys(lvlCounts).forEach((k) => { const n = Number(k); if (n > 0) allLevelsSet.add(n); });
+    Object.keys(lvlPrices).forEach((k) => { const n = Number(k); if (n > 0) allLevelsSet.add(n); });
+    allowedLvls.forEach((n) => { if (n > 0) allLevelsSet.add(n); });
+    const allLevels = Array.from(allLevelsSet).sort((a, b) => a - b);
+
     const statusMap = {
       ready: { label: "В очереди", cls: "" },
       on_sale: { label: "На продаже", cls: "ok" },
@@ -1081,18 +1119,22 @@
     };
 
     view.innerHTML = `
-      <div class="sticky-tools">
-        <div class="pills" style="padding-top:0;margin-bottom:8px">
-          <button class="pill" data-lm="funpay">🏷 На FunPay</button>
-          <button class="pill active" data-lm="blru">🤖 Очередь BlRu (${cnt.ready || 0})</button>
-        </div>
+      <div class="sticky-tools no-sticky">
         <input id="blru-q" class="search-input" type="text" placeholder="Поиск по нику, серверу или заказу..." value="${esc(state.blruQuery)}" />
-        <div class="pills">
+        <div class="pills pills-wrap">
           <button class="pill ${state.blruFilter === "ready" ? "active" : ""}" data-bf="ready">В очереди (${cnt.ready || 0})</button>
           <button class="pill ${state.blruFilter === "on_sale" ? "active" : ""}" data-bf="on_sale">На продаже (${cnt.on_sale || 0})</button>
           <button class="pill ${state.blruFilter === "sold" ? "active" : ""}" data-bf="sold">Проданы (${cnt.sold || 0})</button>
           <button class="pill ${state.blruFilter === "other" ? "active" : ""}" data-bf="other">Пауза / Ошибки (${(cnt.paused || 0) + (cnt.error || 0) + (cnt.refunded || 0)})</button>
           <button class="pill ${state.blruFilter === "all" ? "active" : ""}" data-bf="all">Все (${cnt.total || 0})</button>
+        </div>
+        <div class="pills pills-wrap" style="padding-top:6px">
+          <button class="pill ${state.blruLevelFilter === "all" ? "active" : ""}" data-blf="all">Все LVL</button>
+          ${allLevels.map((lv) => {
+            const lc = lvlCounts[String(lv)];
+            const qCnt = lc ? ` (${lc.ready}/${lc.total})` : "";
+            return `<button class="pill ${String(state.blruLevelFilter) === String(lv) ? "active" : ""}" data-blf="${lv}">${lv} LVL${qCnt}</button>`;
+          }).join("")}
         </div>
       </div>
 
@@ -1100,25 +1142,82 @@
         <div class="switch-row" style="padding-top:0">
           <div>
             <b>🤖 Автовыставление 24/7</b>
-            <div class="small muted">После продажи проверяет удаление лота и выставляет следующий</div>
+            <div class="small muted">Под фильтр сейчас: <b>${cnt.eligible_ready ?? cnt.ready ?? 0}</b> из ${cnt.ready || 0} в очереди</div>
           </div>
           <input id="blru-enabled" type="checkbox" ${st.enabled ? "checked" : ""} />
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end;margin-top:8px">
+
+        <div style="margin-top:8px">
+          <div class="small muted" style="font-weight:600;margin-bottom:6px">🎯 Какие уровни выставлять (можно несколько):</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px">
+            <button class="lvl-chip ${allowedLvls.length === 0 ? "active" : ""}" data-alvl="all">Все уровни</button>
+            ${allLevels.map((lv) => `
+              <button class="lvl-chip ${allowedLvls.includes(lv) ? "active" : ""}" data-alvl="${lv}">${lv} LVL</button>
+            `).join("")}
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
           <div class="field" style="margin:0">
             <label>Базовая цена (₽)</label>
-            <input id="blru-base-price" type="number" min="1" max="99999" value="${esc(st.base_price || 30)}" />
+            <input id="blru-base-price" type="number" inputmode="numeric" min="1" max="99999" value="${esc(st.base_price || 30)}" />
           </div>
           <div class="field" style="margin:0">
-            <label>Лимит лотов</label>
-            <input id="blru-max-slots" type="number" min="1" max="100" value="${esc(st.target_active_slots || 20)}" />
+            <label>Лимит слотов</label>
+            <input id="blru-max-slots" type="number" inputmode="numeric" min="1" max="100" value="${esc(st.target_active_slots || 20)}" />
           </div>
-          <button class="chip-btn primary" id="blru-save-cfg" style="height:40px">💾</button>
         </div>
+
+        <div style="margin-top:10px">
+          <div class="small muted" style="font-weight:600">💰 Своя цена для каждого уровня (пусто = базовая ${esc(st.base_price || 30)} ₽):</div>
+          <div class="lvl-price-grid">
+            ${allLevels.slice(0, 6).map((lv) => `
+              <div class="lvl-price-item">
+                <span class="small"><b>${lv} LVL</b></span>
+                <input type="number" inputmode="numeric" min="0" max="99999" data-lp="${lv}" value="${esc(lvlPrices[String(lv)] || "")}" placeholder="${esc(st.base_price || 30)}" />
+              </div>
+            `).join("")}
+          </div>
+        </div>
+
+        <details id="blru-adv" class="adv-box" ${state.blruAdvOpen ? "open" : ""}>
+          <summary>⚙️ Ещё настройки (очередь, мин. баланс, шаблон)</summary>
+          <div style="margin-top:8px">
+            <div class="field">
+              <label>Порядок выставления</label>
+              <select id="blru-order">
+                <option value="fifo" ${st.queue_order === "fifo" ? "selected" : ""}>Сначала старые (FIFO)</option>
+                <option value="newest" ${st.queue_order === "newest" ? "selected" : ""}>Сначала новые</option>
+                <option value="level_desc" ${st.queue_order === "level_desc" ? "selected" : ""}>Сначала высокий LVL</option>
+                <option value="level_asc" ${st.queue_order === "level_asc" ? "selected" : ""}>Сначала низкий LVL</option>
+                <option value="balance_desc" ${st.queue_order === "balance_desc" ? "selected" : ""}>Сначала больше баланс</option>
+              </select>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <div class="field">
+                <label>Мин. баланс (тыс. ₽)</label>
+                <input id="blru-min-bal" type="number" inputmode="numeric" min="0" max="999999" value="${esc(st.min_balance_k || 0)}" />
+              </div>
+              <div class="field">
+                <label>Пауза лотов (сек)</label>
+                <input id="blru-interval" type="number" inputmode="decimal" min="2" max="120" value="${esc(st.min_interval_sec || 6)}" />
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:4px">
+              <label>Свой шаблон лота (пусто = стандартный)</label>
+              <textarea id="blru-tpl" style="min-height:70px" placeholder="Оставь пустым для стандартного шаблона">{${""}</textarea>
+            </div>
+          </div>
+        </details>
+
         <div class="row-actions" style="margin-top:10px">
+          <button class="chip-btn primary" id="blru-save-cfg">💾 Сохранить настройки</button>
+          <button class="chip-btn" id="blru-apply-live">🔄 Цены на FunPay</button>
+        </div>
+        <div class="row-actions" style="margin-top:8px">
           <button class="chip-btn success" id="blru-pub-one">🚀 Выставить 1</button>
           <button class="chip-btn" id="blru-fill-slots">⚡ Заполнить слоты</button>
-          <button class="chip-btn" id="blru-reconcile">🔄 Сверить с FunPay</button>
+          <button class="chip-btn" id="blru-reconcile">🛡 Сверить</button>
         </div>
         ${cnt.pending_delete ? `<div class="small" style="margin-top:8px;color:var(--warn)">⏳ Ожидает подтверждения удаления проданных лотов: <b>${cnt.pending_delete}</b></div>` : ""}
       </div>
@@ -1133,14 +1232,41 @@
           </div>
         </div>` : ""}
     `;
+    if ($("blru-tpl")) $("blru-tpl").value = st.lot_template || "";
+    if ($("blru-adv")) $("blru-adv").ontoggle = (e) => { state.blruAdvOpen = e.target.open; };
 
-    view.querySelectorAll("[data-lm]").forEach((p) => {
-      p.onclick = () => { state.lotsMode = p.dataset.lm; renderLotsTab(false); };
-    });
     view.querySelectorAll("[data-bf]").forEach((p) => {
-      p.onclick = () => { state.blruFilter = p.dataset.bf; drawBlruList(data); view.querySelectorAll("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === state.blruFilter)); };
+      p.onclick = () => {
+        state.blruFilter = p.dataset.bf;
+        drawBlruList(data, statusMap);
+        view.querySelectorAll("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === state.blruFilter));
+      };
     });
-    $("blru-q").oninput = (e) => { state.blruQuery = e.target.value; drawBlruList(data); };
+    view.querySelectorAll("[data-blf]").forEach((p) => {
+      p.onclick = () => {
+        state.blruLevelFilter = p.dataset.blf;
+        drawBlruList(data, statusMap);
+        view.querySelectorAll("[data-blf]").forEach((x) => x.classList.toggle("active", x.dataset.blf === state.blruLevelFilter));
+      };
+    });
+    $("blru-q").oninput = (e) => { state.blruQuery = e.target.value; drawBlruList(data, statusMap); };
+
+    view.querySelectorAll("[data-alvl]").forEach((b) => {
+      b.onclick = async () => {
+        const val = b.dataset.alvl;
+        let next = [];
+        if (val !== "all") {
+          const num = Number(val);
+          next = allowedLvls.includes(num) ? allowedLvls.filter((x) => x !== num) : [...allowedLvls, num].sort((a, c) => a - c);
+        }
+        try {
+          await api("/api/blru/settings", { method: "POST", body: { allowed_levels: next } });
+          haptic("ok");
+          toast(next.length ? `🎯 Уровни: ${next.join(", ")} LVL` : "🎯 Выставляются все уровни");
+          renderBlruQueueView(true);
+        } catch (err) { toast(`⚠️ ${err.message}`); }
+      };
+    });
 
     $("blru-enabled").onchange = async (e) => {
       const nextVal = e.target.checked;
@@ -1159,16 +1285,44 @@
     $("blru-save-cfg").onclick = async () => {
       const bp = Number($("blru-base-price").value || 0);
       const ms = Number($("blru-max-slots").value || 20);
-      if (bp < 1) return toast("Укажи цену >= 1 ₽");
+      if (bp < 1) return toast("Укажи базовую цену >= 1 ₽");
+      const levelPricesPayload = {};
+      view.querySelectorAll("[data-lp]").forEach((inp) => {
+        const v = Number(inp.value || 0);
+        if (v > 0) levelPricesPayload[inp.dataset.lp] = v;
+      });
+      const patch = {
+        base_price: bp,
+        target_active_slots: ms,
+        level_prices: levelPricesPayload,
+        queue_order: $("blru-order") ? $("blru-order").value : st.queue_order,
+        min_balance_k: $("blru-min-bal") ? Number($("blru-min-bal").value || 0) : st.min_balance_k,
+        min_interval_sec: $("blru-interval") ? Number($("blru-interval").value || 6) : st.min_interval_sec,
+        lot_template: $("blru-tpl") ? $("blru-tpl").value : st.lot_template,
+      };
       $("blru-save-cfg").disabled = true;
       try {
-        await api("/api/blru/settings", { method: "POST", body: { base_price: bp, target_active_slots: ms } });
+        await api("/api/blru/settings", { method: "POST", body: patch });
         haptic("ok");
-        toast(`💾 Базовая цена: ${bp} ₽, слотов: ${ms}`);
+        toast(`💾 Сохранено! База ${bp} ₽, слотов ${ms}`);
         renderBlruQueueView(true);
       } catch (err) {
         if ($("blru-save-cfg")) $("blru-save-cfg").disabled = false;
         toast(`⚠️ ${err.message}`);
+      }
+    };
+    $("blru-apply-live").onclick = async () => {
+      const btn = $("blru-apply-live");
+      btn.disabled = true;
+      toast("💰 Обновляю цены на активных лотах FunPay...");
+      try {
+        const r = await api("/api/blru/prices/apply-live", { method: "POST", body: {} });
+        haptic("ok");
+        toast(r.updated ? `✅ Обновлено лотов: ${r.updated}` : `ℹ️ ${r.message || "Активных лотов BlRu не найдено"}`);
+      } catch (err) {
+        toast(`⚠️ ${err.message}`);
+      } finally {
+        if ($("blru-apply-live")) $("blru-apply-live").disabled = false;
       }
     };
     $("blru-pub-one").onclick = async () => {
@@ -1235,6 +1389,9 @@
       } else if (state.blruFilter !== "all" && a.status !== state.blruFilter) {
         return false;
       }
+      if (state.blruLevelFilter !== "all" && Number(a.level || 0) !== Number(state.blruLevelFilter)) {
+        return false;
+      }
       if (!q) return true;
       return (
         a.nickname.toLowerCase().includes(q)
@@ -1249,7 +1406,8 @@
     }
     box.innerHTML = list.map((a) => {
       const stInfo = map[a.status] || { label: a.status, cls: "" };
-      const hasCustom = a.price_override !== null && a.price_override !== undefined && Number(a.price_override) > 0;
+      const pTag = a.price_source === "custom" ? "своя цена" : (a.price_source === "level" ? `цена ${a.level} LVL` : "");
+      const skippedNote = a.status === "ready" && a.eligible === false ? `<div class="small" style="color:var(--warn);margin-top:3px">⏸ Не проходит текущий фильтр 24/7</div>` : "";
       return `
         <div class="card">
           <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
@@ -1261,9 +1419,10 @@
             <div style="text-align:right;white-space:nowrap">
               <div style="font-weight:700">${esc(a.effective_price)} ₽</div>
               <span class="tag ${stInfo.cls}">${esc(stInfo.label)}</span>
-              ${hasCustom ? `<div class="small muted" style="font-size:11px">своя цена</div>` : ""}
+              ${pTag ? `<div class="small muted" style="font-size:11px">${esc(pTag)}</div>` : ""}
             </div>
           </div>
+          ${skippedNote}
           ${a.last_error ? `<div class="small" style="color:var(--danger);margin-top:4px">⚠️ ${esc(a.last_error)}</div>` : ""}
           ${a.order_id ? `<div class="small muted" style="margin-top:4px">Заказ #${esc(a.order_id)}${a.buyer ? ` • ${esc(a.buyer)}` : ""}</div>` : ""}
           <div class="row-actions" style="margin-top:8px">
@@ -1760,7 +1919,7 @@
 
     view.innerHTML = `
       <div class="sticky-tools">
-        <div class="pills" style="padding-top:0">
+        <div class="pills pills-wrap" style="padding-top:0">
           <button class="pill ${state.moreSub === "overview" ? "active" : ""}" data-ms="overview">📊 Профиль</button>
           <button class="pill ${state.moreSub === "finance" ? "active" : ""}" data-ms="finance">💳 Финансы</button>
           <button class="pill ${state.moreSub === "reviews" ? "active" : ""}" data-ms="reviews">⭐ Отзывы</button>
@@ -2156,6 +2315,7 @@
     if (tab === "chats") renderChatsTab(force);
     else if (tab === "orders") renderOrdersTab(force);
     else if (tab === "lots") renderLotsTab(force);
+    else if (tab === "blru") renderBlruQueueView(force);
     else if (tab === "tickets") renderTicketsTab(force);
     else renderMoreTab(force);
   }
@@ -2164,6 +2324,8 @@
   async function init() {
     const cachedBoot = getCached("bootstrap");
     if (cachedBoot) state.bootstrap = cachedBoot;
+    const cachedBlru = getCached("blru:state");
+    if (cachedBlru) { state.blruState = cachedBlru; updateBlruBadge(cachedBlru); }
 
     api("/api/bootstrap").then((b) => {
       state.bootstrap = b;
@@ -2176,6 +2338,12 @@
     }).catch((e) => {
       if (!state.bootstrap) toast(`⚠️ ${e.message}`, 4000);
     });
+
+    api("/api/blru/state").then((bs) => {
+      state.blruState = bs;
+      setCached("blru:state", bs);
+      updateBlruBadge(bs);
+    }).catch(() => {});
 
     const sp = new URLSearchParams(window.location.search);
     const tab = sp.get("tab");

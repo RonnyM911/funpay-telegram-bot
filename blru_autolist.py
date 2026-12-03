@@ -613,6 +613,10 @@ class BlruAutoListManager:
                 "target_active_slots": DEFAULT_TARGET_SLOTS,
                 "min_interval_sec": 6.0,
                 "lot_template": "",
+                "allowed_levels": [],
+                "level_prices": {},
+                "queue_order": "fifo",
+                "min_balance_k": 0,
             },
             "accounts": {},
             "pending_deletions": [],
@@ -641,7 +645,15 @@ class BlruAutoListManager:
         settings["enabled"] = bool(settings.get("enabled", False))
         settings["base_price"] = max(1, int(float(settings.get("base_price") or DEFAULT_BASE_PRICE)))
         settings["target_active_slots"] = max(1, min(100, int(settings.get("target_active_slots") or DEFAULT_TARGET_SLOTS)))
-        settings["min_interval_sec"] = max(1.0, float(settings.get("min_interval_sec") or 6.0))
+        settings["min_interval_sec"] = max(2.0, min(120.0, float(settings.get("min_interval_sec") or 6.0)))
+        settings["allowed_levels"] = self._normalize_allowed_levels(settings.get("allowed_levels"))
+        settings["level_prices"] = self._normalize_level_prices(settings.get("level_prices"))
+        qo = str(settings.get("queue_order") or "fifo").strip().lower()
+        settings["queue_order"] = qo if qo in ("fifo", "newest", "level_desc", "level_asc", "balance_desc") else "fifo"
+        try:
+            settings["min_balance_k"] = max(0, min(999999, int(float(settings.get("min_balance_k") or 0))))
+        except (TypeError, ValueError):
+            settings["min_balance_k"] = 0
 
         accounts = raw.get("accounts") if isinstance(raw.get("accounts"), dict) else {}
         pending = raw.get("pending_deletions") if isinstance(raw.get("pending_deletions"), list) else []
@@ -697,9 +709,51 @@ class BlruAutoListManager:
         import hmac
         return hmac.compare_digest(got, expected)
 
+    @staticmethod
+    def _normalize_allowed_levels(raw: Any) -> list[int]:
+        if raw is None or raw == "":
+            return []
+        if isinstance(raw, str):
+            items = [x.strip() for x in re.split(r"[,;\s]+", raw) if x.strip()]
+        elif isinstance(raw, (list, tuple, set)):
+            items = list(raw)
+        else:
+            return []
+        out = set()
+        for it in items:
+            try:
+                v = int(float(str(it).strip()))
+                if 1 <= v <= 99:
+                    out.add(v)
+            except (TypeError, ValueError):
+                continue
+        return sorted(out)
+
+    @staticmethod
+    def _normalize_level_prices(raw: Any) -> dict[str, int]:
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, int] = {}
+        for k, v in raw.items():
+            try:
+                lvl = int(float(str(k).strip()))
+                if not (1 <= lvl <= 99):
+                    continue
+                if v in (None, "", 0, "0"):
+                    continue
+                pr = int(round(float(str(v).replace(",", "."))))
+                if 1 <= pr <= 99999:
+                    out[str(lvl)] = pr
+            except (TypeError, ValueError):
+                continue
+        return dict(sorted(out.items(), key=lambda x: int(x[0])))
+
     def get_settings(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._data["settings"])
+            s = dict(self._data["settings"])
+            s["allowed_levels"] = list(s.get("allowed_levels") or [])
+            s["level_prices"] = dict(s.get("level_prices") or {})
+            return s
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -720,10 +774,36 @@ class BlruAutoListManager:
                 if slots < 1 or slots > 100:
                     raise ValueError("Лимит слотов должен быть от 1 до 100")
                 s["target_active_slots"] = slots
+            if "allowed_levels" in patch:
+                lvls = self._normalize_allowed_levels(patch.get("allowed_levels"))
+                s["allowed_levels"] = lvls
+                self._push_event_locked(
+                    f"Фильтр уровней: {', '.join(f'{x} LVL' for x in lvls) if lvls else 'все уровни'}"
+                )
+            if "level_prices" in patch:
+                lp = self._normalize_level_prices(patch.get("level_prices"))
+                s["level_prices"] = lp
+                if lp:
+                    self._push_event_locked(
+                        "Цены по уровням: " + ", ".join(f"{k} LVL={v} ₽" for k, v in lp.items())
+                    )
+                else:
+                    self._push_event_locked("Цены по уровням сброшены на базовую")
+            if "queue_order" in patch and patch["queue_order"] is not None:
+                qo = str(patch["queue_order"]).strip().lower()
+                if qo not in ("fifo", "newest", "level_desc", "level_asc", "balance_desc"):
+                    raise ValueError("Неизвестный порядок очереди")
+                s["queue_order"] = qo
+            if "min_balance_k" in patch and patch["min_balance_k"] not in (None, ""):
+                mb = int(round(float(str(patch["min_balance_k"]).replace(",", "."))))
+                s["min_balance_k"] = max(0, min(999999, mb))
+            if "min_interval_sec" in patch and patch["min_interval_sec"] not in (None, ""):
+                iv = float(str(patch["min_interval_sec"]).replace(",", "."))
+                s["min_interval_sec"] = max(2.0, min(120.0, iv))
             if "lot_template" in patch:
                 s["lot_template"] = str(patch.get("lot_template") or "")
             self._save_locked()
-            return dict(s)
+            return self.get_settings()
 
     def is_enabled(self) -> bool:
         with self._lock:
@@ -752,20 +832,67 @@ class BlruAutoListManager:
             return False
         return True
 
-    def _effective_price_locked(self, rec: dict[str, Any]) -> int:
+    def _effective_price_and_source_locked(self, rec: dict[str, Any]) -> tuple[int, str]:
         ov = rec.get("price_override")
         if ov is not None:
             try:
                 v = int(round(float(ov)))
                 if v > 0:
-                    return v
+                    return v, "custom"
             except (TypeError, ValueError):
                 pass
-        return int(self._data["settings"].get("base_price") or DEFAULT_BASE_PRICE)
+        lp = self._data["settings"].get("level_prices") or {}
+        try:
+            lvl_key = str(int(rec.get("level") or 0))
+            if lvl_key in lp and int(lp[lvl_key]) > 0:
+                return int(lp[lvl_key]), "level"
+        except (TypeError, ValueError):
+            pass
+        return int(self._data["settings"].get("base_price") or DEFAULT_BASE_PRICE), "base"
 
-    def _counts_locked(self) -> dict[str, int]:
-        counts = {
+    def _effective_price_locked(self, rec: dict[str, Any]) -> int:
+        return self._effective_price_and_source_locked(rec)[0]
+
+    def _is_eligible_for_autolist_locked(self, rec: dict[str, Any]) -> bool:
+        if rec.get("status") != "ready":
+            return False
+        s = self._data["settings"]
+        allowed = s.get("allowed_levels") or []
+        try:
+            lvl = int(rec.get("level") or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        if allowed and lvl not in allowed:
+            return False
+        min_bal_k = int(s.get("min_balance_k") or 0)
+        if min_bal_k > 0:
+            try:
+                bal_rub = int(rec.get("balance") or 0)
+            except (TypeError, ValueError):
+                bal_rub = 0
+            if bal_rub < min_bal_k * 1000:
+                return False
+        return True
+
+    def _eligible_ready_accounts_locked(self) -> list[dict[str, Any]]:
+        cands = [r for r in self._data["accounts"].values() if self._is_eligible_for_autolist_locked(r)]
+        order = str(self._data["settings"].get("queue_order") or "fifo").lower()
+        if order == "newest":
+            cands.sort(key=lambda r: (str(r.get("created_at") or ""), r["fp_key"]), reverse=True)
+        elif order == "level_desc":
+            cands.sort(key=lambda r: (-int(r.get("level") or 0), -int(r.get("balance") or 0), str(r.get("created_at") or ""), r["fp_key"]))
+        elif order == "level_asc":
+            cands.sort(key=lambda r: (int(r.get("level") or 0), str(r.get("created_at") or ""), r["fp_key"]))
+        elif order == "balance_desc":
+            cands.sort(key=lambda r: (-int(r.get("balance") or 0), -int(r.get("level") or 0), str(r.get("created_at") or ""), r["fp_key"]))
+        else:
+            cands.sort(key=lambda r: (str(r.get("created_at") or ""), r["fp_key"]))
+        return cands
+
+    def _counts_locked(self) -> dict[str, Any]:
+        counts: dict[str, Any] = {
             "ready": 0,
+            "eligible_ready": 0,
             "on_sale": 0,
             "sold": 0,
             "paused": 0,
@@ -773,14 +900,30 @@ class BlruAutoListManager:
             "error": 0,
             "pending_delete": len([p for p in self._data.get("pending_deletions", []) if not p.get("confirmed_gone")]),
             "total": 0,
+            "level_counts": {},
         }
+        lvl_map: dict[str, dict[str, int]] = {}
         for rec in self._data["accounts"].values():
             st = str(rec.get("status") or "ready")
-            if st in counts:
+            if st in ("ready", "on_sale", "sold", "paused", "refunded", "error"):
                 counts[st] += 1
             elif st == "pending_delete":
                 counts["sold"] += 1
+            if self._is_eligible_for_autolist_locked(rec):
+                counts["eligible_ready"] += 1
             counts["total"] += 1
+            try:
+                lvl = str(int(rec.get("level") or 0))
+            except (TypeError, ValueError):
+                lvl = "0"
+            if lvl != "0":
+                bucket = lvl_map.setdefault(lvl, {"ready": 0, "on_sale": 0, "sold": 0, "total": 0})
+                bucket["total"] += 1
+                if st in ("ready", "on_sale", "sold"):
+                    bucket[st] += 1
+                elif st == "pending_delete":
+                    bucket["sold"] += 1
+        counts["level_counts"] = dict(sorted(lvl_map.items(), key=lambda x: int(x[0])))
         return counts
 
     def upsert_accounts_from_pc(
@@ -856,7 +999,7 @@ class BlruAutoListManager:
                     added += 1
                 else:
                     changed = False
-                    if pwd and not cur.get("password"):
+                    if pwd and pwd != cur.get("password"):
                         cur["password"] = pwd
                         changed = True
                     if level > int(cur.get("level") or 0):
@@ -878,6 +1021,10 @@ class BlruAutoListManager:
                             cur["offer_id"] = ext_offer
                         if ext_order and not cur.get("order_id"):
                             cur["order_id"] = ext_order
+                        changed = True
+                    elif cur.get("status") == "error" and pwd and ext_status in ("", "ready"):
+                        cur["status"] = "ready"
+                        cur["last_error"] = ""
                         changed = True
                     cur["synced_at"] = now
                     if changed:
@@ -914,6 +1061,7 @@ class BlruAutoListManager:
             rows = []
             for rec in self._data["accounts"].values():
                 stats = extract_account_stats(rec)
+                eff_p, p_src = self._effective_price_and_source_locked(rec)
                 rows.append({
                     "fp_key": rec["fp_key"],
                     "nickname": rec.get("nickname") or "",
@@ -927,7 +1075,9 @@ class BlruAutoListManager:
                     "bonuses": stats["bonuses"],
                     "status": rec.get("status") or "ready",
                     "price_override": rec.get("price_override"),
-                    "effective_price": self._effective_price_locked(rec),
+                    "effective_price": eff_p,
+                    "price_source": p_src,
+                    "eligible": self._is_eligible_for_autolist_locked(rec),
                     "offer_id": rec.get("offer_id") or "",
                     "order_id": rec.get("order_id") or "",
                     "buyer": rec.get("buyer") or "",
@@ -938,7 +1088,7 @@ class BlruAutoListManager:
                 })
             rows.sort(key=lambda r: (order_rank.get(r["status"], 9), str(r.get("created_at") or ""), r["fp_key"]))
             return {
-                "settings": dict(self._data["settings"]),
+                "settings": self.get_settings(),
                 "sync": {
                     "token": self.get_sync_token(),
                     "last_pc_sync_at": self._data.get("last_pc_sync_at") or "",
@@ -1274,13 +1424,12 @@ class BlruAutoListManager:
                     if not rec:
                         return {"ok": False, "code": "not_found", "message": f"Аккаунт {fp_key} не найден"}
                 else:
-                    # Выбираем следующий ready по FIFO (created_at, fp_key)
-                    cands = [
-                        r for r in self._data["accounts"].values()
-                        if r.get("status") == "ready"
-                    ]
-                    cands.sort(key=lambda r: (str(r.get("created_at") or ""), r["fp_key"]))
+                    # Выбираем следующий готовый аккаунт с учётом фильтра уровней, мин. баланса и сортировки
+                    cands = self._eligible_ready_accounts_locked()
                     if not cands:
+                        any_ready = any(r.get("status") == "ready" for r in self._data["accounts"].values())
+                        if any_ready:
+                            return {"ok": False, "code": "filtered_empty", "message": "Нет готовых аккаунтов под выбранный фильтр уровней/баланса"}
                         return {"ok": False, "code": "queue_empty", "message": "Очередь готовых аккаунтов пуста"}
                     rec = cands[0]
                     key = rec["fp_key"]
@@ -1326,18 +1475,18 @@ class BlruAutoListManager:
             # Защита от дубля: проверяем, не висит ли такой же заголовок уже на lots/1442/trade
             try:
                 cur_rows = self._fetch_trade_rows(acc, acc_method_retry)
-                for row in cur_rows:
-                    if row.get("title") and row["title"] == texts["summary_ru"] and not row.get("is_empty"):
-                        lot_existing = str(row["id"])
-                        with self._lock:
-                            if key in self._data["accounts"]:
-                                r_db = self._data["accounts"][key]
-                                r_db["status"] = "on_sale"
-                                r_db["offer_id"] = lot_existing
-                                r_db["lot_summary"] = texts["summary_ru"]
-                                r_db["updated_at"] = _now_str()
-                                self._save_locked()
-                        return {"ok": True, "fp_key": key, "offer_id": lot_existing, "price": price, "nickname": rec_copy.get("nickname"), "server": rec_copy.get("server"), "title": texts["summary_ru"], "deduped": True}
+                live_non_empty = [r for r in cur_rows if not r.get("is_empty")]
+                lot_existing = _find_offer_id_by_summary(live_non_empty, texts["summary_ru"])
+                if lot_existing:
+                    with self._lock:
+                        if key in self._data["accounts"]:
+                            r_db = self._data["accounts"][key]
+                            r_db["status"] = "on_sale"
+                            r_db["offer_id"] = lot_existing
+                            r_db["lot_summary"] = texts["summary_ru"]
+                            r_db["updated_at"] = _now_str()
+                            self._save_locked()
+                    return {"ok": True, "fp_key": key, "offer_id": lot_existing, "price": price, "nickname": rec_copy.get("nickname"), "server": rec_copy.get("server"), "title": texts["summary_ru"], "deduped": True}
             except Exception:
                 pass
             payload = dict(form_state["hidden_defaults"])
@@ -1513,7 +1662,7 @@ class BlruAutoListManager:
                                 self._push_event_locked(
                                     f"Сверка: лот #{oid_num} ({db_rec['nickname']}) отсутствует на FunPay -> помечен sold"
                                 )
-                    # Не допускаем дубля, если ready аккаунт уже найден в закрытом/оплаченном заказе
+                    # Не допускаем дубля, если ready аккаунт уже найден в закрытом/оплаченном заказе или уже выставлен на FunPay
                     elif st == "ready":
                         nn = normalize_nick(db_rec.get("nickname") or "")
                         if nn and nn in oc_nicks:
@@ -1522,6 +1671,16 @@ class BlruAutoListManager:
                             db_rec["status"] = "refunded" if "REFUND" in ord_st else "sold"
                             db_rec["order_id"] = ord_id
                             db_rec["sold_at"] = db_rec.get("sold_at") or _now_str()
+                        else:
+                            sum_live = str(db_rec.get("lot_summary") or "").strip() or build_lot_texts(db_rec, self._data["settings"].get("lot_template") or "")["summary_ru"]
+                            live_hit = _find_offer_id_by_summary([r for r in rows if not r.get("is_empty")], sum_live)
+                            if live_hit:
+                                db_rec["status"] = "on_sale"
+                                db_rec["offer_id"] = live_hit
+                                db_rec["lot_summary"] = sum_live
+                                self._push_event_locked(
+                                    f"Сверка: {db_rec['nickname']} уже на FunPay (#{live_hit}) -> on_sale"
+                                )
                 self._data["last_reconcile_at"] = _now_str()
                 self._save_locked()
                 settings = dict(self._data["settings"])
@@ -1565,3 +1724,19 @@ class BlruAutoListManager:
                 "blocked_reason": blocked_reason,
                 "counts": self.get_state_for_miniapp()["counts"],
             }
+
+    def get_on_sale_price_groups(self, level: Optional[int] = None) -> dict[int, list[int]]:
+        """Возвращает {effective_price: [offer_id, ...]} для активных on_sale аккаунтов."""
+        groups: dict[int, list[int]] = {}
+        with self._lock:
+            for rec in self._data["accounts"].values():
+                if rec.get("status") != "on_sale":
+                    continue
+                oid_s = str(rec.get("offer_id") or "").strip()
+                if not oid_s.isdigit() or int(oid_s) <= 0:
+                    continue
+                if level is not None and int(rec.get("level") or 0) != int(level):
+                    continue
+                eff = self._effective_price_locked(rec)
+                groups.setdefault(eff, []).append(int(oid_s))
+        return groups

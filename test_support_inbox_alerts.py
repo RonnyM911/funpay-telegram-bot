@@ -388,6 +388,36 @@ class TestSupportTicketClassificationAndFilter(unittest.TestCase):
             )
             cat_clean, _ = bot._classify_support_order("ORD77777", "Good", set())
             self.assertEqual(cat_clean, "clean")
+
+            # 4. Покупатель задал вопрос («Вот зайти не могу...»), продавец ответил вручную, покупатель больше не писал -> clean
+            html_answered = self._order_html([
+                ("оповещение", "Покупатель ROPZ3737 оплатил заказ #FB6H46TE."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник X Пароль Y"),
+                ("ROPZ3737", "Вот зайти не могу проверьте акк"),
+                ("Salomen3000", "Проверь раскладку и сервер YELLOW, всё на месте"),
+                ("Salomen3000", "Привет, незабудь подтвердить заказ"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_answered),
+            )
+            cat_ans, _ = bot._classify_support_order("FB6H46TE", "ROPZ3737", set())
+            self.assertEqual(cat_ans, "clean")
+
+            # 5. Системное подтверждение администратора FunPay не считается вопросом покупателя -> clean
+            html_admin = self._order_html([
+                ("оповещение", "Покупатель Dorintok оплатил заказ #WE223QMG."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник X Пароль Y"),
+                ("Dorintok", "Пароль не верный пишет"),
+                ("Dorintok", "А нет все окей"),
+                ("Gertrude", "Администратор Gertrude подтвердил успешное выполнение заказа"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_admin),
+            )
+            cat_adm, _ = bot._classify_support_order("WE223QMG", "Dorintok", set())
+            self.assertEqual(cat_adm, "clean")
         finally:
             bot.acc = orig_acc
 

@@ -978,6 +978,9 @@ class MiniAppServer:
         if method == "POST" and path == "/api/blru/reconcile":
             return 200, {"ok": True, "data": await self._api_blru_reconcile(body)}
 
+        if method == "POST" and path == "/api/blru/prices/apply-live":
+            return 200, {"ok": True, "data": await self._api_blru_apply_prices_live(body)}
+
         return 404, {"ok": False, "error": f"Unknown route: {method} {path}"}
 
     # ------------------------------------------------------------------------ #
@@ -2351,3 +2354,23 @@ class MiniAppServer:
         self._invalidate("all_lots_full")
         res["state"] = self._blru_mgr().get_state_for_miniapp()
         return res
+
+    async def _api_blru_apply_prices_live(self, body: dict) -> dict:
+        mgr = self._blru_mgr()
+        apply_fn = self.ctx.get("apply_prices")
+        if not callable(apply_fn):
+            raise RuntimeError("Функция обновления цен FunPay недоступна")
+        lvl_raw = body.get("level")
+        level_filter = int(lvl_raw) if lvl_raw not in (None, "", 0, "0") else None
+        groups = mgr.get_on_sale_price_groups(level_filter)
+        if not groups:
+            return {"updated": 0, "errors": 0, "message": "Нет выставленных лотов с offer_id в базе BlRu"}
+        ok_total = 0
+        err_total = 0
+        for price_val, offer_ids in groups.items():
+            ok_ids, errs, mis = await asyncio.to_thread(apply_fn, offer_ids, float(price_val))
+            ok_total += len(ok_ids or [])
+            err_total += len(errs or []) + len(mis or [])
+        self._invalidate("all_lots_br")
+        self._invalidate("all_lots_full")
+        return {"updated": ok_total, "errors": err_total}

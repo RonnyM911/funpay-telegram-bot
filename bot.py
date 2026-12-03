@@ -1170,6 +1170,17 @@ _SUPPORT_DISPUTE_RE = re.compile(
     r"обман|мошенник|скам|кидок|не подтвержу)",
     re.I,
 )
+_HARD_DISPUTE_RE = re.compile(
+    r"(передан в арбитраж|передан на рассмотрение|службу арбитража|\bарбитраж\w*|"
+    r"аккаунт в бане|забанен|"
+    r"верните деньги|верни деньги|возврат средств|хочу возврат|вернуть аккаунт|можно вернуть|"
+    r"обман|мошенник|скам|кидок|не подтвержу)",
+    re.I,
+)
+_ADMIN_CONFIRMED_RE = re.compile(
+    r"^(?:администратор|модератор)\b.*\bподтвердил\b",
+    re.I,
+)
 _CLEAN_ACK_RE = re.compile(
     r"^(?:\s*(?:ок|окей|ok|okay|спс|спасибо|благодарю|thx|thanks|взял|получил|"
     r"вс[её]|заш[её]л|зашло|работает|норм|нормас|топ|класс|супер|отлично|гуд|good|угу|да|\+)[!.,❤️👍🔥]*)+$",
@@ -1179,9 +1190,9 @@ _CLEAN_ACK_RE = re.compile(
 
 def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tuple[str, str]:
     """Возвращает (категория, причина):
-    - 'dispute': спор / арбитраж / плохой отзыв (<=3★) / жалоба с запросом видео — ИСКЛЮЧИТЬ!
+    - 'dispute': спор / арбитраж / плохой отзыв (<=3★) / жалоба без ответа — ИСКЛЮЧИТЬ!
     - 'ambiguous': в чате есть неотвеченные вопросы/сомнения покупателя — не слать в тикет без ответа.
-    - 'clean': товар выдан, претензий и неотвеченных вопросов от покупателя нет."""
+    - 'clean': товар выдан, все вопросы покупателя отвечены / претензий нет."""
     if oid in dispute_oids:
         return "dispute", "уже есть тикет/арбитраж"
     try:
@@ -1202,8 +1213,8 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
     buyer_l = (buyer or "").strip().lower()
     paid_seen = False
     delivered = False
-    buyer_msgs: list[str] = []
-    all_after_paid: list[str] = []
+    hard_disputes: list[str] = []
+    soft_disputes: list[str] = []
     unanswered_buyer_msgs: list[str] = []
     ai_escalated_waiting = False
     cur_author = ""
@@ -1223,9 +1234,15 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
             continue
         if not paid_seen:
             continue
-        if cur_author.startswith("funpay"):
-            all_after_paid.append(txt)
-            if _SUPPORT_DISPUTE_RE.search(txt):
+        if _ADMIN_CONFIRMED_RE.match(low_txt):
+            # Администратор FunPay подтвердил выполнение — это не жалоба покупателя
+            delivered = True
+            unanswered_buyer_msgs.clear()
+            soft_disputes.clear()
+            ai_escalated_waiting = False
+            continue
+        if cur_author.startswith(("funpay", "support", "поддержка", "арбитраж", "администратор")) or re.match(r"^(?:администратор|модератор)\b", low_txt):
+            if _HARD_DISPUTE_RE.search(txt) or _SUPPORT_DISPUTE_RE.search(txt):
                 return "dispute", "сообщение поддержки/арбитража в чате"
             continue
         if my_name and cur_author.startswith(my_name):
@@ -1251,22 +1268,25 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
             ):
                 ai_escalated_waiting = True
             elif not is_ai_msg:
-                # Живой ответ продавца закрывает ожидание и старые вопросы (до возможного нового отклика покупателя)
+                # Живой ответ продавца закрывает ожидание и прошлые вопросы (пока покупатель не задал новый)
                 ai_escalated_waiting = False
                 unanswered_buyer_msgs.clear()
+                soft_disputes.clear()
             continue
         # Сообщение покупателя (или с именем buyer)
         if not my_name or (buyer_l and buyer_l in cur_author) or not cur_author.startswith(my_name):
             is_img = bool(el.select_one("img, a[href*='sfunpay.com']"))
             msg_repr = ("[скриншот] " + txt) if is_img else txt
-            buyer_msgs.append(msg_repr)
-            all_after_paid.append(txt)
+            if _HARD_DISPUTE_RE.search(txt):
+                hard_disputes.append(txt)
+            elif _SUPPORT_DISPUTE_RE.search(txt):
+                soft_disputes.append(txt)
             if not _CLEAN_ACK_RE.match(txt.strip()) or is_img:
                 unanswered_buyer_msgs.append(msg_repr)
-            elif not unanswered_buyer_msgs:
+            elif not unanswered_buyer_msgs and not soft_disputes:
                 ai_escalated_waiting = False
 
-    if any(_SUPPORT_DISPUTE_RE.search(t) for t in all_after_paid):
+    if hard_disputes or soft_disputes:
         return "dispute", "спор/жалоба в переписке"
     if ai_escalated_waiting:
         return "dispute", "ИИ позвал продавца / ожидается разбор проблемы"
@@ -1274,12 +1294,6 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
         return "ambiguous", "нет явной выдачи в переписке"
     if unanswered_buyer_msgs:
         return "ambiguous", f"неотвеченный вопрос покупателя: {unanswered_buyer_msgs[-1][:60]}"
-    non_trivial = [t for t in buyer_msgs if not _CLEAN_ACK_RE.match(t.strip())]
-    if non_trivial:
-        # Даже если продавец ответил, проверим, что покупатель подтвердил («спс/ок») после ответа, иначе оставим ambiguous
-        last_b = buyer_msgs[-1].strip() if buyer_msgs else ""
-        if not _CLEAN_ACK_RE.match(last_b):
-            return "ambiguous", f"вопрос/комментарий покупателя: {non_trivial[-1][:60]}"
     return "clean", "товар выдан, претензий нет"
 
 
