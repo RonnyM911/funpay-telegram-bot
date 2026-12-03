@@ -1215,7 +1215,7 @@
           <button class="chip-btn" id="blru-apply-live">🔄 Цены на FunPay</button>
         </div>
         <div class="row-actions" style="margin-top:8px">
-          <button class="chip-btn success" id="blru-pub-one">🚀 Выставить 1</button>
+          <button class="chip-btn success" id="blru-pub-one">🚀 Выставить...</button>
           <button class="chip-btn" id="blru-fill-slots">⚡ Заполнить слоты</button>
           <button class="chip-btn" id="blru-reconcile">🛡 Сверить</button>
         </div>
@@ -1325,34 +1325,86 @@
         if ($("blru-apply-live")) $("blru-apply-live").disabled = false;
       }
     };
-    $("blru-pub-one").onclick = async () => {
-      const btn = $("blru-pub-one");
-      btn.disabled = true;
-      toast("🚀 Публикую следующий аккаунт...");
-      try {
-        const r = await api("/api/blru/publish", { method: "POST", body: { count: 1 } });
-        if (r.published_count > 0) {
-          haptic("ok");
-          toast(`✅ Выставлен (${r.published_count} шт.)`);
-        } else {
-          toast(`⚠️ ${(r.errors || ["Не удалось выставить"])[0]}`);
-        }
-        renderBlruQueueView(true);
-      } catch (err) {
-        if ($("blru-pub-one")) $("blru-pub-one").disabled = false;
-        toast(`⚠️ ${err.message}`);
-      }
+    $("blru-pub-one").onclick = () => {
+      const avail = Number(cnt.eligible_ready ?? cnt.ready ?? 0);
+      openModal("🚀 Выставить аккаунты", `
+        <div class="small muted" style="margin-bottom:8px">Доступно под текущий фильтр уровней: <b>${avail}</b> шт.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+          ${[1, 3, 5, 10].map((n) => `<button class="chip-btn" data-qpub="${n}">${n} шт.</button>`).join("")}
+          <button class="chip-btn success" id="bp-pub-fill">⚡ Все свободные</button>
+        </div>
+        <div class="field"><label>Или своё количество (1–50)</label><input id="bp-pub-cnt" type="number" inputmode="numeric" min="1" max="50" value="${Math.max(1, Math.min(avail || 5, 5))}" /></div>
+        <div id="bp-pub-st" class="small muted" style="margin-bottom:10px"></div>
+        <button class="btn" id="bp-pub-go">🚀 Выставить выбранное количество</button>
+      `, () => {
+        const pollJob = (jid, statusEl) => {
+          const t = setInterval(async () => {
+            try {
+              const j = await api(`/api/jobs/${jid}`);
+              if (statusEl) statusEl.textContent = `Публикую: ${j.done || 0}/${j.total || "?"}...`;
+              if (j.status !== "running") {
+                clearInterval(t);
+                haptic("ok");
+                const pc = Number(j.published_count || (j.ok || []).length || 0);
+                toast(pc ? `✅ Выставлено аккаунтов: ${pc}` : `⚠️ ${(j.errors || [j.blocked_reason || "Не удалось выставить"])[0]}`);
+                closeModal();
+                renderBlruQueueView(true);
+              }
+            } catch (_) { clearInterval(t); }
+          }, 1200);
+        };
+        const runCount = async (num) => {
+          const n = Math.max(1, Math.min(50, Number(num || 1)));
+          const stEl = $("bp-pub-st");
+          if (stEl) stEl.textContent = `⏳ Запускаю публикацию (${n} шт.)...`;
+          if ($("bp-pub-go")) $("bp-pub-go").disabled = true;
+          try {
+            const r = await api("/api/blru/publish", { method: "POST", body: { count: n, async: n > 1 } });
+            if (r.job_id) {
+              pollJob(r.job_id, stEl);
+            } else {
+              haptic(r.published_count > 0 ? "ok" : "light");
+              toast(r.published_count > 0 ? `✅ Выставлено: ${r.published_count}` : `⚠️ ${(r.errors || ["Не удалось выставить"])[0]}`);
+              closeModal();
+              renderBlruQueueView(true);
+            }
+          } catch (err) {
+            if ($("bp-pub-go")) $("bp-pub-go").disabled = false;
+            toast(`⚠️ ${err.message}`);
+          }
+        };
+        $("modal-body").querySelectorAll("[data-qpub]").forEach((b) => {
+          b.onclick = () => runCount(Number(b.dataset.qpub));
+        });
+        $("bp-pub-fill").onclick = () => { closeModal(); $("blru-fill-slots").click(); };
+        $("bp-pub-go").onclick = () => runCount($("bp-pub-cnt").value);
+      });
     };
     $("blru-fill-slots").onclick = async () => {
       const btn = $("blru-fill-slots");
       btn.disabled = true;
-      toast("⚡ Проверяю слоты и выставляю...");
+      toast("⚡ Заполняю все свободные слоты до лимита...");
       try {
-        const r = await api("/api/blru/reconcile", { method: "POST", body: { fill: true, max_publish: 5 } });
-        const n = (r.published || []).length;
-        haptic("ok");
-        toast(n ? `✅ Выставлено ${n} акк.` : `ℹ️ Активных: ${r.active_lots} (${r.blocked_reason || "ок"})`);
-        renderBlruQueueView(true);
+        const r = await api("/api/blru/reconcile", { method: "POST", body: { fill: true, max_publish: 50, async: true } });
+        if (r.job_id) {
+          const t = setInterval(async () => {
+            try {
+              const j = await api(`/api/jobs/${r.job_id}`);
+              if (j.status !== "running") {
+                clearInterval(t);
+                haptic("ok");
+                const pc = Number(j.published_count || 0);
+                toast(pc ? `✅ Выставлено ${pc} акк.` : `ℹ️ Активных: ${j.active_lots ?? "?"} (${j.blocked_reason || "слоты заполнены"})`);
+                renderBlruQueueView(true);
+              }
+            } catch (_) { clearInterval(t); }
+          }, 1500);
+        } else {
+          const n = (r.published || []).length;
+          haptic("ok");
+          toast(n ? `✅ Выставлено ${n} акк.` : `ℹ️ Активных: ${r.active_lots} (${r.blocked_reason || "ок"})`);
+          renderBlruQueueView(true);
+        }
       } catch (err) {
         if ($("blru-fill-slots")) $("blru-fill-slots").disabled = false;
         toast(`⚠️ ${err.message}`);

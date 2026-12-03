@@ -1800,7 +1800,7 @@ def _blru_reconcile_now(force_fill: bool = False, max_publish: int = 1) -> dict:
     return res
 
 
-def _blru_publish_now(fp_key: str | None = None, custom_price: int | None = None, count: int = 1) -> list[dict]:
+def _blru_publish_now(fp_key: str | None = None, custom_price: int | None = None, count: int = 1, progress=None) -> list[dict]:
     if blru_manager is None:
         return []
     out = []
@@ -1809,12 +1809,23 @@ def _blru_publish_now(fp_key: str | None = None, custom_price: int | None = None
             acc, fp_key=fp_key, custom_price=custom_price, acc_method_retry=_acc_method_retry
         )
         out.append(r)
+        if callable(progress):
+            try:
+                progress(1, 1)
+            except Exception:
+                pass
     else:
-        for idx in range(max(1, min(20, int(count or 1)))):
+        total = max(1, min(50, int(count or 1)))
+        for idx in range(total):
             if idx > 0:
                 time.sleep(2.0)
             r = blru_manager.publish_account_to_funpay(acc, acc_method_retry=_acc_method_retry)
             out.append(r)
+            if callable(progress):
+                try:
+                    progress(idx + 1, total)
+                except Exception:
+                    pass
             if not r.get("ok"):
                 break
     if any(x.get("ok") for x in out):

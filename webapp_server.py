@@ -2329,7 +2329,37 @@ class MiniAppServer:
             custom_price = int(round(float(str(custom_price).replace(",", "."))))
         else:
             custom_price = None
-        count = max(1, min(20, int(body.get("count") or 1)))
+        count = max(1, min(50, int(body.get("count") or 1)))
+        if body.get("async") or count > 2:
+            job_id = f"blru_pub_{int(time.time() * 1000)}"
+            job = {"id": job_id, "status": "running", "done": 0, "total": count, "ok": [], "errors": [], "published_count": 0}
+            self._jobs[job_id] = job
+
+            def _call_pub():
+                try:
+                    return pub_fn(fp_key, custom_price, count, lambda d, t: job.update({"done": d, "total": t}))
+                except TypeError:
+                    return pub_fn(fp_key, custom_price, count)
+
+            async def _runner():
+                try:
+                    results = await asyncio.to_thread(_call_pub)
+                    ok_items = [r for r in results if r.get("ok")]
+                    fail_items = [r for r in results if not r.get("ok")]
+                    job["ok"] = [r.get("offer_id") or r.get("nickname") for r in ok_items]
+                    job["errors"] = [r.get("message") or r.get("code") for r in fail_items]
+                    job["published_count"] = len(ok_items)
+                    job["done"] = count
+                    job["status"] = "done"
+                    self._invalidate("all_lots_br")
+                    self._invalidate("all_lots_full")
+                except Exception as e:
+                    job["status"] = "error"
+                    job["errors"].append(str(e))
+
+            asyncio.create_task(_runner())
+            return {"job_id": job_id, "async": True, "total": count}
+
         results = await asyncio.to_thread(pub_fn, fp_key, custom_price, count)
         self._invalidate("all_lots_br")
         self._invalidate("all_lots_full")
@@ -2348,7 +2378,31 @@ class MiniAppServer:
         if not callable(rec_fn):
             raise RuntimeError("Функция сверки BlRu недоступна")
         force_fill = bool(body.get("fill", False))
-        max_pub = max(1, min(20, int(body.get("max_publish") or 1)))
+        max_pub = max(1, min(50, int(body.get("max_publish") or 1)))
+        if body.get("async"):
+            job_id = f"blru_rec_{int(time.time() * 1000)}"
+            job = {"id": job_id, "status": "running", "done": 0, "total": max_pub, "ok": [], "errors": [], "published_count": 0, "active_lots": 0, "blocked_reason": ""}
+            self._jobs[job_id] = job
+
+            async def _runner():
+                try:
+                    res = await asyncio.to_thread(rec_fn, force_fill, max_pub)
+                    pub = res.get("published") or []
+                    job["ok"] = [r.get("offer_id") or r.get("nickname") for r in pub]
+                    job["published_count"] = len(pub)
+                    job["active_lots"] = int(res.get("active_lots") or 0)
+                    job["blocked_reason"] = str(res.get("blocked_reason") or "")
+                    job["done"] = max_pub
+                    job["status"] = "done"
+                    self._invalidate("all_lots_br")
+                    self._invalidate("all_lots_full")
+                except Exception as e:
+                    job["status"] = "error"
+                    job["errors"].append(str(e))
+
+            asyncio.create_task(_runner())
+            return {"job_id": job_id, "async": True, "total": max_pub}
+
         res = await asyncio.to_thread(rec_fn, force_fill, max_pub)
         self._invalidate("all_lots_br")
         self._invalidate("all_lots_full")
