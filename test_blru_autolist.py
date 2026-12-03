@@ -257,6 +257,34 @@ class BlruAutoListTests(unittest.TestCase):
         self.assertIn(res["blocked_reason"], ("pending_delete", "empty_lots_remaining"))
         self.assertEqual(len(res["published"]), 0)
 
+    def test_trade_desc_suffix_matches_offer_id(self):
+        # Реальный FunPay в /lots/1442/trade дописывает к краткому описанию характеристики:
+        # " , 3 уровень, валюты на балансе 133 к, стоимость имущества 422 к"
+        self.mgr.upsert_accounts_from_pc([
+            {"nickname": "Real_Match", "password": "Pw9", "server": "PLATINUM", "level": 3, "balance": 133000, "property": "422000", "loot": "VIP"}
+        ])
+        texts = ba.build_lot_texts({"nickname": "Real_Match", "password": "Pw9", "server": "PLATINUM", "level": 3, "balance": 133000, "property": "422000", "loot": "VIP"})
+        funpay_rendered_desc = f"{texts['summary_ru']} , 3 уровень, валюты на балансе 133 к, стоимость имущества 422 к"
+        acc = MagicMock()
+        saved = {"done": False}
+
+        def _fake_method(method, ep, hdrs, payload, *_args):
+            if "offerEdit" in ep:
+                return _make_resp(SAMPLE_FORM_HTML)
+            if ep == "lots/offerSave":
+                saved["done"] = True
+                return _make_resp(json_data={"done": True})
+            if ep == "lots/1442/trade":
+                if saved["done"]:
+                    return _make_resp(_trade_html([(889911, True, 1, funpay_rendered_desc)]))
+                return _make_resp(_trade_html([]))
+            raise AssertionError(f"Unexpected endpoint: {ep}")
+
+        acc.method.side_effect = _fake_method
+        res = self.mgr.publish_account_to_funpay(acc)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["offer_id"], "889911")
+
 
 if __name__ == "__main__":
     unittest.main()

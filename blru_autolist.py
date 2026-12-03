@@ -560,6 +560,22 @@ def parse_trade_node_rows(html_text: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _find_offer_id_by_summary(rows: list[dict[str, Any]], summary_ru: str) -> str:
+    """Находит id лота на /lots/1442/trade по summary_ru с учётом суффиксов FunPay (уровень/баланс/имущка)."""
+    target = " ".join(str(summary_ru or "").split()).strip()
+    if not target:
+        return ""
+    for row in reversed(rows):
+        title = " ".join(str(row.get("title") or "").split()).strip()
+        if title and title == target:
+            return str(row["id"])
+    for row in reversed(rows):
+        title = " ".join(str(row.get("title") or "").split()).strip()
+        if title and title.startswith(target):
+            return str(row["id"])
+    return ""
+
+
 def _extract_offer_id_from_save_response(res_json: dict[str, Any]) -> str:
     for key in ("offer_id", "offerId", "id"):
         if res_json.get(key):
@@ -1383,10 +1399,7 @@ class BlruAutoListManager:
             if not lot_id:
                 try:
                     rows = self._fetch_trade_rows(acc, acc_method_retry)
-                    for row in reversed(rows):
-                        if row.get("title") and row["title"] == texts["summary_ru"]:
-                            lot_id = str(row["id"])
-                            break
+                    lot_id = _find_offer_id_by_summary(rows, texts["summary_ru"])
                 except Exception:
                     pass
 
@@ -1458,7 +1471,6 @@ class BlruAutoListManager:
 
             live_ids = {int(r["id"]) for r in rows}
             active_rows = [r for r in rows if r.get("active") and not r.get("is_empty")]
-            by_title = {str(r.get("title") or ""): str(r["id"]) for r in rows if r.get("title")}
 
             # Сверяем order cache: вдруг продажа пришла пока бот перезагружался
             oc_nicks: dict[str, tuple[str, dict]] = {}
@@ -1476,8 +1488,9 @@ class BlruAutoListManager:
                     st = db_rec.get("status")
                     if st == "on_sale" and not str(db_rec.get("offer_id") or "").isdigit():
                         sum_t = str(db_rec.get("lot_summary") or "").strip()
-                        if sum_t and sum_t in by_title:
-                            db_rec["offer_id"] = by_title[sum_t]
+                        found_id = _find_offer_id_by_summary(rows, sum_t)
+                        if found_id:
+                            db_rec["offer_id"] = found_id
                     # Если аккаунт значится on_sale, но его лот пропал с trade-страницы -> проверяем orders_cache
                     if st == "on_sale" and str(db_rec.get("offer_id") or "").isdigit():
                         oid_num = int(db_rec["offer_id"])

@@ -1360,7 +1360,16 @@
     });
   }
 
-  function openBlruSyncModal() {
+  async function openBlruSyncModal() {
+    if (!(state.blruState && state.blruState.sync && state.blruState.sync.token)) {
+      try {
+        const fresh = await api("/api/blru/state");
+        state.blruState = fresh;
+        setCached("blru:state", fresh);
+      } catch (err) {
+        return toast(`⚠️ ${err.message}`);
+      }
+    }
     const sync = state.blruState?.sync || {};
     const origin = window.location.origin;
     openModal("🔗 Подключение ПК (BlRu)", `
