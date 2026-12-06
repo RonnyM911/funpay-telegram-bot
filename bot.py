@@ -136,11 +136,31 @@ _webapp_server = None
 
 
 def _webapp_btn(text: str, query: str = ""):
-    """Создаёт WebApp-кнопку с deep-link, если задан WEBAPP_URL (совместимо с Telethon 1.36+ и 1.46+)."""
+    """Создаёт WebApp-кнопку с deep-link (путь + query + hash), совместимую с Telethon 1.36+ и 1.46+."""
     url = globals().get("WEBAPP_URL", "")
     if not url:
         return None
-    full = f"{url}?{query}" if query else url
+    q = str(query or "").lstrip("?&/")
+    if q:
+        from urllib.parse import parse_qs
+        params = parse_qs(q, keep_blank_values=False)
+        tab_v = (params.get("tab") or [""])[0].strip().lower()
+        cid_v = (params.get("chat_id") or [""])[0].strip()
+        oid_v = (params.get("order_id") or [""])[0].strip()
+        tid_v = (params.get("ticket_id") or [""])[0].strip()
+        if tab_v == "chat" and cid_v:
+            subpath = f"/open/chat/{cid_v}"
+        elif tab_v == "order" and oid_v:
+            subpath = f"/open/order/{oid_v}"
+        elif tab_v == "ticket" and tid_v:
+            subpath = f"/open/ticket/{tid_v}"
+        elif tab_v in ("blru", "lots", "orders", "tickets", "more", "chats"):
+            subpath = f"/open/{tab_v}"
+        else:
+            subpath = "/"
+        full = f"{url}{subpath}?{q}#{q}"
+    else:
+        full = url
     inline_btn = globals().get("KeyboardInlineButton")
     inline_wv = globals().get("InlineButtonTypeWebView")
     if inline_btn is not None and inline_wv is not None:
