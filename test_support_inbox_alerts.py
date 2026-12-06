@@ -896,6 +896,21 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertEqual(calls["analysis_hist"], hist_after_first)
         self.assertEqual(len(an2["items"]), 2)
 
+        # Async-режим при force=True возвращает job_id без блокировки HTTP (исключает 502 на 50+ чатах)
+        async def _check_async():
+            start = await srv._api_chats_analysis(force=True, async_mode=True)
+            self.assertTrue(start["async"])
+            jid = start["job_id"]
+            for _ in range(40):
+                j = srv._jobs[jid]
+                if j["status"] != "running":
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(srv._jobs[jid]["status"], "done")
+            self.assertEqual(len(srv._jobs[jid]["result"]["items"]), 2)
+
+        asyncio.run(_check_async())
+
 
 if __name__ == "__main__":
     unittest.main()
