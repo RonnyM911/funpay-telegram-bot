@@ -582,6 +582,30 @@ class BlruAutoListTests(unittest.TestCase):
         self.assertGreater(res["retry_in"], 0)
         self.assertLessEqual(res["retry_in"], 30)
 
+    def test_lead_limit_notice_and_slots_full_diagnostics(self):
+        # Реальный FunPay при переполнении раздела отдаёт ограничение в <p class="lead">
+        lead_html = '<div class="page-content"><p class="lead">Много предложений в разделе «Аккаунты», удалите ненужные (1).</p></div>'
+        parsed = ba.parse_offer_edit_create_form(lead_html)
+        self.assertFalse(parsed["available"])
+        self.assertTrue(parsed["limit_hit"])
+        self.assertIn("Много предложений", parsed["error"])
+
+        # Сервер №93 Minsk распознаётся без обращения к живому FunPay
+        self.assertEqual(ba.match_server_id("MINSK"), "13244")
+        self.assertEqual(ba.match_server_id("Минск"), "13244")
+
+        # При 2/2 лотов на FunPay (даже если on_sale в БД = 0) reconcile фиксирует slots_full и funpay_total_lots
+        self.mgr.update_settings({"enabled": True, "target_active_slots": 2})
+        self.mgr.upsert_accounts_from_pc([self._acc("Wait_One", "2026-12-01 10:00:00")])
+        acc = MagicMock()
+        acc.method.return_value = _make_resp(_trade_html([(7001, True, 1, "Ext 1"), (7002, True, 1, "Ext 2")]))
+        res = self.mgr.reconcile_and_fill(acc, max_publish=1)
+        self.assertEqual(res["blocked_reason"], "slots_full")
+        self.assertEqual(res["funpay_total_lots"], 2)
+        st = self.mgr.get_state_for_miniapp()
+        self.assertEqual(st["sync"]["funpay_total_lots"], 2)
+        self.assertEqual(st["sync"]["last_autolist_status"], "slots_full")
+
 
 if __name__ == "__main__":
     unittest.main()
