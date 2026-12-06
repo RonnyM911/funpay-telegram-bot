@@ -3055,28 +3055,131 @@
     }
   }
 
+  function renderReviewsBox(box, p) {
+    if (!box || !p) return;
+    box.innerHTML = (p.reviews || []).map((r) => `
+      <div class="card" ${r.order_id ? `data-roid="${esc(r.order_id)}" style="cursor:pointer"` : ""}>
+        <div style="display:flex;justify-content:space-between">
+          <b>${esc(r.author || "Покупатель")}</b>
+          <span style="color:#f5c542">${"★".repeat(r.stars)}${"☆".repeat(5 - r.stars)}</span>
+        </div>
+        <div class="small muted">${r.order_id ? `#${esc(r.order_id)} • ` : ""}${esc(r.date)} • ${esc(r.detail)}</div>
+        <div style="margin-top:6px">${esc(r.text || "(без текста)")}</div>
+        ${r.reply ? `<div class="cred-box small"><b>Твой ответ:</b> ${esc(r.reply)}</div>` : ""}
+      </div>`).join("") || `<div class="center-msg">Отзывов нет</div>`;
+    box.querySelectorAll("[data-roid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.roid); });
+  }
+
   async function drawReviews(force, silent = false) {
     const box = $("more-body");
     if (!box) return;
-    try {
-      const p = silent
-        ? await api("/api/profile?refresh=0", { timeout: 30000 })
-        : (state.profile && !force ? state.profile : await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: 60000 }));
-      state.profile = p;
-      box.innerHTML = (p.reviews || []).map((r) => `
-        <div class="card" ${r.order_id ? `data-roid="${esc(r.order_id)}" style="cursor:pointer"` : ""}>
-          <div style="display:flex;justify-content:space-between">
-            <b>${esc(r.author || "Покупатель")}</b>
-            <span style="color:#f5c542">${"★".repeat(r.stars)}${"☆".repeat(5 - r.stars)}</span>
-          </div>
-          <div class="small muted">${r.order_id ? `#${esc(r.order_id)} • ` : ""}${esc(r.date)} • ${esc(r.detail)}</div>
-          <div style="margin-top:6px">${esc(r.text || "(без текста)")}</div>
-          ${r.reply ? `<div class="cred-box small"><b>Твой ответ:</b> ${esc(r.reply)}</div>` : ""}
-        </div>`).join("") || `<div class="center-msg">Отзывов нет</div>`;
-      box.querySelectorAll("[data-roid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.roid); });
-    } catch (e) {
-      if (!silent) redrawStable(box, `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    const cached = !force ? (state.profile || getCached("profile")) : null;
+    if (cached && !silent) {
+      state.profile = cached;
+      renderReviewsBox(box, cached);
     }
+    try {
+      const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 30000 : 60000 });
+      state.profile = p;
+      setCached("profile", p);
+      if (state.tab === "more" && state.moreSub === "reviews" && !state.subView) {
+        renderReviewsBox($("more-body"), p);
+      }
+    } catch (e) {
+      if (!silent && !cached) redrawStable(box, `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    }
+  }
+
+  function renderBotCtrlBox(box, st, logs, keepLogTop) {
+    if (!box || !st) return;
+    const upMin = Math.floor((st.uptime_sec || 0) / 60);
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-title">🤖 Управление ботом</div>
+        <div class="card-row"><span class="muted">Аптайм</span><b>${Math.floor(upMin / 60)} ч ${upMin % 60} м</b></div>
+        ${st.ram_mb ? `<div class="card-row"><span class="muted">Память (Kerit)</span><b>${st.ram_mb} / 256 МБ</b></div>` : ""}
+        <div class="switch-row">
+          <span><b>AI-автоответчик</b></span>
+          <input id="sw-ai" type="checkbox" ${st.ai_enabled ? "checked" : ""} />
+        </div>
+        <div class="switch-row">
+          <span><b>Автоудаление пустых лотов</b></span>
+          <input id="sw-purge" type="checkbox" ${st.purge_enabled ? "checked" : ""} />
+        </div>
+        <div class="row-actions">
+          <button class="chip-btn" id="btn-purge-now">🧹 Удалить пустые сейчас</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">🧪 Тест ответа ИИ</div>
+        <div class="field"><input id="ai-test-in" type="text" placeholder="Фраза покупателя (напр: я купил где пароль)" /></div>
+        <div class="switch-row" style="padding:2px 0 8px"><span class="small muted">Симулировать наличие заказа</span><input id="ai-test-ord" type="checkbox" /></div>
+        <button class="btn secondary" id="btn-ai-test">Проверить ответ</button>
+        <div id="ai-test-out" class="small" style="margin-top:8px"></div>
+      </div>
+
+      ${(st.ai_chats || []).length ? `
+        <div class="card">
+          <div class="card-title">Активные паузы / эскалации AI</div>
+          ${st.ai_chats.map((c) => `
+            <div class="card-row">
+              <div><b>${esc(c.name)}</b><div class="small muted">${c.escalated ? "🆘 эскалация " : ""}${c.paused_sec ? `пауза ${Math.ceil(c.paused_sec / 60)}м ` : ""}${c.muted_sec ? `мут ${Math.ceil(c.muted_sec / 60)}м` : ""}</div></div>
+              <button class="chip-btn" data-reset-ai="${c.chat_id}">Сбросить</button>
+            </div>`).join("")}
+        </div>` : ""}
+
+      ${(st.bans || []).length ? `
+        <div class="card">
+          <div class="card-title">🚫 Бан-лист (${st.bans.length})</div>
+          ${st.bans.map((b) => `
+            <div class="card-row"><span>${esc(b.name)}</span><button class="chip-btn" data-unban="${b.chat_id}">Разбанить</button></div>`).join("")}
+        </div>` : ""}
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <div class="card-title" style="margin:0">📜 Логи (bot.log)</div>
+          <button class="chip-btn" id="btn-log-ref">🔄</button>
+        </div>
+        <div class="log-box" id="log-box">${esc((logs.lines || []).join("\n"))}</div>
+      </div>
+    `;
+    $("log-box").scrollTop = keepLogTop === null ? $("log-box").scrollHeight : keepLogTop;
+    $("sw-ai").onchange = async (e) => {
+      try { await api("/api/bot/ai-toggle", { method: "POST", body: { enabled: e.target.checked } }); haptic("ok"); toast(e.target.checked ? "🤖 AI включён" : "AI выключен"); }
+      catch (err) { toast(`⚠️ ${err.message}`); }
+    };
+    $("sw-purge").onchange = async (e) => {
+      try { await api("/api/bot/purge-toggle", { method: "POST", body: { enabled: e.target.checked } }); haptic("ok"); toast(e.target.checked ? "🧹 Автоочистка вкл" : "Автоочистка выкл"); }
+      catch (err) { toast(`⚠️ ${err.message}`); }
+    };
+    $("btn-purge-now").onclick = async () => {
+      toast("⏳ Проверяю пустые лоты...");
+      try { const r = await api("/api/bot/purge-empty", { method: "POST" }); haptic("ok"); toast(`🧹 Удалено: ${(r.result || []).length}`); }
+      catch (err) { toast(`⚠️ ${err.message}`); }
+    };
+    $("btn-ai-test").onclick = async () => {
+      const q = $("ai-test-in").value.trim();
+      if (!q) return;
+      $("ai-test-out").textContent = "⏳ Генерирую...";
+      try {
+        const r = await api("/api/bot/ai-test", { method: "POST", body: { text: q, has_order: $("ai-test-ord").checked } });
+        $("ai-test-out").innerHTML = `<div class="cred-box"><div class="small muted">${esc(r.source)} (${esc(r.reason)})${r.escalated ? " • 🆘 зовёт продавца" : ""}</div><div style="margin-top:4px">${esc(r.reply)}</div></div>`;
+      } catch (err) { $("ai-test-out").textContent = `⚠️ ${err.message}`; }
+    };
+    box.querySelectorAll("[data-reset-ai]").forEach((b) => {
+      b.onclick = async () => {
+        await api(`/api/chats/${b.dataset.resetAi}/ai`, { method: "POST", body: { action: "reset" } });
+        toast("✅ Сброшено"); drawBotControl();
+      };
+    });
+    box.querySelectorAll("[data-unban]").forEach((b) => {
+      b.onclick = async () => {
+        await api(`/api/chats/${b.dataset.unban}/ban`, { method: "POST", body: { banned: false } });
+        toast("✅ Разбанен"); drawBotControl();
+      };
+    });
+    $("btn-log-ref").onclick = () => drawBotControl();
   }
 
   async function drawBotControl(silent = false) {
@@ -3087,101 +3190,21 @@
     const keepLogTop = silent && prevLog && prevLog.scrollTop + prevLog.clientHeight < prevLog.scrollHeight - 40
       ? prevLog.scrollTop
       : null;
+    const cached = !silent ? getCached("bot_ctrl") : null;
+    if (cached && cached.st && !silent) {
+      renderBotCtrlBox(box, cached.st, cached.logs || { lines: [] }, keepLogTop);
+    }
     try {
       const [st, logs] = await Promise.all([
         api("/api/bot/status", { timeout: silent ? 15000 : 45000 }),
         api("/api/bot/logs?lines=100", { timeout: silent ? 15000 : 45000 }).catch((logErr) => ({ lines: [`⚠️ Не удалось загрузить логи: ${logErr.message}`] })),
       ]);
-      const upMin = Math.floor((st.uptime_sec || 0) / 60);
-      box.innerHTML = `
-        <div class="card">
-          <div class="card-title">🤖 Управление ботом</div>
-          <div class="card-row"><span class="muted">Аптайм</span><b>${Math.floor(upMin / 60)} ч ${upMin % 60} м</b></div>
-          ${st.ram_mb ? `<div class="card-row"><span class="muted">Память (Kerit)</span><b>${st.ram_mb} / 256 МБ</b></div>` : ""}
-          <div class="switch-row">
-            <span><b>AI-автоответчик</b></span>
-            <input id="sw-ai" type="checkbox" ${st.ai_enabled ? "checked" : ""} />
-          </div>
-          <div class="switch-row">
-            <span><b>Автоудаление пустых лотов</b></span>
-            <input id="sw-purge" type="checkbox" ${st.purge_enabled ? "checked" : ""} />
-          </div>
-          <div class="row-actions">
-            <button class="chip-btn" id="btn-purge-now">🧹 Удалить пустые сейчас</button>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-title">🧪 Тест ответа ИИ</div>
-          <div class="field"><input id="ai-test-in" type="text" placeholder="Фраза покупателя (напр: я купил где пароль)" /></div>
-          <div class="switch-row" style="padding:2px 0 8px"><span class="small muted">Симулировать наличие заказа</span><input id="ai-test-ord" type="checkbox" /></div>
-          <button class="btn secondary" id="btn-ai-test">Проверить ответ</button>
-          <div id="ai-test-out" class="small" style="margin-top:8px"></div>
-        </div>
-
-        ${(st.ai_chats || []).length ? `
-          <div class="card">
-            <div class="card-title">Активные паузы / эскалации AI</div>
-            ${st.ai_chats.map((c) => `
-              <div class="card-row">
-                <div><b>${esc(c.name)}</b><div class="small muted">${c.escalated ? "🆘 эскалация " : ""}${c.paused_sec ? `пауза ${Math.ceil(c.paused_sec / 60)}м ` : ""}${c.muted_sec ? `мут ${Math.ceil(c.muted_sec / 60)}м` : ""}</div></div>
-                <button class="chip-btn" data-reset-ai="${c.chat_id}">Сбросить</button>
-              </div>`).join("")}
-          </div>` : ""}
-
-        ${(st.bans || []).length ? `
-          <div class="card">
-            <div class="card-title">🚫 Бан-лист (${st.bans.length})</div>
-            ${st.bans.map((b) => `
-              <div class="card-row"><span>${esc(b.name)}</span><button class="chip-btn" data-unban="${b.chat_id}">Разбанить</button></div>`).join("")}
-          </div>` : ""}
-
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-            <div class="card-title" style="margin:0">📜 Логи (bot.log)</div>
-            <button class="chip-btn" id="btn-log-ref">🔄</button>
-          </div>
-          <div class="log-box" id="log-box">${esc((logs.lines || []).join("\n"))}</div>
-        </div>
-      `;
-      $("log-box").scrollTop = keepLogTop === null ? $("log-box").scrollHeight : keepLogTop;
-      $("sw-ai").onchange = async (e) => {
-        try { await api("/api/bot/ai-toggle", { method: "POST", body: { enabled: e.target.checked } }); haptic("ok"); toast(e.target.checked ? "🤖 AI включён" : "AI выключен"); }
-        catch (err) { toast(`⚠️ ${err.message}`); }
-      };
-      $("sw-purge").onchange = async (e) => {
-        try { await api("/api/bot/purge-toggle", { method: "POST", body: { enabled: e.target.checked } }); haptic("ok"); toast(e.target.checked ? "🧹 Автоочистка вкл" : "Автоочистка выкл"); }
-        catch (err) { toast(`⚠️ ${err.message}`); }
-      };
-      $("btn-purge-now").onclick = async () => {
-        toast("⏳ Проверяю пустые лоты...");
-        try { const r = await api("/api/bot/purge-empty", { method: "POST" }); haptic("ok"); toast(`🧹 Удалено: ${(r.result || []).length}`); }
-        catch (err) { toast(`⚠️ ${err.message}`); }
-      };
-      $("btn-ai-test").onclick = async () => {
-        const q = $("ai-test-in").value.trim();
-        if (!q) return;
-        $("ai-test-out").textContent = "⏳ Генерирую...";
-        try {
-          const r = await api("/api/bot/ai-test", { method: "POST", body: { text: q, has_order: $("ai-test-ord").checked } });
-          $("ai-test-out").innerHTML = `<div class="cred-box"><div class="small muted">${esc(r.source)} (${esc(r.reason)})${r.escalated ? " • 🆘 зовёт продавца" : ""}</div><div style="margin-top:4px">${esc(r.reply)}</div></div>`;
-        } catch (err) { $("ai-test-out").textContent = `⚠️ ${err.message}`; }
-      };
-      box.querySelectorAll("[data-reset-ai]").forEach((b) => {
-        b.onclick = async () => {
-          await api(`/api/chats/${b.dataset.resetAi}/ai`, { method: "POST", body: { action: "reset" } });
-          toast("✅ Сброшено"); drawBotControl();
-        };
-      });
-      box.querySelectorAll("[data-unban]").forEach((b) => {
-        b.onclick = async () => {
-          await api(`/api/chats/${b.dataset.unban}/ban`, { method: "POST", body: { banned: false } });
-          toast("✅ Разбанен"); drawBotControl();
-        };
-      });
-      $("btn-log-ref").onclick = () => drawBotControl();
+      setCached("bot_ctrl", { st, logs });
+      if (state.tab === "more" && state.moreSub === "bot" && !state.subView) {
+        renderBotCtrlBox($("more-body"), st, logs, keepLogTop);
+      }
     } catch (e) {
-      if (!silent) redrawStable(box, `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+      if (!silent && !cached) redrawStable(box, `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
     }
   }
 
