@@ -34,6 +34,12 @@ BLACK_RUSSIA_NODE_ID = 1442
 BLACK_RUSSIA_GAME_ID = 126
 DEFAULT_BASE_PRICE = 30
 DEFAULT_TARGET_SLOTS = 20
+DEFAULT_WEALTH_TIERS: list[dict[str, int]] = [
+    {"min_k": 0, "price": 19},
+    {"min_k": 100, "price": 21},
+    {"min_k": 350, "price": 22},
+    {"min_k": 550, "price": 24},
+]
 
 DEFAULT_LOT_TEMPLATE = """🔑 ДАННЫЕ АККАУНТА / ACCOUNT DATA
 👤 Ник: {login} | 🔑 Пароль: {password} | 🌐 Сервер: {server}
@@ -802,6 +808,12 @@ class BlruAutoListManager:
                 "lot_template": "",
                 "allowed_levels": [],
                 "level_prices": {},
+                "wealth_pricing": {
+                    "enabled": False,
+                    "metric": "total",
+                    "levels": [3],
+                    "tiers": [dict(t) for t in DEFAULT_WEALTH_TIERS],
+                },
                 "queue_order": "fifo",
                 "min_balance_k": 0,
             },
@@ -839,6 +851,7 @@ class BlruAutoListManager:
         settings["min_interval_sec"] = max(2.0, min(120.0, float(settings.get("min_interval_sec") or 6.0)))
         settings["allowed_levels"] = self._normalize_allowed_levels(settings.get("allowed_levels"))
         settings["level_prices"] = self._normalize_level_prices(settings.get("level_prices"))
+        settings["wealth_pricing"] = self._normalize_wealth_pricing(settings.get("wealth_pricing"))
         qo = str(settings.get("queue_order") or "fifo").strip().lower()
         settings["queue_order"] = qo if qo in ("fifo", "newest", "level_desc", "level_asc", "balance_desc") else "fifo"
         try:
@@ -951,11 +964,61 @@ class BlruAutoListManager:
                 continue
         return dict(sorted(out.items(), key=lambda x: int(x[0])))
 
+    @classmethod
+    def _normalize_wealth_pricing(cls, raw: Any) -> dict[str, Any]:
+        """Нормализует правила ценообразования от капитала (баланс / баланс+имущество)."""
+        if not isinstance(raw, dict):
+            return {
+                "enabled": False,
+                "metric": "total",
+                "levels": [3],
+                "tiers": [dict(t) for t in DEFAULT_WEALTH_TIERS],
+            }
+        enabled = bool(raw.get("enabled", False))
+        metric = str(raw.get("metric") or "total").strip().lower()
+        if metric not in ("total", "balance"):
+            metric = "total"
+        if "levels" in raw:
+            levels = cls._normalize_allowed_levels(raw.get("levels"))
+        else:
+            levels = [3]
+
+        tiers_map: dict[int, int] = {}
+        raw_tiers = raw.get("tiers")
+        if isinstance(raw_tiers, list):
+            for item in raw_tiers:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    min_k = int(round(float(str(item.get("min_k") if item.get("min_k") is not None else 0).replace(",", "."))))
+                    pr = int(round(float(str(item.get("price") or 0).replace(",", "."))))
+                except (TypeError, ValueError):
+                    continue
+                if min_k < 0 or min_k > 999999 or pr < 1 or pr > 99999:
+                    continue
+                tiers_map[min_k] = pr
+        tiers = [{"min_k": k, "price": v} for k, v in sorted(tiers_map.items(), key=lambda x: x[0])]
+        if not tiers:
+            tiers = [dict(t) for t in DEFAULT_WEALTH_TIERS]
+        return {
+            "enabled": enabled,
+            "metric": metric,
+            "levels": levels,
+            "tiers": tiers,
+        }
+
     def get_settings(self) -> dict[str, Any]:
         with self._lock:
             s = dict(self._data["settings"])
             s["allowed_levels"] = list(s.get("allowed_levels") or [])
             s["level_prices"] = dict(s.get("level_prices") or {})
+            wp = s.get("wealth_pricing") or {}
+            s["wealth_pricing"] = {
+                "enabled": bool(wp.get("enabled", False)),
+                "metric": str(wp.get("metric") or "total"),
+                "levels": list(wp.get("levels") or []),
+                "tiers": [dict(t) for t in (wp.get("tiers") or DEFAULT_WEALTH_TIERS)],
+            }
             return s
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -992,6 +1055,16 @@ class BlruAutoListManager:
                     )
                 else:
                     self._push_event_locked("Цены по уровням сброшены на базовую")
+            if "wealth_pricing" in patch:
+                wp = self._normalize_wealth_pricing(patch.get("wealth_pricing"))
+                s["wealth_pricing"] = wp
+                if wp["enabled"]:
+                    metric_txt = "баланс" if wp["metric"] == "balance" else "капитал"
+                    lvls_txt = ", ".join(f"{x} LVL" for x in wp["levels"]) if wp["levels"] else "все LVL"
+                    tiers_txt = ", ".join(f"{t['min_k']}К+={t['price']}₽" for t in wp["tiers"])
+                    self._push_event_locked(f"Умная цена ({metric_txt}, {lvls_txt}): {tiers_txt}")
+                else:
+                    self._push_event_locked("Умная цена от капитала выключена")
             if "queue_order" in patch and patch["queue_order"] is not None:
                 qo = str(patch["queue_order"]).strip().lower()
                 if qo not in ("fifo", "newest", "level_desc", "level_asc", "balance_desc"):
@@ -1035,6 +1108,15 @@ class BlruAutoListManager:
             return False
         return True
 
+    @staticmethod
+    def _account_wealth_k(rec: dict[str, Any], metric: str = "total") -> int:
+        """Возвращает баланс или суммарный капитал (баланс + имущество) в тыс. ₽."""
+        bal = _parse_balance(rec.get("balance"))
+        if metric == "balance":
+            return max(0, bal // 1000)
+        prop_total, _ = _property_total_and_items(rec.get("property"))
+        return max(0, (bal + prop_total) // 1000)
+
     def _effective_price_and_source_locked(self, rec: dict[str, Any]) -> tuple[int, str]:
         ov = rec.get("price_override")
         if ov is not None:
@@ -1044,13 +1126,24 @@ class BlruAutoListManager:
                     return v, "custom"
             except (TypeError, ValueError):
                 pass
-        lp = self._data["settings"].get("level_prices") or {}
         try:
-            lvl_key = str(int(rec.get("level") or 0))
-            if lvl_key in lp and int(lp[lvl_key]) > 0:
-                return int(lp[lvl_key]), "level"
+            lvl_num = int(rec.get("level") or 0)
         except (TypeError, ValueError):
-            pass
+            lvl_num = 0
+        wp = self._data["settings"].get("wealth_pricing") or {}
+        if wp.get("enabled") and wp.get("tiers"):
+            wp_levels = wp.get("levels") or []
+            if not wp_levels or lvl_num in wp_levels:
+                w_k = self._account_wealth_k(rec, str(wp.get("metric") or "total"))
+                for tier in reversed(wp["tiers"]):
+                    if w_k >= int(tier.get("min_k") or 0):
+                        pr = int(tier.get("price") or 0)
+                        if pr > 0:
+                            return pr, "wealth"
+        lp = self._data["settings"].get("level_prices") or {}
+        lvl_key = str(lvl_num)
+        if lvl_key in lp and int(lp[lvl_key]) > 0:
+            return int(lp[lvl_key]), "level"
         return int(self._data["settings"].get("base_price") or DEFAULT_BASE_PRICE), "base"
 
     def _effective_price_locked(self, rec: dict[str, Any]) -> int:
@@ -1293,6 +1386,7 @@ class BlruAutoListManager:
         with self._lock:
             order_rank = {"ready": 0, "error": 1, "on_sale": 2, "paused": 3, "sold": 4, "refunded": 5}
             rows = []
+            wp_metric = str((self._data["settings"].get("wealth_pricing") or {}).get("metric") or "total")
             for rec in self._data["accounts"].values():
                 stats = extract_account_stats(rec)
                 eff_p, p_src = self._effective_price_and_source_locked(rec)
@@ -1305,6 +1399,9 @@ class BlruAutoListManager:
                     "money_str": stats["money"],
                     "property": rec.get("property") or "NONE",
                     "property_str": stats["property"],
+                    "property_num": int(stats["property_num"] or 0),
+                    "wealth_k": self._account_wealth_k(rec, wp_metric),
+                    "total_wealth_k": self._account_wealth_k(rec, "total"),
                     "loot": rec.get("loot") or "NONE",
                     "bonuses": stats["bonuses"],
                     "status": rec.get("status") or "ready",
@@ -1420,6 +1517,7 @@ class BlruAutoListManager:
             s = self._data["settings"]
             stats = extract_account_stats(rec)
             eff_p, p_src = self._effective_price_and_source_locked(rec)
+            wp_metric = str((s.get("wealth_pricing") or {}).get("metric") or "total")
             tpl = (s.get("lot_template") or "").strip() or None
             preview = build_lot_texts(rec, tpl)
             offer_id = str(rec.get("offer_id") or "")
@@ -1434,6 +1532,9 @@ class BlruAutoListManager:
                 "money_str": stats["money"],
                 "property": rec.get("property") or "NONE",
                 "property_str": stats["property"],
+                "property_num": int(stats["property_num"] or 0),
+                "wealth_k": self._account_wealth_k(rec, wp_metric),
+                "total_wealth_k": self._account_wealth_k(rec, "total"),
                 "loot": rec.get("loot") or "NONE",
                 "bonuses": stats["bonuses"],
                 "status": rec.get("status") or "ready",

@@ -646,6 +646,69 @@ class BlruAutoListTests(unittest.TestCase):
         self.assertEqual(st2["counts"]["eligible_ready"], 1)
         self.assertEqual(st2["accounts"][0]["status"], "ready")
 
+    def test_wealth_pricing_total_and_balance_modes(self):
+        self.mgr.upsert_accounts_from_pc([
+            {"nickname": "Poor_Guy", "password": "P1", "server": "PLATINUM", "level": 3, "balance": 200, "property": "NONE", "loot": "VIP"},
+            {"nickname": "Mid_Guy", "password": "P2", "server": "PLATINUM", "level": 3, "balance": 55000, "property": "150000 (ВАЗ 2110)", "loot": "VIP"},
+            {"nickname": "Good_Guy", "password": "P3", "server": "PLATINUM", "level": 3, "balance": 200, "property": "355000 (ВАЗ 2115)", "loot": "VIP"},
+            {"nickname": "Rich_Guy", "password": "P4", "server": "PLATINUM", "level": 3, "balance": 200000, "property": "400000 (Golf GTI)", "loot": "VIP"},
+            {"nickname": "Four_Lvl", "password": "P5", "server": "YELLOW", "level": 4, "balance": 25000, "property": "NONE", "loot": "VIP"},
+        ])
+        self.mgr.update_settings({
+            "base_price": 21,
+            "level_prices": {"3": 21, "4": 32},
+            "wealth_pricing": {
+                "enabled": True,
+                "metric": "total",
+                "levels": [3],
+                "tiers": [
+                    {"min_k": 0, "price": 19},
+                    {"min_k": 100, "price": 21},
+                    {"min_k": 350, "price": 22},
+                    {"min_k": 550, "price": 24},
+                ],
+            },
+        })
+        st = self.mgr.get_state_for_miniapp()
+        by_n = {a["nickname"]: a for a in st["accounts"]}
+        self.assertEqual((by_n["Poor_Guy"]["effective_price"], by_n["Poor_Guy"]["price_source"], by_n["Poor_Guy"]["wealth_k"]), (19, "wealth", 0))
+        self.assertEqual((by_n["Mid_Guy"]["effective_price"], by_n["Mid_Guy"]["price_source"], by_n["Mid_Guy"]["wealth_k"]), (21, "wealth", 205))
+        self.assertEqual((by_n["Good_Guy"]["effective_price"], by_n["Good_Guy"]["price_source"], by_n["Good_Guy"]["wealth_k"]), (22, "wealth", 355))
+        self.assertEqual((by_n["Rich_Guy"]["effective_price"], by_n["Rich_Guy"]["price_source"], by_n["Rich_Guy"]["wealth_k"]), (24, "wealth", 600))
+        self.assertEqual((by_n["Four_Lvl"]["effective_price"], by_n["Four_Lvl"]["price_source"]), (32, "level"))
+
+        # Индивидуальная цена важнее правила капитала
+        self.mgr.set_account_price(by_n["Rich_Guy"]["fp_key"], 29)
+        by_n_ov = {a["nickname"]: a for a in self.mgr.get_state_for_miniapp()["accounts"]}
+        self.assertEqual((by_n_ov["Rich_Guy"]["effective_price"], by_n_ov["Rich_Guy"]["price_source"]), (29, "custom"))
+
+        # Переключение в режим «только баланс» игнорирует имущество
+        self.mgr.set_account_price(by_n["Rich_Guy"]["fp_key"], None)
+        self.mgr.update_settings({
+            "wealth_pricing": {
+                "enabled": True,
+                "metric": "balance",
+                "levels": [3],
+                "tiers": [{"min_k": 0, "price": 19}, {"min_k": 100, "price": 22}],
+            }
+        })
+        by_n_bal = {a["nickname"]: a for a in self.mgr.get_state_for_miniapp()["accounts"]}
+        self.assertEqual((by_n_bal["Good_Guy"]["effective_price"], by_n_bal["Good_Guy"]["wealth_k"]), (19, 0))
+        self.assertEqual((by_n_bal["Rich_Guy"]["effective_price"], by_n_bal["Rich_Guy"]["wealth_k"]), (22, 200))
+
+        # Если ни один порог не подошёл (min_k начинается с 500), падает обратно на level_prices
+        self.mgr.update_settings({
+            "wealth_pricing": {
+                "enabled": True,
+                "metric": "total",
+                "levels": [3],
+                "tiers": [{"min_k": 500, "price": 25}],
+            }
+        })
+        by_n_fb = {a["nickname"]: a for a in self.mgr.get_state_for_miniapp()["accounts"]}
+        self.assertEqual((by_n_fb["Poor_Guy"]["effective_price"], by_n_fb["Poor_Guy"]["price_source"]), (21, "level"))
+        self.assertEqual((by_n_fb["Rich_Guy"]["effective_price"], by_n_fb["Rich_Guy"]["price_source"]), (25, "wealth"))
+
 
 if __name__ == "__main__":
     unittest.main()

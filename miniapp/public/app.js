@@ -2084,14 +2084,25 @@
     return Number(lv) === 0 ? "LVL ?" : `${lv} LVL`;
   }
 
+  const DEFAULT_WEALTH_TIERS = [
+    { min_k: 0, price: 19 },
+    { min_k: 100, price: 21 },
+    { min_k: 350, price: 22 },
+    { min_k: 550, price: 24 },
+  ];
+
   // Значения полей настроек 24/7 на момент отрисовки: если отличаются — пользователь
   // прямо сейчас их правит, и живое обновление не должно перерисовывать форму у него под руками
-  const BLRU_CFG_FIELDS = "#blru-enabled, #blru-base-price, #blru-max-slots, [data-lp], #blru-order, #blru-min-bal, #blru-interval, #blru-tpl";
+  const BLRU_CFG_FIELDS = "#blru-enabled, #blru-base-price, #blru-max-slots, [data-lp], #blru-wp-enabled, #blru-wp-metric, [data-wp-min], [data-wp-price], #blru-order, #blru-min-bal, #blru-interval, #blru-tpl";
 
   function blruFormSignature() {
-    return Array.from(view.querySelectorAll(BLRU_CFG_FIELDS))
+    const fieldSig = Array.from(view.querySelectorAll(BLRU_CFG_FIELDS))
       .map((el) => (el.type === "checkbox" ? (el.checked ? "1" : "0") : String(el.value || "")))
       .join("\u0001");
+    const wpLvls = Array.from(view.querySelectorAll("[data-wplvl].active"))
+      .map((el) => el.dataset.wplvl)
+      .join(",");
+    return `${fieldSig}\u0002${wpLvls}`;
   }
 
   function blruLiveGuard() {
@@ -2152,6 +2163,11 @@
     const lvlCounts = cnt.level_counts || {};
     const allowedLvls = Array.isArray(st.allowed_levels) ? st.allowed_levels.map(Number) : [];
     const lvlPrices = st.level_prices || {};
+    const wp = st.wealth_pricing || {};
+    const wpEnabled = Boolean(wp.enabled);
+    const wpMetric = wp.metric === "balance" ? "balance" : "total";
+    const wpLevels = Array.isArray(wp.levels) ? wp.levels.map(Number) : [3];
+    const wpTiers = (Array.isArray(wp.tiers) && wp.tiers.length) ? wp.tiers : DEFAULT_WEALTH_TIERS;
     const allLevelsSet = new Set([2, 3, 4, 5, 6]);
     Object.keys(lvlCounts).forEach((k) => { const n = Number(k); if (n > 0) allLevelsSet.add(n); });
     Object.keys(lvlPrices).forEach((k) => { const n = Number(k); if (n > 0) allLevelsSet.add(n); });
@@ -2236,6 +2252,40 @@
                 <input type="number" inputmode="numeric" min="0" max="99999" data-lp="${lv}" value="${esc(lvlPrices[String(lv)] || "")}" placeholder="${esc(st.base_price || 30)}" />
               </div>
             `).join("")}
+          </div>
+        </div>
+
+        <div class="wp-box ${wpEnabled ? "active" : ""}" id="blru-wp-box">
+          <div class="switch-row" style="padding:0">
+            <div>
+              <b>💎 Умная цена от валюты и имущки</b>
+              <div class="small muted">Дешёвые уходят быстрее (19 ₽), с норм лутом дороже (21–24 ₽)</div>
+            </div>
+            <input id="blru-wp-enabled" type="checkbox" ${wpEnabled ? "checked" : ""} />
+          </div>
+          <div id="blru-wp-body" class="${wpEnabled ? "" : "hidden"}" style="margin-top:8px">
+            <div class="field" style="margin-bottom:8px">
+              <label>По чему считать ценность</label>
+              <select id="blru-wp-metric">
+                <option value="total" ${wpMetric === "total" ? "selected" : ""}>Баланс + Имущество (рекомендуется)</option>
+                <option value="balance" ${wpMetric === "balance" ? "selected" : ""}>Только валюта на балансе</option>
+              </select>
+            </div>
+            <div style="margin-bottom:8px">
+              <div class="small muted" style="font-weight:600;margin-bottom:4px">Для каких уровней (пусто = все):</div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px">
+                ${allLevels.filter((lv) => lv > 0).slice(0, 5).map((lv) => `
+                  <button type="button" class="lvl-chip ${wpLevels.includes(lv) ? "active" : ""}" data-wplvl="${lv}">${lv} LVL</button>
+                `).join("")}
+              </div>
+            </div>
+            <div class="small muted" style="font-weight:600">Пороги «От (тыс. ₽) → Цена (₽)»:</div>
+            <div id="blru-wp-rows" class="wp-rows"></div>
+            <div class="row-actions" style="margin-top:8px">
+              <button type="button" class="chip-btn" id="blru-wp-add">➕ Ступень</button>
+              <button type="button" class="chip-btn" id="blru-wp-preset">↺ Пресет (19 / 21 / 22 / 24 ₽)</button>
+            </div>
+            <div id="blru-wp-preview" class="wp-preview muted"></div>
           </div>
         </div>
 
@@ -2352,6 +2402,113 @@
         toast(`⚠️ ${err.message}`);
       }
     };
+    const readWpPayload = () => {
+      const enabled = Boolean($("blru-wp-enabled")?.checked);
+      const metric = $("blru-wp-metric")?.value === "balance" ? "balance" : "total";
+      const levels = Array.from(view.querySelectorAll("[data-wplvl].active"))
+        .map((el) => Number(el.dataset.wplvl))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .sort((a, b) => a - b);
+      const tiers = [];
+      view.querySelectorAll("#blru-wp-rows .wp-row").forEach((row) => {
+        const minEl = row.querySelector("[data-wp-min]");
+        const prEl = row.querySelector("[data-wp-price]");
+        const minK = Math.max(0, Math.round(Number(minEl?.value || 0)));
+        const price = Math.round(Number(prEl?.value || 0));
+        if (price >= 1 && price <= 99999) tiers.push({ min_k: minK, price });
+      });
+      tiers.sort((a, b) => a.min_k - b.min_k);
+      return { enabled, metric, levels, tiers: tiers.length ? tiers : DEFAULT_WEALTH_TIERS.map((t) => ({ ...t })) };
+    };
+
+    const updateWpPreview = () => {
+      const box = $("blru-wp-preview");
+      if (!box) return;
+      const cfg = readWpPayload();
+      const sorted = [...cfg.tiers].sort((a, b) => a.min_k - b.min_k);
+      const pool = (data.accounts || []).filter((a) => {
+        if (!["ready", "on_sale"].includes(a.status)) return false;
+        if (cfg.levels.length && !cfg.levels.includes(Number(a.level || 0))) return false;
+        return true;
+      });
+      if (!pool.length) {
+        box.textContent = "В очереди и на продаже пока нет подходящих аккаунтов для превью.";
+        return;
+      }
+      const countsByPrice = new Map();
+      let fellThrough = 0;
+      for (const a of pool) {
+        const cashK = Math.max(0, Math.floor(Number(a.balance || 0) / 1000));
+        const valK = cfg.metric === "balance" ? cashK : Math.max(0, Number(a.total_wealth_k ?? (cashK + Math.floor(Number(a.property_num || 0) / 1000))));
+        let matched = null;
+        for (let i = sorted.length - 1; i >= 0; i--) {
+          if (valK >= sorted[i].min_k) { matched = sorted[i].price; break; }
+        }
+        if (matched != null) countsByPrice.set(matched, (countsByPrice.get(matched) || 0) + 1);
+        else fellThrough++;
+      }
+      const parts = Array.from(countsByPrice.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([p, n]) => `<b>${p} ₽</b> (${n})`);
+      if (fellThrough > 0) parts.push(`обычная (${fellThrough})`);
+      const scopeTxt = cfg.levels.length ? cfg.levels.map(blruLvlLabel).join(", ") : "все LVL";
+      box.innerHTML = `Сейчас в работе (${esc(scopeTxt)}, <b>${pool.length}</b> шт): ${parts.join(" · ")}`;
+    };
+
+    const drawWpRows = (tiersList) => {
+      const box = $("blru-wp-rows");
+      if (!box) return;
+      box.innerHTML = (tiersList || []).map((t) => `
+        <div class="wp-row">
+          <span class="wp-row-lbl">От</span>
+          <input type="number" inputmode="numeric" min="0" max="999999" data-wp-min value="${esc(t.min_k ?? 0)}" />
+          <span class="wp-row-lbl">К →</span>
+          <input type="number" inputmode="numeric" min="1" max="99999" data-wp-price value="${esc(t.price ?? 21)}" />
+          <span class="wp-row-lbl">₽</span>
+          <button type="button" class="wp-del" title="Удалить ступень">✕</button>
+        </div>
+      `).join("");
+      box.querySelectorAll("input").forEach((inp) => { inp.oninput = updateWpPreview; });
+      box.querySelectorAll(".wp-del").forEach((btn) => {
+        btn.onclick = () => {
+          if (box.querySelectorAll(".wp-row").length <= 1) return toast("Нужна хотя бы 1 ступень");
+          btn.closest(".wp-row")?.remove();
+          updateWpPreview();
+        };
+      });
+      updateWpPreview();
+    };
+
+    drawWpRows(wpTiers);
+    if ($("blru-wp-enabled")) {
+      $("blru-wp-enabled").onchange = (e) => {
+        const on = e.target.checked;
+        $("blru-wp-box")?.classList.toggle("active", on);
+        $("blru-wp-body")?.classList.toggle("hidden", !on);
+        updateWpPreview();
+      };
+    }
+    if ($("blru-wp-metric")) $("blru-wp-metric").onchange = updateWpPreview;
+    view.querySelectorAll("[data-wplvl]").forEach((b) => {
+      b.onclick = () => { b.classList.toggle("active"); updateWpPreview(); };
+    });
+    if ($("blru-wp-add")) {
+      $("blru-wp-add").onclick = () => {
+        const cur = readWpPayload().tiers;
+        const last = cur[cur.length - 1] || { min_k: 0, price: 21 };
+        cur.push({ min_k: last.min_k + 150, price: last.price + 2 });
+        drawWpRows(cur);
+      };
+    }
+    if ($("blru-wp-preset")) {
+      $("blru-wp-preset").onclick = () => {
+        if ($("blru-wp-metric")) $("blru-wp-metric").value = "total";
+        view.querySelectorAll("[data-wplvl]").forEach((b) => b.classList.toggle("active", Number(b.dataset.wplvl) === 3));
+        drawWpRows(DEFAULT_WEALTH_TIERS);
+        toast("↺ Подставлен пресет для 3 LVL (19 / 21 / 22 / 24 ₽)");
+      };
+    }
+
     $("blru-save-cfg").onclick = async () => {
       const bp = Number($("blru-base-price").value || 0);
       const ms = Number($("blru-max-slots").value || 20);
@@ -2365,6 +2522,7 @@
         base_price: bp,
         target_active_slots: ms,
         level_prices: levelPricesPayload,
+        wealth_pricing: readWpPayload(),
         queue_order: $("blru-order") ? $("blru-order").value : st.queue_order,
         min_balance_k: $("blru-min-bal") ? Number($("blru-min-bal").value || 0) : st.min_balance_k,
         min_interval_sec: $("blru-interval") ? Number($("blru-interval").value || 6) : st.min_interval_sec,
@@ -2561,7 +2719,12 @@
     const changed = redrawStable(box, JSON.stringify(list), list.map((a) => {
       const isOffFilter = a.status === "ready" && a.eligible === false;
       const stInfo = isOffFilter ? { label: "Вне фильтра", cls: "pause" } : (map[a.status] || { label: a.status, cls: "" });
-      const pTag = a.price_source === "custom" ? "своя цена" : (a.price_source === "level" ? `цена ${blruLvlLabel(a.level)}` : "");
+      const wpMetric = data.settings?.wealth_pricing?.metric === "balance" ? "по балансу" : "по капиталу";
+      const pTag = a.price_source === "custom"
+        ? "своя цена"
+        : (a.price_source === "wealth"
+          ? `${wpMetric}${a.wealth_k != null ? ` · ${a.wealth_k}К` : ""}`
+          : (a.price_source === "level" ? `цена ${blruLvlLabel(a.level)}` : ""));
       const skippedNote = a.status === "ready" && a.eligible === false
         ? `<div class="small" style="color:var(--warn);margin-top:3px">⏸ Не под фильтр 24/7 (${Number(a.level || 0) === 0 ? "уровень не распознан — включи «LVL ?»" : "уровень или баланс вне фильтра"}). 24/7 его не тронет, выставить можно вручную.</div>`
         : "";
@@ -2672,7 +2835,12 @@
       const stInfo = stLabels[a.status] || { label: a.status, cls: "" };
       const buyerApprox = Math.round(Number(a.effective_price || 0) * getObservedBuyerRatio());
       const pv = a.lot_preview || {};
-      const pTag = a.price_source === "custom" ? "индивидуальная" : (a.price_source === "level" ? `для ${blruLvlLabel(a.level)}` : "базовая");
+      const wpMetric = state.blruState?.settings?.wealth_pricing?.metric === "balance" ? "по балансу" : "по капиталу";
+      const pTag = a.price_source === "custom"
+        ? "индивидуальная"
+        : (a.price_source === "wealth"
+          ? `${wpMetric}${a.wealth_k != null ? ` · ${a.wealth_k}К` : ""}`
+          : (a.price_source === "level" ? `для ${blruLvlLabel(a.level)}` : "базовая"));
       const mh = $("modal-sheet")?.querySelector(".modal-head h3");
       if (mh) mh.textContent = `${a.nickname} • ${a.server}`;
 
@@ -2834,10 +3002,10 @@
     const isOnSale = acc.status === "on_sale" && acc.offer_id;
     const baseP = state.blruState?.settings?.base_price || 30;
     openModal(`💰 Цена • ${acc.nickname}`, `
-      <div class="small muted" style="margin-bottom:8px">${esc(acc.server)} • LVL ${esc(acc.level)} • Баланс ${esc(acc.money_str)}</div>
+      <div class="small muted" style="margin-bottom:8px">${esc(acc.server)} • LVL ${esc(acc.level)} • Баланс ${esc(acc.money_str)}${acc.property_str && acc.property_str !== "0К" ? ` • Имущка ${esc(acc.property_str)}` : ""}</div>
       <div class="field">
-        <label>Индивидуальная цена (₽) — оставь пусто или 0 для базовой (${esc(baseP)} ₽)</label>
-        <input id="blru-acc-p" type="number" min="0" max="99999" value="${esc(acc.price_override || "")}" placeholder="${esc(baseP)}" />
+        <label>Индивидуальная цена (₽) — оставь пусто или 0 для авто-цены (${esc(acc.effective_price || baseP)} ₽)</label>
+        <input id="blru-acc-p" type="number" min="0" max="99999" value="${esc(acc.price_override || "")}" placeholder="${esc(acc.effective_price || baseP)}" />
       </div>
       ${isOnSale ? `
         <div class="switch-row" style="padding:4px 0 10px">
@@ -2846,7 +3014,7 @@
         </div>` : ""}
       <div class="row-actions">
         <button class="btn" id="blru-acc-save" style="flex:1">Сохранить</button>
-        <button class="btn secondary" id="blru-acc-reset" style="width:auto">Сбросить на базовую</button>
+        <button class="btn secondary" id="blru-acc-reset" style="width:auto">Сбросить на авто</button>
       </div>
     `, () => {
       const savePrice = async (val) => {

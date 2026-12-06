@@ -748,6 +748,29 @@ details.adv-box { margin-top: 10px; border-top: 1px solid var(--border); padding
 details.adv-box > summary {
   cursor: pointer; font-size: 13px; font-weight: 600; color: var(--link); list-style: none; user-select: none;
 }
+.wp-box {
+  margin-top: 10px; border: 1px solid var(--border); background: var(--bg-inset);
+  border-radius: 12px; padding: 9px 10px;
+}
+.wp-box.active { border-color: rgba(46, 166, 255, 0.45); }
+.wp-rows { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.wp-row { display: flex; align-items: center; gap: 6px; }
+.wp-row-lbl { font-size: 12px; color: var(--hint); white-space: nowrap; }
+.wp-row input {
+  flex: 1; min-width: 0; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border-strong);
+  background: var(--bg); color: var(--text); font-size: 13px; text-align: right; outline: none;
+}
+.wp-row input:focus { border-color: var(--accent); }
+.wp-del {
+  width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--hint); cursor: pointer; font-size: 13px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.wp-del:hover { color: var(--danger); border-color: var(--danger); }
+.wp-preview {
+  margin-top: 8px; padding: 7px 9px; border-radius: 9px; background: var(--bg);
+  border: 1px solid var(--border); font-size: 12px; line-height: 1.4;
+}
 
 @media (min-width: 820px) {
   #app { max-width: 860px; margin: 0 auto; border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
