@@ -120,9 +120,11 @@ DEFAULT_FUNPAY_SERVERS: dict[str, str] = {
     "10978": "№85 Izhevsk", "11048": "№86 Surgut", "11057": "№87 Podolsk", "11142": "№88 Magadan",
     "11289": "№89 Cherepovets", "12305": "№90 Norilsk", "12556": "№91 Astana", "13096": "№92 Tashkent",
     "12641": "№× Rio",
+    "13244": "№93 Minsk",
 }
 
 _SERVER_ALIASES: dict[str, str] = {
+    "минск": "minsk",
     "stpetersburg": "spb", "saintpetersburg": "spb", "санктпетербург": "spb", "питер": "spb", "спб": "spb",
     "ekaterinburg": "ekb", "yekaterinburg": "ekb", "екатеринбург": "ekb", "екб": "ekb",
     "nnov": "nnovgorod", "nizhnynovgorod": "nnovgorod", "нижнийновгород": "nnovgorod", "нновгород": "nnovgorod",
@@ -501,14 +503,17 @@ def parse_offer_edit_create_form(html_text: str) -> dict[str, Any]:
             if m:
                 csrf = m.group(1)
 
-    notice_texts = []
-    for sel in (".alert-warning", ".alert-danger", ".alert-info", ".help-block", ".form-error"):
+    notice_texts: list[str] = []
+    seen_notices: set[str] = set()
+    for sel in (".alert-warning", ".alert-danger", ".alert-info", ".alert", "p.lead", ".help-block", ".form-error"):
         for el in soup.select(sel):
             t = el.get_text(" ", strip=True)
-            if t:
+            if t and t not in seen_notices:
+                seen_notices.add(t)
                 notice_texts.append(t)
     notice = " ".join(notice_texts).strip()
     available = form is not None and bool(csrf)
+    limit_hit = _looks_like_limit_error(notice)
     return {
         "available": available,
         "csrf_token": csrf,
@@ -518,7 +523,7 @@ def parse_offer_edit_create_form(html_text: str) -> dict[str, Any]:
         "server_map": server_map or dict(DEFAULT_FUNPAY_SERVERS),
         "error": "" if available else (notice or "Форма создания лота недоступна"),
         "notice": notice,
-        "limit_hit": _looks_like_limit_error(notice),
+        "limit_hit": limit_hit,
     }
 
 
@@ -804,6 +809,10 @@ class BlruAutoListManager:
             "events": [],
             "last_pc_sync_at": "",
             "last_reconcile_at": "",
+            "funpay_total_lots": None,
+            "funpay_active_lots": None,
+            "last_autolist_status": "",
+            "last_autolist_error": "",
         }
 
     def _load_locked(self) -> dict[str, Any]:
@@ -850,6 +859,10 @@ class BlruAutoListManager:
             "events": events[-60:],
             "last_pc_sync_at": str(raw.get("last_pc_sync_at") or ""),
             "last_reconcile_at": str(raw.get("last_reconcile_at") or ""),
+            "funpay_total_lots": raw.get("funpay_total_lots"),
+            "funpay_active_lots": raw.get("funpay_active_lots"),
+            "last_autolist_status": str(raw.get("last_autolist_status") or ""),
+            "last_autolist_error": str(raw.get("last_autolist_error") or ""),
         }
         if not raw.get("sync_token") and not self._env_sync_token:
             self._save_locked(merged)
@@ -1279,6 +1292,10 @@ class BlruAutoListManager:
                     "token": self.get_sync_token(),
                     "last_pc_sync_at": self._data.get("last_pc_sync_at") or "",
                     "last_reconcile_at": self._data.get("last_reconcile_at") or "",
+                    "funpay_total_lots": self._data.get("funpay_total_lots"),
+                    "funpay_active_lots": self._data.get("funpay_active_lots"),
+                    "last_autolist_status": self._data.get("last_autolist_status") or "",
+                    "last_autolist_error": self._data.get("last_autolist_error") or "",
                 },
                 "counts": self._counts_locked(),
                 "accounts": rows,
@@ -1915,8 +1932,11 @@ class BlruAutoListManager:
 
             published: list[dict[str, Any]] = []
             blocked_reason = ""
+            last_error_msg = ""
             retry_in = 0.0
             skipped_errors = 0
+            target_slots = int(settings.get("target_active_slots") or DEFAULT_TARGET_SLOTS)
+            free_slots = max(0, target_slots - len(rows))
             if self.has_blocking_pending_deletions():
                 blocked_reason = "pending_delete"
             elif any(r.get("is_empty") for r in rows):
@@ -1925,9 +1945,9 @@ class BlruAutoListManager:
                 blocked_reason = "disabled"
             elif time.time() < self._limit_cooldown_until:
                 blocked_reason = "limit_cooldown"
+            elif free_slots <= 0:
+                blocked_reason = "slots_full"
             else:
-                target_slots = int(settings.get("target_active_slots") or DEFAULT_TARGET_SLOTS)
-                free_slots = max(0, target_slots - len(rows))
                 to_pub = min(free_slots, max(1, int(max_publish)))
                 min_iv = float(settings.get("min_interval_sec") or 6.0)
                 attempts = 0
@@ -1962,6 +1982,9 @@ class BlruAutoListManager:
                             skipped_errors += 1
                         continue
                     code = str(res.get("code") or "publish_error")
+                    msg = str(res.get("message") or "").strip()
+                    if msg:
+                        last_error_msg = msg
                     if res.get("account_error"):
                         # Аккаунт уже помечен error — берём следующий из очереди
                         skipped_errors += 1
@@ -1983,15 +2006,40 @@ class BlruAutoListManager:
                     break
                 if not blocked_reason and deferred:
                     blocked_reason = "funpay_error"
+                    last_error_msg = str(deferred[-1].get("message") or last_error_msg)
+
+            with self._lock:
+                self._data["funpay_total_lots"] = len(rows) + len(published) - purged_extra
+                self._data["funpay_active_lots"] = len(active_rows) + len(published)
+                prev_status = str(self._data.get("last_autolist_status") or "")
+                cur_status = "ok" if published else (blocked_reason or "idle")
+                self._data["last_autolist_status"] = cur_status
+                if blocked_reason in ("funpay_error", "form_unavailable", "slot_limit", "rate_limit", "non_json", "unexpected_response", "server_not_found"):
+                    err_summary = last_error_msg or blocked_reason
+                    self._data["last_autolist_error"] = err_summary[:300]
+                    # Фиксируем причину остановки в журнале не чаще раза в 10 мин или при смене ошибки
+                    recent_same = any(
+                        (time.time() - float(e.get("ts") or 0)) < 600.0 and err_summary in str(e.get("text") or "")
+                        for e in (self._data.get("events") or [])[-10:]
+                    )
+                    if not recent_same or prev_status != cur_status:
+                        self._push_event_locked(f"⚠️ Автовыставление приостановлено ({blocked_reason}): {err_summary[:180]}", level="warning")
+                elif published or blocked_reason in ("slots_full", "disabled", ""):
+                    self._data["last_autolist_error"] = ""
+                self._save_locked()
 
             return {
                 "ok": True,
                 "active_lots": len(active_rows),
                 "total_trade_rows": len(rows),
+                "funpay_total_lots": len(rows),
+                "target_slots": target_slots,
+                "free_slots": free_slots,
                 "verified_deletions": ver,
                 "purged_extra": purged_extra,
                 "published": published,
                 "blocked_reason": blocked_reason,
+                "last_error": last_error_msg,
                 "retry_in": retry_in,
                 "skipped_errors": skipped_errors,
                 "counts": self.get_state_for_miniapp()["counts"],
