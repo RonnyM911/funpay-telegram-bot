@@ -738,16 +738,16 @@ class MiniAppServer:
                 return
             await self._cached("balance", 60.0, self._load_balance)
             await self._cached("chats_list", 4.0, self._load_chats_raw)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.5)
             await self._cached("sells:None:", 20.0, lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, None, None))
-            await asyncio.sleep(1.5)
-            await self._cached("all_lots_br", 120.0, lambda: self._load_all_lots_safe(only_br=True))
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.5)
             await self._api_profile(False)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.5)
             await self._api_finance(False)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.5)
             await self._api_tickets_list(False)
+            await asyncio.sleep(4.0)
+            await self._cached("all_lots_br", 120.0, lambda: self._load_all_lots_safe(only_br=True))
         except Exception as e:
             log.debug("MiniApp prewarm skipped: %s", e)
 
@@ -1477,7 +1477,7 @@ class MiniAppServer:
             cands = [(c, self._note_payload(f"chat:{c['id']}")) for c in by_id.values()]
             if job is not None:
                 job["total"] = len(cands)
-            sem = asyncio.Semaphore(6)
+            sem = asyncio.Semaphore(2)
 
             async def _one(c, note):
                 try:
@@ -2228,7 +2228,7 @@ class MiniAppServer:
             extra = [nid for nid, c in sorted(trade_counts.items(), key=lambda x: -x[1]) if c >= 2 and nid not in br_nodes][:4]
             scrape_nodes = br_nodes + extra
 
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(2)
 
         async def _scrape_node(nid: int):
             async with sem:

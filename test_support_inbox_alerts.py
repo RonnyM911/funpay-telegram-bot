@@ -1088,6 +1088,30 @@ class TestMiniAppFixes(unittest.TestCase):
                 finally:
                     bot._recent_review_snapshots.clear()
                     bot._recent_review_snapshots.update(orig_snaps)
+
+                # 12) Вопрос «акк в продаже еще?» (alievskyy) отвечает детерминированно по активным лотам,
+                # а _schedule_offline_ai_hits автоматически планирует AI-ответы на сообщения за время простоя
+                r_sale = bot._ai_route_by_rules("акк в продаже еще?", has_order=False)
+                self.assertIsNotNone(r_sale)
+                self.assertFalse(r_sale[1])
+                self.assertIn("в продаже", r_sale[0].lower())
+                self.assertIsNone(bot._ai_route_by_rules("акк в продаже с баном?", has_order=True))
+
+                sched_calls = []
+                orig_sched = bot._ai_schedule
+                orig_llm_en = bot.LLM_ENABLED
+                try:
+                    bot.LLM_ENABLED = 1
+                    bot._ai_schedule = lambda cid, txt="", author="": sched_calls.append((cid, txt, author))
+                    h_buyer = SimpleNamespace(id=307420959, name="alievskyy", last_message_text="акк в продаже еще?", last_message_type=bot.enums.MessageTypes.NON_SYSTEM)
+                    h_sys = SimpleNamespace(id=307420960, name="Other", last_message_text="Покупатель Other подтвердил заказ #ABC123.", last_message_type=bot.enums.MessageTypes.ORDER_CONFIRMED)
+                    h_bot = SimpleNamespace(id=307420961, name="SellNode", last_message_text="hi", last_message_type=bot.enums.MessageTypes.NON_SYSTEM)
+                    cnt = bot._schedule_offline_ai_hits([h_buyer, h_sys, h_bot])
+                    self.assertEqual(cnt, 1)
+                    self.assertEqual(sched_calls, [(307420959, "акк в продаже еще?", "alievskyy")])
+                finally:
+                    bot._ai_schedule = orig_sched
+                    bot.LLM_ENABLED = orig_llm_en
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc

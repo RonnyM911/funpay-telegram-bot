@@ -7719,7 +7719,7 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
 
     last_err = None
     cur_model = model
-    for attempt in range(3):
+    for attempt in range(2):
         if is_free_pollinations and _llm_last_free_ts > 0:
             elapsed = time.time() - _llm_last_free_ts
             if elapsed < 46.5:
@@ -7730,18 +7730,19 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
             r = _requests.post(
                 url,
                 json={"model": cur_model, "messages": messages},
-                timeout=22,
+                timeout=(7, 14),
                 headers=headers,
             )
             if is_free_pollinations:
                 _llm_last_free_ts = time.time()
             if r.status_code in (402, 429):
                 last_err = RuntimeError(f"HTTP {r.status_code} от LLM")
-                if attempt < 2:
-                    wait_s = _parse_retry_wait(r)
+                wait_s = _parse_retry_wait(r)
+                if not is_free_pollinations and attempt == 0 and wait_s <= 12.0:
                     log.info("AI лимит (%s), жду %.0f с перед повтором...", r.status_code, wait_s)
                     time.sleep(wait_s)
                     continue
+                raise last_err
             if r.status_code in (400, 404, 422) and attempt == 0 and cur_model != "openai-fast" and "pollinations.ai" in (url or "").lower():
                 cur_model = "openai-fast"
                 continue
@@ -7755,8 +7756,8 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
             if is_free_pollinations:
                 _llm_last_free_ts = time.time()
             last_err = e
-            if attempt < 2:
-                time.sleep(1.5)
+            if attempt == 0 and not isinstance(e, RuntimeError):
+                time.sleep(1.0)
     if last_err:
         raise last_err
     return None
@@ -8111,6 +8112,15 @@ def _ai_match_lots_reply(
             r"есть\s+ли|в\s+наличии|что\s+есть\s+на|какие\s+(?:акк|лот|сервер))",
             txt,
             re.I,
+        )
+        or (
+            allow_pure_server
+            and re.search(
+                r"(?:в\s+продаж[еу]|не\s+продан[аы]?|ещ[её]\s+(?:прода[её]|актуальн|есть)|"
+                r"(?:акк\w*|лот\w*)\s+(?:ещ[её]\s+)?(?:в\s+продаж|есть|свобод|доступ|актуальн))",
+                txt,
+                re.I,
+            )
         )
     )
     srv = _extract_br_server(txt)
@@ -9192,7 +9202,10 @@ async def ai_reply_task(chat_id: int):
             _, _, media_order_ctx = _recent_media_ctx(hist[-12:])
             has_order_ctx = has_real_order or media_order_ctx or bool(_ai_video_state.get(chat_id))
             if not _get_shop_live_lots():
-                await asyncio.to_thread(_refresh_ai_lots_snapshot_sync)
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(_refresh_ai_lots_snapshot_sync), timeout=6.0)
+                except asyncio.TimeoutError:
+                    log.debug("AI: таймаут фонового снимка лотов (6 с) — продолжаю без ожидания")
             routed = _ai_route_by_rules(
                 buyer_last,
                 has_image=only_image or (escalated_active and buyer_has_image),
@@ -9398,6 +9411,9 @@ async def ai_reply_task(chat_id: int):
                     f"{esc(short(reply, 300))}",
                     buttons=[[wb_chat]] if wb_chat else None,
                 )
+    except asyncio.CancelledError:
+        log.info("AI: задача ответа в чат %s отменена", chat_id)
+        raise
     except Exception:
         log.exception("Ошибка AI-ответа в чат %s", chat_id)
     finally:
@@ -9900,6 +9916,25 @@ def _filter_real_offline_hits(raw_hits: list) -> list:
     return real
 
 
+def _schedule_offline_ai_hits(hits: list) -> int:
+    """Планирует AI-ответ для непрочитанных сообщений покупателей, накопленных за время простоя."""
+    if not LLM_ENABLED or not hits:
+        return 0
+    scheduled = 0
+    for c in hits:
+        cid = getattr(c, "id", None)
+        if not cid or is_ignored_bot_user(getattr(c, "name", None)) or is_banned(cid):
+            continue
+        txt = getattr(c, "last_message_text", None) or ""
+        mtype = effective_type(txt, getattr(c, "last_message_type", None))
+        if mtype is not enums.MessageTypes.NON_SYSTEM:
+            continue
+        remember_chat(cid, getattr(c, "name", None) or str(cid))
+        _ai_schedule(cid, txt, getattr(c, "name", None) or "")
+        scheduled += 1
+    return scheduled
+
+
 async def main():
     global acc, events_queue
 
@@ -10081,6 +10116,9 @@ async def main():
                     "Меню товаров — /start",
                     buttons=[btn_row] if btn_row else Button.clear(),
                 )
+                n_ai_off = _schedule_offline_ai_hits(hits)
+                if n_ai_off:
+                    log.info("Стартовый AI-обход: запланирован ответ для %d чатов после простоя", n_ai_off)
                 try:
                     missed_orders = await asyncio.to_thread(_collect_missed_paid_orders_sync, 1200.0)
                     for mo in missed_orders:
@@ -10099,6 +10137,9 @@ async def main():
                     f"🔄 Telegram переподключён. Непрочитанных чатов: <b>{len(offline_hits)}</b>.",
                     buttons=[btn_row] if btn_row else Button.clear(),
                 )
+                n_ai_off = _schedule_offline_ai_hits(hits)
+                if n_ai_off:
+                    log.info("Переподключение AI-обход: запланирован ответ для %d чатов после простоя", n_ai_off)
             await tg.run_until_disconnected()
             log.warning("Telegram-соединение разорвано. Переподключение через 15 сек...")
         else:
