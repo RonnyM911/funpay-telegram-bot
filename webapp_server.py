@@ -2707,7 +2707,7 @@ class MiniAppServer:
         max_pub = max(1, min(50, int(body.get("max_publish") or 1)))
         if body.get("async"):
             job_id = f"blru_rec_{int(time.time() * 1000)}"
-            job = {"id": job_id, "status": "running", "done": 0, "total": max_pub, "ok": [], "errors": [], "published_count": 0, "active_lots": 0, "blocked_reason": ""}
+            job = {"id": job_id, "status": "running", "done": 0, "total": max_pub, "ok": [], "errors": [], "published_count": 0, "active_lots": 0, "funpay_total_lots": 0, "target_slots": 0, "blocked_reason": ""}
             self._jobs[job_id] = job
 
             async def _runner():
@@ -2717,7 +2717,11 @@ class MiniAppServer:
                     job["ok"] = [r.get("offer_id") or r.get("nickname") for r in pub]
                     job["published_count"] = len(pub)
                     job["active_lots"] = int(res.get("active_lots") or 0)
+                    job["funpay_total_lots"] = int(res.get("funpay_total_lots") or res.get("total_trade_rows") or job["active_lots"])
+                    job["target_slots"] = int(res.get("target_slots") or 0)
                     job["blocked_reason"] = str(res.get("blocked_reason") or "")
+                    if res.get("last_error"):
+                        job["errors"].append(str(res["last_error"]))
                     job["done"] = max_pub
                     job["status"] = "done"
                     self._invalidate("all_lots_br")
