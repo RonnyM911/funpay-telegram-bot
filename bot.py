@@ -7516,8 +7516,9 @@ def is_ignored_bot_user(name: str | None, author_id: int | None = None) -> bool:
 AI_SYSTEM_PROMPT = (
     "Ты — AI-помощник продавца Salomen3000 на площадке FunPay.\n"
     "ГЛАВНОЕ: отвечай КОРОТКО (1–2 простые фразы), вежливым живым языком (НИКОГДА не пиши «Поясни», «освободить вещь» и не смешивай английские слова вроде 'order #...').\n"
+    "ЯЗЫК (КРИТИЧНО): Если покупатель пишет по-русски или называет латиницей сервер Black Russia (Pink, Red, Gold, Sochi, Penza и т.д.) / вставляет название лота — отвечай СТРОГО НА РУССКОМ. На английском отвечай ТОЛЬКО если покупатель сам пишет фразы на английском.\n"
     "ПРАВИЛО ОСТОРОЖНОСТИ (КРИТИЧНО): НИКОГДА не отвечай категорично («да, точно», «нет, точно нету») и НЕ давай 100% гарантий на вопросы про скрытые детали конкретного аккаунта (промокоды, ютуб-промо, привязки, история нарушений/банов, донат, конкретные машины/скины и т.д.)! На разных аккаунтах бывает по-разному (где-то не вводились/пусто, где-то уже могли быть) — отвечай уклончиво и безопасно для продавца, чтобы покупатель не мог использовать категоричное «нет/да» в споре.\n"
-    "ПРЕЕМСТВЕННОСТЬ КОНТЕКСТА (КРИТИЧНО): В истории диалога могут быть личные сообщения самого продавца ([ПРОДАВЕЦ ЛИЧНО]) и события заказа ([Событие FunPay]). Всегда опирайся на ВСЮ переписку: НИКОГДА не противоречь словам [ПРОДАВЕЦ ЛИЧНО], не обесценивай их и НЕ повторяй инструкции («выключи Новую авторизацию», «скинь видео»), которые продавец или покупатель уже обсудили выше!\n\n"
+    "ПРЕЕМСТВЕННОСТЬ КОНТЕКСТА (КРИТИЧНО): В истории диалога могут быть личные сообщения самого продавца ([ПРОДАВЕЦ ЛИЧНО]), авто-сообщения и события заказа ([Событие FunPay]). Всегда опирайся на ВСЮ переписку: НИКОГДА не противоречь словам [ПРОДАВЕЦ ЛИЧНО], не обесценивай их и НЕ повторяй инструкции («проверь раздел Добыча», «выключи Новую авторизацию», «скинь видео»), которые авто-сообщение, продавец или ты уже давали выше! Если после подсказки про «Добычу» покупатель отвечает «там пусто / нет ничего» — НЕ отправляй его в «Добычу» снова, а попроси видео/скрин и позови продавца [NEED_SELLER].\n\n"
     "ПЕРЕД КАЖДЫМ ОТВЕТОМ ОЦЕНИ СТЕПЕНЬ СИТУАЦИИ И СВЕРЬСЯ С ПРАВИЛАМИ FUNPAY:\n"
     "1) НАРУШЕНИЕ ПРАВИЛ FUNPAY (высокая критичность):\n"
     "   - Если покупатель просит номер телефона, Telegram/ТГ, WhatsApp, Viber, MAX, Discord, VK, созвон, личку или оплату мимо сайта:\n"
@@ -7529,9 +7530,10 @@ AI_SYSTEM_PROMPT = (
     "   - Если у покупателя проблема с заказом/аккаунтом (не заходит, бан, невалид, меньше баланса/лвл, ошибка) ИЛИ возникает сложный вопрос, в котором ты не уверен по фактам магазина:\n"
     "   - Попроси снять и загрузить видео с момента покупки (на YouTube, Google Диск или Яндекс Диск с доступом по ссылке) и скинуть ссылку сюда в чат, и ОБЯЗАТЕЛЬНО позови продавца [NEED_SELLER]!\n"
     "   - Если покупатель уже написал «я не записывал / нет видео» — НЕ требуй запись с момента покупки снова! Попроси скриншот/видео текущей попытки входа и позови продавца [NEED_SELLER].\n"
-    "   - НЕ обещай безусловный возврат, «подтвердим заказ» и НЕ пиши про «логи» или «скриншот карточки заказа».\n"
-    "4) ОБЫЧНЫЙ ВОПРОС (приветствие, как купить, автовыдача ли, промокоды, как зайти):\n"
+    "   - НЕ обещай безусловный возврат, «подтвердим заказ», НЕ направляй покупателя писать в поддержку/арбитраж FunPay и НЕ пиши про «логи» или «скриншот карточки заказа».\n"
+    "4) ОБЫЧНЫЙ ВОПРОС (приветствие, сервер, цена лота, как купить, автовыдача ли, промокоды, как зайти):\n"
     "   - На простое приветствие («сап», «ку», «привет») отвечай дружелюбно: «Привет! Подскажите, какой лот или сервер вас интересует?»\n"
+    "   - Если спрашивают про конкретный сервер/цену или вставили название лота — опирайся СТРОГО на блок [АКТУАЛЬНЫЕ ЛОТЫ В ПРОДАЖЕ СЕЙЧАС] ниже (цены, уровни, сервера), ничего не выдумывай.\n"
     "   - Отвечай коротко по фактам магазина ниже.\n\n"
     "ЧТО ПРОДАЁТ МАГАЗИН И КАК ВСЁ УСТРОЕНО:\n"
     "- Во всех лотах АВТОВЫДАЧА 24/7: бот присылает данные в чат заказа сразу через пару секунд после оплаты.\n"
@@ -7554,6 +7556,7 @@ AI_SYSTEM_PROMPT = (
     "- Если диалог идёт конструктивно (покупатель задаёт разные или новые вопросы) — спокойно общайся и помогай дальше без ограничений.\n\n"
     "СТРОГО ЗАПРЕЩЕНО:\n"
     "- Никогда не выводи внутренние рассуждения вроде 'User says...', 'We can respond...', '<think>' — ТОЛЬКО готовый ответ покупателю.\n"
+    "- Никогда не отправляй покупателя в поддержку или арбитраж FunPay («отправьте в поддержку FunPay», «напишите в поддержку») — спорные вопросы проверяет продавец здесь в чате.\n"
     "- Никогда не придумывай «пополнение энергетики/XP ботом», «логи», «освободить вещь», «подтвердить заказ», выдуманные характеристики.\n"
     "- Никогда не пиши «не вижу изображение/скриншот» и не проси описать скриншот словами.\n"
     "- Никогда не подтверждай факт покупки и не направляй проверять «сообщения в заказе», если в истории чата нет реального системного события покупки — собеседник мог не оплачивать и пытается выманить данные.\n"
@@ -7595,6 +7598,12 @@ _ai_in_flight: set[int] = set()                # чаты, где AI уже вы
 _ai_lock: asyncio.Lock | None = None           # сериализуем запросы, чтобы не ловить 402/429
 
 
+_llm_last_free_ts: float = 0.0
+LLM_FALLBACK_URL = os.getenv("LLM_FALLBACK_URL", "").strip()
+LLM_FALLBACK_KEY = os.getenv("LLM_FALLBACK_KEY", "").strip()
+LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "").strip()
+
+
 def _parse_retry_wait(resp) -> float:
     body = ""
     try:
@@ -7610,26 +7619,41 @@ def _parse_retry_wait(resp) -> float:
     return 47.0
 
 
-def _llm_request(messages: list) -> str | None:
-    """Блокирующий запрос к LLM (Pollinations без ключей или любой OpenAI-совместимый API)."""
+def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None:
+    """Единичный POST к OpenAI-совместимому эндпоинту с учётом паузы бесплатного Pollinations."""
+    global _llm_last_free_ts
     headers = {"Content-Type": "application/json", "user-agent": DEFAULT_UA}
-    if LLM_API_KEY:
-        headers["Authorization"] = f"Bearer {LLM_API_KEY}"
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    is_free_pollinations = (not key) and ("pollinations.ai" in (url or "").lower())
 
     last_err = None
+    cur_model = model
     for attempt in range(3):
-        model = LLM_MODEL if attempt != 1 else "openai-fast"
+        if is_free_pollinations and _llm_last_free_ts > 0:
+            elapsed = time.time() - _llm_last_free_ts
+            if elapsed < 46.5:
+                gap = min(46.5 - elapsed, 48.0)
+                log.info("AI пауза %.0f с до следующего бесплатного LLM-запроса", gap)
+                time.sleep(gap)
         try:
             r = _requests.post(
-                LLM_API_URL,
-                json={"model": model, "messages": messages},
-                timeout=20,
+                url,
+                json={"model": cur_model, "messages": messages},
+                timeout=22,
                 headers=headers,
             )
-            if r.status_code in (402, 429) and attempt < 2:
-                wait_s = _parse_retry_wait(r)
-                log.info("AI лимит (%s), жду %.0f с перед повтором...", r.status_code, wait_s)
-                time.sleep(wait_s)
+            if is_free_pollinations:
+                _llm_last_free_ts = time.time()
+            if r.status_code in (402, 429):
+                last_err = RuntimeError(f"HTTP {r.status_code} от LLM")
+                if attempt < 2:
+                    wait_s = _parse_retry_wait(r)
+                    log.info("AI лимит (%s), жду %.0f с перед повтором...", r.status_code, wait_s)
+                    time.sleep(wait_s)
+                    continue
+            if r.status_code in (400, 404, 422) and attempt == 0 and cur_model != "openai-fast" and "pollinations.ai" in (url or "").lower():
+                cur_model = "openai-fast"
                 continue
             r.raise_for_status()
             j = r.json()
@@ -7638,42 +7662,36 @@ def _llm_request(messages: list) -> str | None:
             if text:
                 return text
         except Exception as e:
+            if is_free_pollinations:
+                _llm_last_free_ts = time.time()
             last_err = e
             if attempt < 2:
-                time.sleep(1.0)
-
-    try:
-        from urllib.parse import quote
-        conv_txt = "\n".join(
-            f"{m.get('role')}: {m.get('content')}" for m in messages[-4:] if m.get("role") != "system"
-        )
-        short_sys = (
-            "Ответь коротко (1-2 фразы) как помощник продавца на FunPay на языке покупателя. "
-            "Запрещено передавать контакты/номер/мессенджеры, обещать возврат/замену, писать рассуждения вроде 'User says...'."
-        )
-        prompt = f"{short_sys}\n{conv_txt[-400:]}\nОтвет:"
-        r = _requests.get(
-            f"https://text.pollinations.ai/{quote(prompt[:600])}",
-            timeout=20,
-            headers={"user-agent": DEFAULT_UA},
-        )
-        r.raise_for_status()
-        text = r.text.strip()
-        if (
-            text
-            and not text.startswith("{")
-            and not text.lstrip().startswith("<")
-            and not re.search(
-                r"(cloudflare|rate limit|retry after|too many requests|bad gateway|payment required|error code)",
-                text,
-                re.I,
-            )
-        ):
-            return text
-    except Exception as e:
-        last_err = e
+                time.sleep(1.5)
     if last_err:
         raise last_err
+    return None
+
+
+def _llm_request(messages: list) -> str | None:
+    """Блокирующий запрос к LLM (Pollinations или любой OpenAI-совместимый API + опциональный fallback)."""
+    try:
+        res = _llm_post_chat(LLM_API_URL, LLM_API_KEY, LLM_MODEL, messages)
+        if res:
+            return res
+    except Exception as primary_err:
+        if LLM_FALLBACK_URL:
+            try:
+                res2 = _llm_post_chat(
+                    LLM_FALLBACK_URL,
+                    LLM_FALLBACK_KEY,
+                    LLM_FALLBACK_MODEL or LLM_MODEL,
+                    messages,
+                )
+                if res2:
+                    return res2
+            except Exception as fb_err:
+                raise fb_err from primary_err
+        raise
     return None
 
 
@@ -7716,17 +7734,388 @@ def _is_funpay_moderation_or_arb(msg_text: str = "", author: str = "", raw_html:
     return False
 
 
+_ai_lots_snapshot: list[dict] = []
+_ai_lots_snapshot_ts: float = 0.0
+_AI_LOTS_SNAPSHOT_TTL = 300.0
+
+_RE_EN_CONV_WORDS = re.compile(
+    r"\b(?:hi|hello|hey|please|thanks|thank\s+you|how|much|price|cost|buy|purchase|account|"
+    r"working|doesn'?t|don'?t|can'?t|help|issue|problem|video|screenshot|refund|replace|"
+    r"replacement|banned|promo|check|wait|waiting|sorry|seller|assistant|please)\b",
+    re.I,
+)
+_EXTRA_BR_SERVER_ALIASES: dict[str, str] = {
+    "пинк": "pink", "розовый": "pink", "розов": "pink",
+    "ред": "red", "рэд": "red", "красный": "red",
+    "грин": "green", "зеленый": "green", "зелёный": "green",
+    "блю": "blue", "синий": "blue", "голубой": "blue",
+    "еллоу": "yellow", "йеллоу": "yellow", "желтый": "yellow", "жёлтый": "yellow",
+    "оранж": "orange", "оранжевый": "orange",
+    "пурпл": "purple", "фиолет": "purple", "фиолетовый": "purple",
+    "лайм": "lime", "лаймовый": "lime",
+    "черри": "cherry", "вишня": "cherry",
+    "блэк": "black", "блек": "black", "черный": "black", "чёрный": "black",
+    "индиго": "indigo",
+    "вайт": "white", "уайт": "white", "белый": "white",
+    "маджента": "magenta",
+    "кримсон": "crimson", "кримзон": "crimson",
+    "голд": "gold", "золото": "gold", "золотой": "gold",
+    "азур": "azure",
+    "платинум": "platinum", "платина": "platinum",
+    "аква": "aqua",
+    "грей": "gray", "серый": "gray",
+    "айс": "ice", "лед": "ice", "лёд": "ice",
+    "чили": "chilli", "чилли": "chilli",
+    "чоко": "choco", "шоко": "choco",
+    "мск": "moscow", "спб": "spb", "питер": "spb", "екб": "ekb", "нн": "nnovgorod",
+    "ставрик": "stavropol", "махачкал": "makhachkala", "магадан": "magadan",
+    "владикавк": "vladikavkaz", "арзамас": "arzamas", "черепов": "cherepovets",
+    "краснодар": "krasnodar", "астрахан": "astrakhan", "анапа": "anapa",
+    "чита": "chita", "читу": "chita", "чите": "chita",
+    "сочи": "sochi", "пенза": "penza", "пензу": "penza", "пензе": "penza",
+    "омск": "omsk", "уфа": "ufa", "уфе": "ufa", "казань": "kazan", "казан": "kazan",
+    "минск": "minsk", "подольск": "podolsk", "воронеж": "voronezh", "саратов": "saratov",
+    "самара": "samara", "ростов": "rostov", "пермь": "perm", "тула": "tula",
+}
+
+
+def _br_server_maps() -> tuple[dict[str, str], dict[str, str]]:
+    """Возвращает (alias_norm -> canonical_upper, canonical_upper -> display_name)."""
+    canon_to_disp: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+    try:
+        from blru_autolist import DEFAULT_FUNPAY_SERVERS, _SERVER_ALIASES, normalize_server_name
+        for _sid, label in DEFAULT_FUNPAY_SERVERS.items():
+            clean = re.sub(r"^(?:№|#)\s*(?:\d+|x|×)?\s*", "", str(label)).strip()
+            norm = normalize_server_name(label)
+            if norm:
+                canon_to_disp[norm.upper()] = clean.upper()
+                aliases[norm] = norm.upper()
+                aliases[re.sub(r"[^a-zа-яё0-9]+", "", clean.lower())] = norm.upper()
+        for k, v in _SERVER_ALIASES.items():
+            aliases[k] = v.upper()
+    except Exception:
+        pass
+    for k, v in _EXTRA_BR_SERVER_ALIASES.items():
+        aliases.setdefault(k, v.upper())
+        canon_to_disp.setdefault(v.upper(), v.upper())
+    return aliases, canon_to_disp
+
+
+def _extract_br_server(text: str) -> str:
+    """Находит название сервера Black Russia (например, 'PINK', 'VLADIKAVKAZ') в тексте RU/EN."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    aliases, canon_to_disp = _br_server_maps()
+    tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+(?:\.[A-Za-zА-Яа-яЁё]+)?", raw)
+    # Сначала проверяем двухсловные сочетания (Нижний Новгород, Ростов-на-Дону)
+    for i in range(len(tokens) - 1):
+        pair = re.sub(r"[^a-zа-яё0-9]+", "", (tokens[i] + tokens[i + 1]).lower())
+        if pair in aliases:
+            c = aliases[pair]
+            return canon_to_disp.get(c, c)
+    for tok in tokens:
+        norm = re.sub(r"[^a-zа-яё0-9]+", "", tok.lower())
+        if len(norm) < 2 or norm in ("black", "russia", "vip", "lvl", "x2", "br", "server", "акк", "лот"):
+            continue
+        if norm in aliases:
+            c = aliases[norm]
+            return canon_to_disp.get(c, c)
+        # Подрезаем простые русские падежные окончания (-е, -у, -а, -ом) для городов
+        if len(norm) >= 4 and re.search(r"[а-яё]", norm):
+            for suf in ("е", "у", "а", "ой", "ом", "и"):
+                stem = norm[:-len(suf)]
+                if stem in aliases:
+                    c = aliases[stem]
+                    return canon_to_disp.get(c, c)
+    return ""
+
+
+def _detect_buyer_en(
+    buyer_text: str,
+    recent_msgs: list | None = None,
+    reply_body: str = "",
+) -> bool:
+    """True только если покупатель реально общается на английском, а не написал латиницей сервер Black Russia."""
+    if reply_body and re.search(r"[а-яА-ЯёЁ]", reply_body):
+        return False
+    txt = (buyer_text or "").strip()
+    if re.search(r"[а-яА-ЯёЁ]", txt):
+        return False
+    has_lat = bool(re.search(r"[a-zA-Z]", txt))
+    if not has_lat:
+        return False
+    has_en_conv = bool(_RE_EN_CONV_WORDS.search(txt))
+    # Проверяем язык предыдущих реплик истории (игнорируя системные события)
+    hist_cyr = False
+    hist_en = False
+    for it in (recent_msgs or []):
+        if isinstance(it, dict) and it.get("is_system"):
+            continue
+        c = str(it.get("content") or "") if isinstance(it, dict) else str(getattr(it, "text", "") or "")
+        if not c or c.lstrip().startswith("[Событие FunPay:"):
+            continue
+        if re.search(r"[а-яА-ЯёЁ]", c):
+            hist_cyr = True
+        if _RE_EN_CONV_WORDS.search(c):
+            hist_en = True
+    if hist_cyr and not has_en_conv:
+        return False
+    if has_en_conv and not hist_cyr:
+        return True
+    if _extract_br_server(txt) and not has_en_conv:
+        return False
+    return has_en_conv or (hist_en and not hist_cyr)
+
+
+def _is_pasted_lot_card(txt: str) -> bool:
+    """True, если покупатель вставил заголовок или описание лота с FunPay (🔥 SERVER | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК ...)."""
+    s = (txt or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if "подробное описание" in low or "характеристики аккаунта" in low or "автовыдача!" in low:
+        return True
+    pipes = s.count("|")
+    if pipes >= 2 and ("уров" in low or "имущ" in low or "баланс" in low or "🔥" in s):
+        return True
+    if "🔥" in s and "|" in s:
+        return True
+    return False
+
+
+def _is_guide_lot_title(title: str) -> bool:
+    low = (title or "").lower()
+    return "гайд и настройки" in low or ("гайд" in low and "black russia" not in low)
+
+
+def _refresh_ai_lots_snapshot_sync() -> list[dict]:
+    """Одноразово (с TTL 5 мин) подгружает список лотов профиля для AI-помощника при пустом lots_cache."""
+    global _ai_lots_snapshot, _ai_lots_snapshot_ts
+    now = time.time()
+    if _ai_lots_snapshot and (now - _ai_lots_snapshot_ts < _AI_LOTS_SNAPSHOT_TTL):
+        return [dict(x) for x in _ai_lots_snapshot]
+    acc_obj = globals().get("acc")
+    uid = getattr(acc_obj, "id", None) if acc_obj is not None else None
+    if acc_obj is None or not uid or not hasattr(acc_obj, "get_user"):
+        return [dict(x) for x in _ai_lots_snapshot]
+    try:
+        user = acc_obj.get_user(uid)
+        raw_lots = user.get_lots() if hasattr(user, "get_lots") else []
+        picked = []
+        for lot in raw_lots:
+            try:
+                if _lot_matches_filter(lot):
+                    picked.append({
+                        "id": int(lot.id),
+                        "title": getattr(lot, "description", None) or getattr(lot, "title", "") or "",
+                        "price": getattr(lot, "price", None),
+                    })
+            except Exception:
+                continue
+        if not picked:
+            for lot in raw_lots:
+                ttl = getattr(lot, "description", None) or getattr(lot, "title", "") or ""
+                if not _is_guide_lot_title(ttl):
+                    picked.append({"id": int(lot.id), "title": ttl, "price": getattr(lot, "price", None)})
+        if picked:
+            _ai_lots_snapshot = picked
+            _ai_lots_snapshot_ts = now
+    except Exception as e:
+        log.debug("AI: не удалось обновить снимок лотов: %s", e)
+    return [dict(x) for x in _ai_lots_snapshot]
+
+
+def _get_shop_live_lots() -> list[dict]:
+    """Возвращает актуальные лоты магазина (lots_cache / снимок профиля / blru_manager), игровые лоты всегда первыми."""
+    seen_ids: set[int] = set()
+    game_items: list[dict] = []
+    guide_items: list[dict] = []
+
+    def _push(lid, title, price):
+        t = " ".join(str(title or "").split()).strip()
+        if not t:
+            return
+        try:
+            ilid = int(lid) if lid else 0
+        except (TypeError, ValueError):
+            ilid = 0
+        if ilid and ilid in seen_ids:
+            return
+        if ilid:
+            seen_ids.add(ilid)
+        rec = {"id": ilid, "title": t, "price": price}
+        if _is_guide_lot_title(t):
+            guide_items.append(rec)
+        else:
+            game_items.append(rec)
+
+    for it in (lots_cache or []):
+        _push(it.get("id"), it.get("title"), it.get("price"))
+    if not game_items:
+        for it in (_ai_lots_snapshot or []):
+            _push(it.get("id"), it.get("title"), it.get("price"))
+    if not game_items:
+        for lid, v in (_find_on_sale_by_lot or {}).items():
+            _push(v.get("id") or lid, v.get("title"), v.get("price"))
+    if not game_items and blru_manager is not None:
+        try:
+            for rec in (blru_manager.list_accounts() if hasattr(blru_manager, "list_accounts") else []):
+                if str(rec.get("status") or "").lower() == "on_sale":
+                    srv = str(rec.get("server") or "").strip().upper()
+                    lvl = rec.get("level")
+                    bal = rec.get("balance_k")
+                    prop = rec.get("property_k")
+                    ttl = f"🔥 {srv} | {lvl} УРОВЕНЬ | БАЛАНС {bal}К | ИМУЩКА {prop}К 🔥"
+                    _push(rec.get("funpay_lot_id") or 0, ttl, rec.get("price_rub"))
+        except Exception:
+            pass
+    return [*game_items, *guide_items]
+
+
 def _shop_context_snippet() -> str:
-    """Краткая реальная сводка активных лотов магазина (без выдумок), если lots_cache загружен."""
-    items = [x for x in (lots_cache or []) if x.get("title")]
+    """Краткая реальная сводка активных лотов магазина (без выдумок), игровые лоты всегда в приоритете."""
+    items = _get_shop_live_lots()
     if not items:
         return ""
     lines = ["\n[АКТУАЛЬНЫЕ ЛОТЫ В ПРОДАЖЕ СЕЙЧАС (не выдумывай других):"]
-    for it in items[:30]:
+    for it in items[:45]:
         pr = f"{fmt_price(it['price'])}₽" if it.get("price") is not None else "?"
-        lines.append(f"- {str(it['title'])[:110]} | {pr}")
+        lines.append(f"- {str(it['title'])[:115]} | {pr}")
     lines.append("]")
     return "\n".join(lines)
+
+
+def _format_lot_compact(title: str, price) -> str:
+    srv = _extract_br_server(title) or "аккаунт"
+    lvl_m = re.search(r"(\d+)\s*уров", title, re.I)
+    prop_m = re.search(r"имущ\w*\s*[:\-]?\s*([0-9.,]+\s*[кkмm]+)", title, re.I)
+    bal_m = re.search(r"баланс\s*[:\-]?\s*([0-9.,]+\s*[кkмm]+)", title, re.I)
+    bits = []
+    if lvl_m:
+        bits.append(f"{lvl_m.group(1)} ур.")
+    if prop_m:
+        bits.append(f"имущ. {prop_m.group(1).upper().replace(' ', '')}")
+    if bal_m:
+        bits.append(f"баланс {bal_m.group(1).upper().replace(' ', '')}")
+    spec = f" ({', '.join(bits)})" if bits else ""
+    pr = f"{fmt_price(price)} ₽" if price is not None else "цену см. в лоте"
+    return f"{srv}{spec} — {pr}"
+
+
+def _ai_match_lots_reply(
+    buyer_text: str,
+    recent_msgs: list | None = None,
+    is_en: bool = False,
+    allow_pure_server: bool = True,
+) -> tuple[str, bool, str] | None:
+    """Отвечает по реальным активным лотам на вставку карточки лота, вопрос о цене или запрос сервера."""
+    txt = (buyer_text or "").strip()
+    if not txt:
+        return None
+    pasted = _is_pasted_lot_card(txt)
+    asks_price_or_stock = bool(
+        re.search(
+            r"(?:сколько\s+(?:стоит|стоят)|поч[её]м|какая\s+цена|цен[аыу]\s+на|"
+            r"есть\s+ли|в\s+наличии|что\s+есть\s+на|какие\s+(?:акк|лот|сервер))",
+            txt,
+            re.I,
+        )
+    )
+    srv = _extract_br_server(txt)
+    # Короткое сообщение вида "Pink сервер" / "Sochi" / "Владикавказ" / "на уфу есть?"
+    pure_server_query = allow_pure_server and bool(srv) and len(txt.split()) <= 6 and not _RE_ORDER_PROBLEM_HINT.search(txt)
+    if not (pasted or asks_price_or_stock or pure_server_query):
+        return None
+    # Если покупатель спрашивает «на каком сервере» про проблему с заказом — пусть разбирают правила/LLM
+    if re.search(r"(?:не\s+заход|не\s+могу|ошибк|бан|парол|возврат|возрат|замен|промо)", txt, re.I) and not pasted:
+        return None
+
+    tag = AI_TAG_EN if is_en else AI_TAG_RU
+    lots = [x for x in _get_shop_live_lots() if not _is_guide_lot_title(x.get("title", ""))]
+    # Если в текущем сообщении только "Сколько стоит этот аккаунт?", смотрим сервер в прошлой реплике покупателя
+    if not srv and not pasted and recent_msgs:
+        for it in reversed(recent_msgs[-4:]):
+            if isinstance(it, dict) and (it.get("role") != "user" or it.get("is_system")):
+                continue
+            prev_c = str(it.get("content") or "") if isinstance(it, dict) else ""
+            cand = _extract_br_server(prev_c)
+            if cand and not re.search(r"подскажу цену|пришлите название", prev_c, re.I):
+                srv = cand
+                break
+
+    if not lots:
+        if pasted or asks_price_or_stock or pure_server_query:
+            if srv:
+                body = (
+                    f"Please check active listings for {srv} in our shop list — prices and availability are always live, with 24/7 instant delivery!"
+                    if is_en else
+                    f"Актуальное наличие и цену на сервере {srv} смотрите прямо в списке товаров магазина — после оплаты данные приходят автоматически 24/7!"
+                )
+            else:
+                body = (
+                    "All current prices and available servers are visible in our FunPay listings — after payment, details are delivered automatically 24/7!"
+                    if is_en else
+                    "Актуальные цены и наличие лотов всегда видны в списке товаров магазина — после оплаты бот выдаёт данные автоматически за пару секунд!"
+                )
+            return f"{tag} {body}", False, "справка по наличию лотов (без кэша)"
+        return None
+
+    prices = [float(x["price"]) for x in lots if x.get("price") is not None]
+    min_pr = fmt_price(min(prices)) if prices else None
+    avail_servers = list(dict.fromkeys(_extract_br_server(x["title"]) for x in lots if _extract_br_server(x["title"])))
+
+    if srv:
+        matched = [x for x in lots if _extract_br_server(x["title"]) == srv]
+        if pasted and len(matched) > 1:
+            # Уточняем по уровню и числам (баланс/имущество), если лотов на сервере несколько
+            nums = set(re.findall(r"\b(\d{2,4})\s*[кk]\b", txt, re.I))
+            if nums:
+                exact = [m for m in matched if any(f"{n}к" in m["title"].lower() or f"{n} к" in m["title"].lower() for n in nums)]
+                if exact:
+                    matched = exact
+        if matched:
+            if len(matched) == 1:
+                one = matched[0]
+                desc = _format_lot_compact(one["title"], one.get("price"))
+                body = (
+                    f"Listing available: {desc}. Click 'Buy' on the lot page — 24/7 auto-delivery sends details right away!"
+                    if is_en else
+                    f"Лот в наличии: {desc}. Нажмите «Купить» на странице лота — бот сразу после оплаты выдаст данные в чат!"
+                )
+            else:
+                listed = "; ".join(_format_lot_compact(m["title"], m.get("price")) for m in matched[:4])
+                body = (
+                    f"Available on {srv}: {listed}. Pick the one you want and click 'Buy' (instant 24/7 auto-delivery)!"
+                    if is_en else
+                    f"На сервере {srv} сейчас в наличии: {listed}. Выбирайте нужный вариант и нажимайте «Купить» — автовыдача сразу после оплаты!"
+                )
+            return f"{tag} {body}", False, "точный подбор лота по серверу/карточке"
+
+        sample_srv = ", ".join(avail_servers[:6])
+        if is_en:
+            extra = f" Available right now from {min_pr} ₽ ({sample_srv}, etc.)." if min_pr and sample_srv else ""
+            body = f"There's no active listing on {srv} right now.{extra}"
+        else:
+            extra = f" Зато сейчас в продаже {len(lots)} акк. на других серверах от {min_pr} ₽ ({sample_srv} и др.)!" if min_pr and sample_srv else ""
+            body = f"На сервере {srv} сейчас нет активного лота.{extra}"
+        return f"{tag} {body}", False, "проверка наличия сервера"
+
+    if pasted:
+        body = (
+            "The exact price and availability are shown on the listing card above — click 'Buy' for instant 24/7 auto-delivery!"
+            if is_en else
+            "Актуальная цена и статус этого лота всегда указаны прямо в его карточке — если кнопка «Купить» активна, смело оформляйте, автовыдача 24/7!"
+        )
+        return f"{tag} {body}", False, "ответ на вставленную карточку лота"
+
+    sample_srv = ", ".join(avail_servers[:7])
+    if is_en:
+        body = f"We currently have {len(lots)} Black Russia accounts from {min_pr or '?'} ₽ (servers: {sample_srv}, etc.). Which server do you need?"
+    else:
+        body = f"Сейчас в продаже {len(lots)} аккаунтов от {min_pr or '?'} ₽ (серверы: {sample_srv} и др.). Какой именно сервер вас интересует?"
+    return f"{tag} {body}", False, "список доступных лотов/цен"
 
 
 _RE_BUYER_CONTACTS_OR_OFFSITE = re.compile(
@@ -7764,7 +8153,9 @@ _RE_BUYER_LOGIN_ERROR = re.compile(
 _RE_BUYER_MISSING_ASSETS = re.compile(
     r"(?:нет\s+(?:денег|вирт|баланс\w*|имуществ\w*|имущк\w*|машин\w*|тачк\w*)|меньше\s+(?:денег|вирт|баланс\w*|лвл|уровн\w*)|"
     r"где\s+(?:мо[ияй]\s+)?(?:машин\w*|тачк\w*|авто\w*|имуществ\w*|имущк\w*|деньг\w*|вирт\w*|баланс\w*|вещи|скин\w*|наград\w*)|"
-    r"пуст(?:ой|о)\s+(?:баланс|акк)|не\s+хватает\s+(?:денег|баланс|лвл|имущ)|другой\s+(?:сервер|лвл|уровень)|не\s+тот\s+акк)",
+    r"пуст(?:ой|о)\s+(?:баланс|акк)|(?:там|в\s+добыч\w*)\s+(?:пусто|н[еи]чего\s+нет[у]?|нет[у]?\s+н[еи]чего)|"
+    r"^(?:там\s+)?(?:нет[у]?\s+н[еи]чего|н[еи]чего\s+нет[у]?|пусто)[!.\s]*$|"
+    r"не\s+хватает\s+(?:денег|баланс|лвл|имущ)|другой\s+(?:сервер|лвл|уровень)|не\s+тот\s+акк)",
     re.I,
 )
 _RE_ORDER_PROBLEM_HINT = re.compile(
@@ -7799,7 +8190,9 @@ _RE_BUYER_DISPUTE = re.compile(
     r"(?:не\s*валид|невалид|не\s*подходит|не\s*(?:верн\w*|правильн\w*|правельн\w*|тот)\s+(?:п[ао]рол\w*|ник\w*|логин\w*)|"
     r"п[ао]рол\w*\s+не\s*(?:подходит|верн\w*|правильн\w*|правельн\w*|работа\w*)|не\s+могу\s+(?:войти|зайти)|"
     r"кто-?то\s+(?:на\s+акк|играет|сидит)|восстановили|вернули\s+акк|аккаунт\s+в\s+бан|дали\s+бан|забанен|в\s+бане\b|"
-    r"верни(?:те)?\s+деньги|хочу\s+возврат|оформи\w*\s+возврат|сделай\w*\s+возврат|нужна?\s+замена|поменяй\w*|обманул\w*|скам|кинул\w*|арбитраж)",
+    r"верни(?:те)?\s+(?:деньги|средства|акк)|(?:можно|хочу|нужен|сделай\w*|оформи\w*|закинь\w*|дай\w*|го)\s+(?:возврат\w*|возрат\w*|возырат\w*|возраст\w*|вазврат\w*)|"
+    r"(?:возврат\w*|возрат\w*|возырат\w*|возраст)\s+(?:сделай\w*|оформи\w*|пожал\w*|пж|пш|давай|го)\b|"
+    r"\b(?:возврат|возрат\w*|возырат\w*|вазврат\w*|возврад\w*)\b|можно\s+вернуть(?:\s+акк\w*)?|вернуть\s+(?:акк\w*|деньги)|нужна?\s+замена|поменяй\w*|обманул\w*|скам|кинул\w*|арбитраж)",
     re.I,
 )
 _RE_PREDISP_QUESTION = re.compile(r"(?:есть\s+ли\s+бан|без\s+бана|не\s+в\s+бане\?)", re.I)
@@ -7828,6 +8221,7 @@ _RE_REPLY_FORBIDDEN_CONTENT = re.compile(
     r"|(?:\+7|8)[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}"
     r"|\b(?:подтверд\w*\s+заказ|быстро\s+подтверд|пополн\w*\s+баланс|доначисл\w*|логи\b|освободить\s+вещь|где\s+видишь\s+товар\s+с\s+номером)"
     r"|\b(?:верн[еёу]\w*\s+деньги|сдела\w*\s+возврат|выда\w*\s+замен)"
+    r"|(?:отправь(?:те)?|пиши(?:те)?|напиши(?:те)?|обрат\w+)[^.!?]{0,40}в\s+(?:поддержк\w*\s+funpay|арбитраж\s+funpay)"
     r"|не\s+вижу\s+(?:изображени|скриншот|фото|картинк)"
     r"|опишите[^.!?]{0,30}что\s+на\s+н[её]м"
     r")",
@@ -8088,6 +8482,17 @@ def _recent_ctx_flags(recent_msgs: list | None) -> tuple[bool, bool, bool, bool]
     return no_rec, was_rem, was_conf, was_promo
 
 
+def _recent_gave_loot_hint(recent_msgs: list | None) -> bool:
+    """True, если в недавних сообщениях продавца/автоподсказки/AI уже советовали проверить «Добычу»."""
+    for it in (recent_msgs or [])[-8:]:
+        role = it.get("role") if isinstance(it, dict) else None
+        content = str(it.get("content") or "") if isinstance(it, dict) else str(getattr(it, "text", "") or "")
+        low = content.lower()
+        if role == "assistant" and ("добыч" in low or "loot/rewards" in low):
+            return True
+    return False
+
+
 def _ai_route_by_rules(
     buyer_text: str,
     has_image: bool = False,
@@ -8100,14 +8505,14 @@ def _ai_route_by_rules(
     txt = (buyer_text or "").strip()
     if not txt and not has_image:
         return None
-    has_cyr = bool(re.search(r"[а-яА-ЯёЁ]", txt))
-    has_lat = bool(re.search(r"[a-zA-Z]", txt))
-    is_en = has_lat and not has_cyr
+    is_en = _detect_buyer_en(txt, recent_msgs)
     tag = AI_TAG_EN if is_en else AI_TAG_RU
     prev_no_rec, was_rem, was_conf, was_promo = _recent_ctx_flags(recent_msgs)
+    gave_loot_hint = _recent_gave_loot_hint(recent_msgs)
     sent_media_before, gave_new_auth, has_order_ctx = _recent_media_ctx(recent_msgs)
     if has_order is not None:
         has_order_ctx = bool(has_order)
+    pasted_card = _is_pasted_lot_card(txt)
 
     # 1. Просьба контактов / номера / перехода в мессенджер / оплаты мимо FunPay
     if _RE_BUYER_CONTACTS_OR_OFFSITE.search(txt) or _RE_BUYER_OFFSITE_PAY.search(txt):
@@ -8177,7 +8582,8 @@ def _ai_route_by_rules(
         return f"{tag} Пожалуйста, приятной игры!", False, "благодарность после подтверждения"
 
     # 5. Предпродажный вопрос про промокоды / привязки / возврат при несоответствии (без жёстких обещаний!)
-    if not _RE_BUYER_LOGIN_ERROR.search(txt) and (
+    # Не срабатывает на вставленную карточку лота («🔥 SERVER | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК ...») и на постпродажный спор без промо
+    if not pasted_card and not _RE_BUYER_LOGIN_ERROR.search(txt) and (
         _RE_BUYER_PRESALE_PROMO.search(txt) or (was_promo and not has_order_ctx and _RE_BUYER_COND_RETURN.search(txt))
     ):
         if has_order_ctx and re.search(r"(?:уже\s*(?:юза|использова|введ|привязан)|тут\s+привязк|привязка\s+есть|промо\s*(?:юза|введ|использова))", txt, re.I):
@@ -8248,14 +8654,31 @@ def _ai_route_by_rules(
         need_esc = bool(re.search(r"(нету|нет\b|не\s+найден|кик|не\s+могу|уже\s+привязан)", txt, re.I))
         return f"{tag} {body}", need_esc, "инструкция входа / Новая авторизация"
 
-    # 8.5. Вопрос после покупки про баланс / уровень / имущество / не тот аккаунт
+    # 8.5. Вопрос после покупки про баланс / уровень / имущество / «там ничего нет»
     if _RE_BUYER_MISSING_ASSETS.search(txt):
+        if gave_loot_hint:
+            body = (
+                "Got it — since 'Loot/Rewards' ('Добыча') is also empty, please upload a video from the moment of purchase (showing login and empty 'Добыча') or a screenshot to YouTube / Google Drive and send the link here — calling the seller now!"
+                if is_en else
+                "Понял, раз в разделе «Добыча» тоже пусто — запишите или залейте видео с момента покупки (где виден вход и пустая «Добыча») на YouTube, Google Диск или Яндекс Диск и скиньте ссылку сюда, уже зову продавца!"
+            )
+            return f"{tag} {body}", True, "повторное уточнение по добыче"
         body = (
             "Check the 'Loot/Rewards' ('Добыча') section in game first — currency, XP and items are often stored there! If it's empty or something doesn't match, upload a video from the moment of purchase (showing login and 'Добыча') to YouTube / Google Drive and send the link here — calling the seller now!"
             if is_en else
             "Проверь сначала раздел «Добыча» (Награды) в игре — вирты, XP для уровня и вещи обычно лежат там! Если там пусто или данные не совпадают — залей видео с момента покупки (с проверкой входа и «Добычи») на YouTube, Google Диск или Яндекс Диск (доступ по ссылке) и отправь сюда в чат, я позвал продавца!"
         )
         return f"{tag} {body}", True, "вопрос по балансу/уровню/имуществу"
+
+    # 8.8. Предпродажный запрос цены, сервера или вставленная карточка лота (подбор по реальным лотам без траты лимита LLM)
+    lot_match = _ai_match_lots_reply(
+        txt,
+        recent_msgs,
+        is_en=is_en,
+        allow_pure_server=(not has_order_ctx or was_conf),
+    )
+    if lot_match is not None:
+        return lot_match
 
     # 9. Короткое приветствие без конкретного вопроса
     if _RE_BUYER_GREETING.match(txt):
@@ -8352,10 +8775,13 @@ def _is_buyer_looping(chat_id: int, buyer_text: str) -> bool:
         old_w = {w for w in re.findall(r"[a-zа-яё0-9]{3,}", old.lower())}
         if len(old_w) < 2:
             continue
+        # Вставка сначала заголовка, а затем полного описания лота — это уточнение, а не зацикливание
+        if len(words) > len(old_w) * 2.2 or len(old_w) > len(words) * 2.2:
+            continue
         inter = len(words & old_w)
         union = len(words | old_w)
         min_len = min(len(words), len(old_w))
-        if inter >= 2 and ((union and inter / union >= 0.48) or (min_len and inter / min_len >= 0.66)):
+        if inter >= 2 and ((union and inter / union >= 0.52) or (min_len and inter / min_len >= 0.72)):
             similar += 1
     return similar >= 3
 
@@ -8393,6 +8819,7 @@ def _parse_ai_reply(
     need_intro: bool,
     buyer_text: str,
     has_order: bool | None = None,
+    recent_msgs: list | None = None,
 ) -> tuple[str, bool]:
     """Очищает ответ LLM от рассуждений/мусора, определяет эскалацию [NEED_SELLER] и ставит метку ИИ."""
     escalated = bool(re.search(r"\[(NEED_SELLER|STOP_AI)\]", raw_reply, re.I))
@@ -8400,7 +8827,6 @@ def _parse_ai_reply(
     reply = re.sub(r"\s*\[(?:NEED_SELLER|STOP_AI)\]\.?\s*", " ", reply, flags=re.I)
     reply = reply.replace("**", "").replace("__", "")
     has_cyr = bool(re.search(r"[а-яА-ЯёЁ]", buyer_text or ""))
-    has_lat = bool(re.search(r"[a-zA-Z]", buyer_text or ""))
     if has_cyr or re.search(r"[а-яА-ЯёЁ]", reply):
         reply = _RE_LLM_COT_PREFIX.sub("", reply)
     reply = _RE_AI_SELF_PREFIX.sub("", reply)
@@ -8420,7 +8846,8 @@ def _parse_ai_reply(
     ):
         return "", False
 
-    tag = AI_TAG_EN if (has_lat and not has_cyr) else AI_TAG_RU
+    is_en = _detect_buyer_en(buyer_text, recent_msgs, reply_body=reply)
+    tag = AI_TAG_EN if is_en else AI_TAG_RU
     max_body = max(80, LLM_MAX_CHARS - len(tag) - 1)
     body = reply[:max_body].rstrip()
     full_reply = f"{tag} {body}"
@@ -8455,11 +8882,9 @@ def _ai_allow_during_escalation(chat_id: int, buyer_text: str, has_image: bool, 
     return None
 
 
-def _ai_video_fallback_reply(buyer_text: str) -> str:
+def _ai_video_fallback_reply(buyer_text: str, recent_msgs: list | None = None) -> str:
     """Безопасный резервный ответ при сложных вопросах / сбое LLM: запрос видео с покупки + вызов продавца."""
-    has_cyr = bool(re.search(r"[а-яА-ЯёЁ]", buyer_text or ""))
-    has_lat = bool(re.search(r"[a-zA-Z]", buyer_text or ""))
-    if has_lat and not has_cyr:
+    if _detect_buyer_en(buyer_text, recent_msgs):
         return (
             f"{AI_TAG_EN} I'll call the seller to look into this! "
             "If there's an issue with an order or account, please upload a video from the moment of purchase "
@@ -8470,6 +8895,48 @@ def _ai_video_fallback_reply(buyer_text: str) -> str:
         "Если вопрос или проблема с аккаунтом, пожалуйста, залей видео с момента покупки на YouTube, "
         "Google Диск или Яндекс Диск (доступ по ссылке) и отправь сюда в чат."
     )
+
+
+def _ai_safe_fallback_reply(
+    buyer_text: str,
+    has_order_ctx: bool,
+    recent_msgs: list | None = None,
+    escalated_hint: bool = False,
+) -> tuple[str, bool, str] | None:
+    """Гарантирует осмысленный безопасный ответ даже при сбое/402 бесплатной LLM (чтобы чат не оставался без ответа)."""
+    is_en = _detect_buyer_en(buyer_text, recent_msgs)
+    tag = AI_TAG_EN if is_en else AI_TAG_RU
+    lot_match = _ai_match_lots_reply(
+        buyer_text,
+        recent_msgs,
+        is_en=is_en,
+        allow_pure_server=True,
+    )
+    if lot_match is not None:
+        return lot_match
+    txt = (buyer_text or "").strip()
+    if has_order_ctx:
+        if escalated_hint or _RE_ORDER_PROBLEM_HINT.search(txt) or _RE_BUYER_DISPUTE.search(txt):
+            return _ai_video_fallback_reply(buyer_text, recent_msgs), True, "резервный запрос видео + вызов продавца"
+        if re.search(r"[?]|(?:почему|когда|где|как|что|помоги|провер|позови)", txt, re.I):
+            body = (
+                "I've called the seller to check this and reply personally here in chat!"
+                if is_en else
+                "Позову продавца по этому вопросу — он заглянет и ответит здесь в чате!"
+            )
+            return f"{tag} {body}", True, "резервный вызов продавца по заказу"
+        return None
+    # Предпродажный вопрос без заказа: никогда не бросаем покупателя молча
+    lots = [x for x in _get_shop_live_lots() if not _is_guide_lot_title(x.get("title", ""))]
+    prices = [float(x["price"]) for x in lots if x.get("price") is not None]
+    min_pr = fmt_price(min(prices)) if prices else None
+    if is_en:
+        price_hint = f" Current listings start from {min_pr} ₽ with instant 24/7 auto-delivery." if min_pr else ""
+        body = f"I'll call the seller to clarify this for you here in chat!{price_hint}"
+    else:
+        price_hint = f" Сейчас в продаже лоты от {min_pr} ₽ (автовыдача 24/7)." if min_pr else ""
+        body = f"Передал вопрос продавцу — он скоро заглянет и ответит здесь в чате!{price_hint}"
+    return f"{tag} {body}", True, "резервный предпродажный ответ"
 
 
 async def ai_reply_task(chat_id: int):
@@ -8553,11 +9020,10 @@ async def ai_reply_task(chat_id: int):
             looping_buyer = (len(recent_turns) >= 2) and _is_buyer_looping(chat_id, buyer_last_txt)
             hit_hard_cap = (AI_MAX_TURNS > 0) and (len(recent_turns) >= AI_MAX_TURNS - 1)
             if looping_buyer or hit_hard_cap:
-                has_cyr = bool(re.search(r"[а-яА-ЯёЁ]", buyer_last_txt))
-                has_lat = bool(re.search(r"[a-zA-Z]", buyer_last_txt))
+                is_en_loop = _detect_buyer_en(buyer_last_txt)
                 warn_reply = (
                     f"{AI_TAG_EN} To avoid going in circles, I've handed this over to the seller — they'll reply personally soon."
-                    if (has_lat and not has_cyr) else
+                    if is_en_loop else
                     f"{AI_TAG_RU} Чтобы не ходить по кругу, передаю чат продавцу — дальше он ответит сам, как заглянет."
                 )
                 _ai_last_sent[chat_id] = _norm(warn_reply)
@@ -8635,6 +9101,8 @@ async def ai_reply_task(chat_id: int):
             )
             _, _, media_order_ctx = _recent_media_ctx(hist[-12:])
             has_order_ctx = has_real_order or media_order_ctx or bool(_ai_video_state.get(chat_id))
+            if not _get_shop_live_lots():
+                await asyncio.to_thread(_refresh_ai_lots_snapshot_sync)
             routed = _ai_route_by_rules(
                 buyer_last,
                 has_image=only_image or (escalated_active and buyer_has_image),
@@ -8643,7 +9111,12 @@ async def ai_reply_task(chat_id: int):
                 has_manual_seller=has_manual_after_order,
             )
             if routed is not None and escalated_active and _ai_video_state.get(chat_id):
-                if routed[2] in ("критическая жалоба/спор", "инструкция входа / Новая авторизация", "вопрос по балансу/уровню/имуществу"):
+                if routed[2] in (
+                    "критическая жалоба/спор",
+                    "инструкция входа / Новая авторизация",
+                    "вопрос по балансу/уровню/имуществу",
+                    "повторное уточнение по добыче",
+                ):
                     # Не повторяем дословно один и тот же шаблон при повторной реплике — даём LLM ответить по сути
                     routed = None
             rule_reason = ""
@@ -8713,26 +9186,46 @@ async def ai_reply_task(chat_id: int):
                 reply, escalated = ("", False)
                 if raw_reply:
                     llm_wants_stop = _has_stop_ai_tag(raw_reply) and len(recent_turns) >= 3
-                    reply, escalated = _parse_ai_reply(raw_reply, need_intro, buyer_last, has_order=has_order_ctx)
+                    reply, escalated = _parse_ai_reply(
+                        raw_reply,
+                        need_intro,
+                        buyer_last,
+                        has_order=has_order_ctx,
+                        recent_msgs=hist[-12:],
+                    )
                     if len(recent_turns) < 3 and reply and re.search(r"ходить по кругу", reply, re.I):
                         reply = ""
                 if not reply:
                     if escalated_active:
-                        reply = (
-                            f"{AI_TAG_RU} Продавец уже получил уведомление и скоро проверит твой заказ и данные — подожди чуть-чуть, он ответит здесь в чате!"
-                            if has_order_ctx else
-                            f"{AI_TAG_RU} Продавец уже уведомлён и как освободится, уточнит всё по лоту здесь в чате!"
-                        )
+                        is_en_esc = _detect_buyer_en(buyer_last, hist[-12:])
+                        tag_esc = AI_TAG_EN if is_en_esc else AI_TAG_RU
+                        if is_en_esc:
+                            reply = (
+                                f"{tag_esc} The seller is already notified and will check your order shortly — please wait a bit, they'll reply here!"
+                                if has_order_ctx else
+                                f"{tag_esc} The seller is already notified and will check the listing details and reply here soon!"
+                            )
+                        else:
+                            reply = (
+                                f"{tag_esc} Продавец уже получил уведомление и скоро проверит твой заказ и данные — подожди чуть-чуть, он ответит здесь в чате!"
+                                if has_order_ctx else
+                                f"{tag_esc} Продавец уже уведомлён и как освободится, уточнит всё по лоту здесь в чате!"
+                            )
                         escalated = True
                         rule_reason = "повторное подтверждение эскалации"
-                    elif escalated or _RE_ORDER_PROBLEM_HINT.search(buyer_last):
-                        reply = _ai_video_fallback_reply(buyer_last)
-                        escalated = True
-                        rule_reason = "резервный запрос видео + вызов продавца"
-                        log.info("AI: чат %s — использован резервный запрос видео + вызов продавца", chat_id)
                     else:
-                        log.warning("AI: чат %s пропущен — ответ пустой/отфильтрован: %.120s", chat_id, raw_reply or "")
-                        return
+                        fb = _ai_safe_fallback_reply(
+                            buyer_last,
+                            has_order_ctx,
+                            hist[-12:],
+                            escalated_hint=escalated,
+                        )
+                        if fb is not None:
+                            reply, escalated, rule_reason = fb
+                            log.info("AI: чат %s — использован безопасный резерв (%s)", chat_id, rule_reason)
+                        else:
+                            log.warning("AI: чат %s пропущен — ответ пустой/отфильтрован: %.120s", chat_id, raw_reply or "")
+                            return
             last_ours = next((m for m in reversed(msgs) if m.author_id == acc.id), None)
             if last_ours is not None:
                 if _norm((last_ours.text or "").replace(bot_char, "", 1)) == _norm(reply):
