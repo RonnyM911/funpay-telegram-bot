@@ -1309,6 +1309,82 @@ class TestMiniAppFixes(unittest.TestCase):
                     srv_f._last_res = await srv_f._api_chats("", "tag:dispute", False)
                     self.assertEqual(ids_of("tag:dispute"), [802])
                 asyncio.run(_check_chat_filters())
+
+                # 18) Склейка серии быстрых сообщений покупателя и доотправка во время _ai_in_flight / cooldown
+                txt1, hi1, oi1, sc1 = bot._ai_collect_buyer_burst([
+                    SimpleNamespace(author_id=1, text="чем помочь?", type=MT.NON_SYSTEM, image_link=None),
+                    SimpleNamespace(author_id=200, text="привет", type=MT.NON_SYSTEM, image_link=None),
+                    SimpleNamespace(author_id=200, text="акк в продаже еще?", type=MT.NON_SYSTEM, image_link=None),
+                ], 1)
+                self.assertEqual(txt1, "привет\nакк в продаже еще?")
+                self.assertEqual(sc1, 1)  # приветствие не дублирует счётчик тем
+
+                txt2, hi2, oi2, sc2 = bot._ai_collect_buyer_burst([
+                    SimpleNamespace(author_id=200, text="", type=MT.NON_SYSTEM, image_link="https://img/1.jpg"),
+                    SimpleNamespace(author_id=200, text="какой сервер и уровень?", type=MT.NON_SYSTEM, image_link=None),
+                    SimpleNamespace(author_id=200, text="и почта привязана?", type=MT.NON_SYSTEM, image_link=None),
+                ], 1)
+                self.assertTrue(hi2)
+                self.assertFalse(oi2)
+                self.assertEqual(sc2, 2)
+                self.assertIn("сервер", txt2)
+                self.assertIn("почта", txt2)
+
+                async def _check_sched_burst():
+                    cid_s = 90901
+                    orig_inflight = set(bot._ai_in_flight)
+                    orig_extra = dict(bot._ai_in_flight_extra)
+                    orig_pend = dict(bot._ai_pending)
+                    orig_last_rep = dict(bot._ai_last_reply)
+                    orig_llm_en2 = bot.LLM_ENABLED
+                    orig_msg_ts = dict(bot._ai_msg_times)
+                    orig_rec_m = dict(bot._ai_recent_buyer_msgs)
+                    orig_rep_c = dict(bot._ai_repeat_count)
+                    orig_last_bn = dict(bot._ai_last_buyer_norm)
+                    delays = []
+                    async def _fake_task(cid, delay_override=None, merge_attempt=0):
+                        delays.append(delay_override)
+                        await asyncio.sleep(0.5)
+                    orig_task_fn = bot.ai_reply_task
+                    try:
+                        bot.LLM_ENABLED = 1
+                        bot.ai_reply_task = _fake_task
+                        bot._ai_in_flight.add(cid_s)
+                        bot._ai_in_flight_extra.pop(cid_s, None)
+                        bot._ai_schedule(cid_s, "и еще вопрос", "BuyerX")
+                        self.assertEqual(bot._ai_in_flight_extra.get(cid_s), 1)
+                        bot._ai_in_flight.discard(cid_s)
+                        # Во время короткого cooldown не выкидывает сообщение, а планирует с задержкой
+                        bot._ai_last_reply[cid_s] = bot.time.time()
+                        bot._ai_schedule(cid_s, "привет", "BuyerX")
+                        await asyncio.sleep(0)
+                        self.assertGreaterEqual(delays[-1], 5.0)
+                        t = bot._ai_pending.get(cid_s)
+                        if t and not t.done():
+                            t.cancel()
+                    finally:
+                        bot.ai_reply_task = orig_task_fn
+                        bot._ai_in_flight.clear()
+                        bot._ai_in_flight.update(orig_inflight)
+                        bot._ai_in_flight_extra.clear()
+                        bot._ai_in_flight_extra.update(orig_extra)
+                        for t in list(bot._ai_pending.values()):
+                            if t and not t.done() and t not in orig_pend.values():
+                                t.cancel()
+                        bot._ai_pending.clear()
+                        bot._ai_pending.update(orig_pend)
+                        bot._ai_last_reply.clear()
+                        bot._ai_last_reply.update(orig_last_rep)
+                        bot.LLM_ENABLED = orig_llm_en2
+                        bot._ai_msg_times.clear()
+                        bot._ai_msg_times.update(orig_msg_ts)
+                        bot._ai_recent_buyer_msgs.clear()
+                        bot._ai_recent_buyer_msgs.update(orig_rec_m)
+                        bot._ai_repeat_count.clear()
+                        bot._ai_repeat_count.update(orig_rep_c)
+                        bot._ai_last_buyer_norm.clear()
+                        bot._ai_last_buyer_norm.update(orig_last_bn)
+                asyncio.run(_check_sched_burst())
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc

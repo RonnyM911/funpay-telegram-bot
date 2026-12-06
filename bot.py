@@ -185,8 +185,8 @@ LLM_ENABLED = int(os.getenv("LLM_ENABLED", "0"))
 LLM_API_URL = os.getenv("LLM_API_URL", "https://text.pollinations.ai/openai")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "openai")
-LLM_REPLY_DELAY = float(os.getenv("LLM_REPLY_DELAY", "2.5"))
-LLM_COOLDOWN = float(os.getenv("LLM_COOLDOWN", "15"))
+LLM_REPLY_DELAY = float(os.getenv("LLM_REPLY_DELAY", "3.5"))
+LLM_COOLDOWN = float(os.getenv("LLM_COOLDOWN", "5"))
 LLM_MAX_CHARS = int(os.getenv("LLM_MAX_CHARS", "450"))
 LLM_HISTORY = int(os.getenv("LLM_HISTORY", "20"))
 # {order} — номер заказа, {buyer} — ник покупателя, {hours} — срок в часах
@@ -2744,6 +2744,7 @@ def _ai_reset_chat_limits(chat_id: int):
     _ai_repeat_count.pop(chat_id, None)
     _ai_recent_buyer_msgs.pop(chat_id, None)
     _ai_last_buyer_norm.pop(chat_id, None)
+    _ai_in_flight_extra.pop(chat_id, None)
 
 
 def _ai_rearm_task(chat_id: int, cancelled=None):
@@ -7720,6 +7721,7 @@ _ai_last_buyer_norm: dict[int, str] = {}       # прошлый текст по�
 _ai_recent_buyer_msgs: dict[int, list[str]] = {}  # последние реплики покупателя (для выявления зацикливания)
 _ai_repeat_count: dict[int, int] = {}          # подряд одинаковых сообщений
 _ai_in_flight: set[int] = set()                # чаты, где AI уже вышел из дебаунса и генерирует/отправляет ответ
+_ai_in_flight_extra: dict[int, int] = {}       # число доп. сообщений покупателя, пришедших пока AI генерировал ответ
 _ai_lock: asyncio.Lock | None = None           # сериализуем запросы, чтобы не ловить 402/429
 
 
@@ -9074,11 +9076,54 @@ def _ai_safe_fallback_reply(
     return f"{tag} {body}", True, "резервный предпродажный ответ"
 
 
-async def ai_reply_task(chat_id: int):
-    """Отложенный AI-ответ в чат: собирает контекст, спрашивает LLM, шлёт."""
+def _ai_collect_buyer_burst(msgs: list, my_id: int | None, order_mtypes: tuple = ()) -> tuple[str, bool, bool, int]:
+    """Склеивает все последние подряд идущие сообщения покупателя (после последнего нашего ответа/заказа).
+
+    Возвращает (combined_text, has_any_image, only_images, substantive_count).
+    """
+    burst: list = []
+    for m in reversed(msgs or []):
+        mtype = getattr(m, "type", enums.MessageTypes.NON_SYSTEM)
+        aid = getattr(m, "author_id", None)
+        if mtype is not enums.MessageTypes.NON_SYSTEM:
+            eff = effective_type(getattr(m, "text", None), mtype) if aid in (0, None) else mtype
+            if order_mtypes and (mtype in order_mtypes or eff in order_mtypes):
+                break
+            continue
+        if aid == my_id:
+            break
+        raw_t = (getattr(m, "text", None) or "").strip()
+        if not raw_t and not getattr(m, "image_link", None):
+            continue
+        burst.append(m)
+    burst.reverse()
+    texts: list[str] = []
+    has_img = False
+    for m in burst:
+        if getattr(m, "image_link", None):
+            has_img = True
+        t = (getattr(m, "text", None) or "").strip()
+        if t and t not in ("Изображение", "🖼 Изображение", "[изображение/скриншот]"):
+            texts.append(t)
+    only_img = has_img and not texts
+    combined = "\n".join(texts).strip() or ("[изображение/скриншот]" if has_img else "")
+    substantive = 0
+    for t in texts:
+        tl = t.strip()
+        if not tl or _RE_BUYER_GREETING.match(tl) or re.fullmatch(r"[?!.,\s]+", tl):
+            continue
+        substantive += 1
+    return combined, has_img, only_img, substantive
+
+
+async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge_attempt: int = 0):
+    """Отложенный AI-ответ в чат: собирает серию реплик, спрашивает LLM/правила, шлёт."""
     global tg, _ai_lock
+    rearm_merge = False
+    sent_now = False
     try:
-        await asyncio.sleep(LLM_REPLY_DELAY)
+        wait_s = LLM_REPLY_DELAY if delay_override is None else max(0.5, float(delay_override))
+        await asyncio.sleep(wait_s)
         if not LLM_ENABLED:
             log.info("AI: чат %s пропущен — AI выключен", chat_id)
             return
@@ -9098,6 +9143,7 @@ async def ai_reply_task(chat_id: int):
             _ai_lock = asyncio.Lock()
         _ai_in_flight.add(chat_id)
         async with _ai_lock:
+            _ai_in_flight_extra.pop(chat_id, None)
             if not LLM_ENABLED:
                 log.info("AI: чат %s пропущен — AI выключен", chat_id)
                 return
@@ -9205,13 +9251,6 @@ async def ai_reply_task(chat_id: int):
                 log.info("AI: чат %s пропущен — обнаружено сообщение модерации/арбитража FunPay", chat_id)
                 return
 
-            buyer_last = ""
-            buyer_has_image = False
-            if last_non_sys is not None and last_non_sys.author_id != acc.id:
-                buyer_has_image = bool(getattr(last_non_sys, "image_link", None))
-                buyer_last = (last_non_sys.text or "").strip() or "[изображение/скриншот]"
-
-            only_image = buyer_has_image and buyer_last in ("", "Изображение", "🖼 Изображение", "[изображение/скриншот]")
             _order_mtypes = tuple(
                 t for t in (
                     getattr(enums.MessageTypes, "ORDER_PURCHASED", None),
@@ -9221,6 +9260,14 @@ async def ai_reply_task(chat_id: int):
                     getattr(enums.MessageTypes, "PARTIAL_REFUND", None),
                 ) if t is not None
             )
+            buyer_last, buyer_has_image, only_image, substantive_cnt = _ai_collect_buyer_burst(
+                msgs, acc.id, _order_mtypes
+            )
+            if not buyer_last and last_non_sys is not None and last_non_sys.author_id != acc.id:
+                buyer_has_image = bool(getattr(last_non_sys, "image_link", None))
+                buyer_last = (last_non_sys.text or "").strip() or "[изображение/скриншот]"
+                only_image = buyer_has_image and buyer_last in ("", "Изображение", "🖼 Изображение", "[изображение/скриншот]")
+
             has_real_order = (
                 (now_chk - _recent_purchase_chat_ts.get(chat_id, 0) < 3600)
                 or any(
@@ -9248,6 +9295,19 @@ async def ai_reply_task(chat_id: int):
                 has_order=has_order_ctx,
                 has_manual_seller=has_manual_after_order,
             )
+            rule_backup = None
+            if routed is not None and substantive_cnt >= 2:
+                # Если покупатель задал >=2 содержательных реплик/вопросов подряд, не режем ответ
+                # частным шаблоном на одну из тем — даём LLM ответить на все вопросы разом
+                critical_burst_rules = (
+                    "отключение AI по просьбе покупателя",
+                    "покупатель прислал видео/скриншот",
+                    "покупатель прислал скриншот (подсказка + вызов продавца)",
+                    "критическая жалоба/спор",
+                )
+                if routed[2] not in critical_burst_rules:
+                    rule_backup = routed
+                    routed = None
             if routed is not None and escalated_active and _ai_video_state.get(chat_id):
                 if routed[2] in (
                     "критическая жалоба/спор",
@@ -9265,6 +9325,11 @@ async def ai_reply_task(chat_id: int):
             else:
                 need_intro = False
                 sys_prompt = AI_SYSTEM_PROMPT + _shop_context_snippet()
+                if substantive_cnt >= 2:
+                    sys_prompt += (
+                        "\n[СЕРИЯ СООБЩЕНИЙ: Покупатель отправил несколько сообщений подряд — "
+                        "обязательно ответь на КАЖДЫЙ его вопрос и реплику в одном связном ответе, ничего не пропускай.]"
+                    )
                 if latest_orders:
                     sys_prompt += "\n[ПОСЛЕДНИЕ ЗАКАЗЫ/СОБЫТИЯ В ЧАТЕ:\n- " + "\n- ".join(latest_orders) + "]"
                 if seller_notes:
@@ -9334,7 +9399,10 @@ async def ai_reply_task(chat_id: int):
                     if len(recent_turns) < 3 and reply and re.search(r"ходить по кругу", reply, re.I):
                         reply = ""
                 if not reply:
-                    if escalated_active:
+                    if rule_backup is not None:
+                        reply, escalated, rule_reason = rule_backup
+                        log.info("AI: чат %s — использован резервный шаблон серии (%s)", chat_id, rule_reason)
+                    elif escalated_active:
                         is_en_esc = _detect_buyer_en(buyer_last, hist[-12:])
                         tag_esc = AI_TAG_EN if is_en_esc else AI_TAG_RU
                         if is_en_esc:
@@ -9372,8 +9440,14 @@ async def ai_reply_task(chat_id: int):
             if time.time() < _ai_manual_pause_until.get(chat_id, 0):
                 log.info("AI: чат %s отменён перед отправкой — продавец уже ответил вручную", chat_id)
                 return
+            if _ai_in_flight_extra.get(chat_id, 0) > 0 and merge_attempt < 2:
+                _ai_in_flight_extra.pop(chat_id, None)
+                rearm_merge = True
+                log.info("AI: покупатель дописал в чат %s во время генерации — склеиваю и переотвечу сразу на всё", chat_id)
+                return
             _ai_last_sent[chat_id] = _norm(reply)
             await asyncio.to_thread(send_funpay_message, chat_id, reply, True)
+            sent_now = True
             now_ts = time.time()
             _ai_last_reply[chat_id] = now_ts
             _ai_reply_times.setdefault(chat_id, []).append(now_ts)
@@ -9453,6 +9527,15 @@ async def ai_reply_task(chat_id: int):
         log.exception("Ошибка AI-ответа в чат %s", chat_id)
     finally:
         _ai_in_flight.discard(chat_id)
+        had_extra = _ai_in_flight_extra.pop(chat_id, 0) > 0
+        if (rearm_merge or (sent_now and had_extra)) and LLM_ENABLED and time.time() >= _ai_muted_until.get(chat_id, 0):
+            cur_t = _ai_pending.get(chat_id)
+            if cur_t is None or cur_t.done() or cur_t is asyncio.current_task():
+                next_delay = 1.2 if rearm_merge else max(2.0, LLM_COOLDOWN)
+                next_attempt = merge_attempt + 1 if rearm_merge else 0
+                _ai_pending[chat_id] = asyncio.create_task(
+                    ai_reply_task(chat_id, delay_override=next_delay, merge_attempt=next_attempt)
+                )
 
 
 async def _notify_spam_mute(chat_id: int, reason: str):
@@ -9500,8 +9583,8 @@ def _ai_schedule(chat_id: int, msg_text: str = "", author: str = "", raw_html: s
 
     norm_msg = _norm(msg_text)
     times = [t for t in _ai_msg_times.get(chat_id, []) if now - t < AI_SPAM_WINDOW]
-    # Склейка дробления одной мысли подряд (< 1.5 с) не должна засчитываться как спам-атака
-    if not times or (now - times[-1] >= 1.5):
+    # Склейка дробления одной мысли подряд (< 2.5 с) не должна засчитываться как спам-атака
+    if not times or (now - times[-1] >= 2.5):
         times.append(now)
     _ai_msg_times[chat_id] = times
 
@@ -9563,18 +9646,30 @@ def _ai_schedule(chat_id: int, msg_text: str = "", author: str = "", raw_html: s
         esc_followup in ("материалы присланы", "покупатель без записи", "отключение AI по просьбе покупателя")
         or (has_img_hint and _ai_video_state.get(chat_id) != "buyer_sent_media")
     )
-    if not bypass_cooldown and now - _ai_last_reply.get(chat_id, 0) < LLM_COOLDOWN:
-        log.info("AI: чат %s на кулдауне %.0f с — пропускаю", chat_id, LLM_COOLDOWN)
+    if chat_id in _ai_in_flight:
+        _ai_in_flight_extra[chat_id] = _ai_in_flight_extra.get(chat_id, 0) + 1
+        log.info("AI: чат %s уже формирует ответ — зафиксировал доп. сообщение для склейки/доответа", chat_id)
         return
+    cd_left = 0.0 if bypass_cooldown else max(0.0, LLM_COOLDOWN - (now - _ai_last_reply.get(chat_id, 0)))
+    raw_stripped = (msg_text or "").strip()
+    is_short_starter = bool(
+        raw_stripped
+        and not has_img_hint
+        and "?" not in raw_stripped
+        and (
+            _RE_BUYER_GREETING.match(raw_stripped)
+            or _RE_BUYER_CONFUSED_PING.match(raw_stripped)
+            or len(norm_msg) <= 8
+        )
+    )
+    base_delay = max(LLM_REPLY_DELAY, 5.0) if is_short_starter else LLM_REPLY_DELAY
+    delay = max(base_delay, cd_left)
     old = _ai_pending.get(chat_id)
     if old is not None and not old.done():
-        if chat_id in _ai_in_flight:
-            log.info("AI: чат %s уже отправляет ответ — не отменяю текущий запрос", chat_id)
-            return
         old.cancel()  # покупатель дописывает во время паузы дебаунса — сдвигаем таймер
-    log.info("AI: запланирован ответ в чат %s (через %.0f с)", chat_id, LLM_REPLY_DELAY)
+    log.info("AI: запланирован ответ в чат %s (через %.1f с)", chat_id, delay)
     _ai_loop_ref = asyncio.get_running_loop()
-    _ai_pending[chat_id] = asyncio.create_task(ai_reply_task(chat_id))
+    _ai_pending[chat_id] = asyncio.create_task(ai_reply_task(chat_id, delay_override=delay))
 
 
 async def handle_event(event):
