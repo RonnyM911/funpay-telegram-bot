@@ -568,12 +568,11 @@ def fetch_user_online(uid) -> tuple[bool, str]:
         return cached[1], cached[2]
     online, status = False, ""
     try:
-        s = _requests.Session()
-        s.cookies.set("golden_key", acc.golden_key, domain="funpay.com")
-        r = s.get(
-            f"https://funpay.com/users/{uid_i}/",
-            headers={"user-agent": USER_AGENT or DEFAULT_UA, "accept": "text/html,application/xhtml+xml"},
-            timeout=15,
+        r = _acc_method_retry(
+            "get",
+            f"users/{uid_i}/",
+            {"accept": "text/html,application/xhtml+xml"},
+            {},
         )
         html = r.content.decode("utf-8", "replace")
         online = bool(re.search(r'class="media media-user[^"]*\bonline\b', html))
