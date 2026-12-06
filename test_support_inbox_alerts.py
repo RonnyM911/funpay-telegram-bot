@@ -612,7 +612,16 @@ class TestMiniAppFixes(unittest.TestCase):
             self.assertIsInstance(btn, _InlineBtn)
             self.assertEqual(btn.text, "📱 Заказ в Mini App")
             self.assertIsInstance(btn.type, _InlineWv)
-            self.assertEqual(btn.type.url, "https://miniapp.example.com?tab=order&order_id=ABC")
+            self.assertEqual(
+                btn.type.url,
+                "https://miniapp.example.com/open/order/ABC?tab=order&order_id=ABC#tab=order&order_id=ABC",
+            )
+
+            btn_chat = bot._webapp_btn("📱 В Mini App", "tab=chat&chat_id=307382320")
+            self.assertEqual(
+                btn_chat.type.url,
+                "https://miniapp.example.com/open/chat/307382320?tab=chat&chat_id=307382320#tab=chat&chat_id=307382320",
+            )
 
             # 2. Telethon 1.36–1.40 fallback: KeyboardButtonWebView
             class _LegacyBtn:
