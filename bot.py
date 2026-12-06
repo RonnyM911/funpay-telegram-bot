@@ -761,7 +761,7 @@ def patch_account_method(acc: Account):
         if "runner/" in link:
             req_val = payload.get("request") if isinstance(payload, dict) else None
             is_readonly_node = (req_val is False) or (isinstance(req_val, str) and req_val.strip().lower() == "false")
-            interval = 0.32 if is_readonly_node else MIN_REQUEST_INTERVAL
+            interval = 0.22 if is_readonly_node else MIN_REQUEST_INTERVAL
         else:
             interval = MIN_GET_INTERVAL
 

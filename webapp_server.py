@@ -34,7 +34,7 @@ MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB hard cap (protects 256 MB Kerit RAM)
 INIT_DATA_MAX_AGE = 86400         # 24 hours
 
 _CHAT_THANKS_RE = re.compile(
-    r"(спасибо|спс|благодар|thanks|thx|работает|заш[её]л|вс[её]\s*ок|норм|отлично|молод|топ|решено|всё\s+хорошо)",
+    r"(спасибо|спс|благодар|thanks|thx|(?<!не\s)работает|(?<!не\s)заш[её]л|(?<!не\s)решено|вс[её]\s*ок|норм|отлично|молод|топ|всё\s+хорошо)",
     re.I,
 )
 _RU_MONTHS_NUM = {
@@ -646,6 +646,7 @@ class MiniAppServer:
         self._chat_uids: dict[int, int] = {}
         self._chat_online_cache: dict[int, tuple[float, bool, str]] = {}
         self._chat_problem_cache: dict[int, tuple[float, tuple, dict]] = {}
+        self._order_review_cache: dict[str, tuple[float, int | None, str]] = {}
 
     def _cget(self, key: str, default=None):
         val = self.ctx.get(key, default)
@@ -749,6 +750,8 @@ class MiniAppServer:
             await self._api_tickets_list(False)
             await asyncio.sleep(4.0)
             await self._cached("all_lots_br", 120.0, lambda: self._load_all_lots_safe(only_br=True))
+            await asyncio.sleep(4.0)
+            await self._api_chats_analysis(False, False)
         except Exception as e:
             log.debug("MiniApp prewarm skipped: %s", e)
 
@@ -1263,6 +1266,69 @@ class MiniAppServer:
         r"повторно\s+открыт|открыл\s+спор|жалоб\w*|арбитраж",
         re.I,
     )
+    _CLOSED_SYS_TYPES = {"ORDER_CONFIRMED", "ORDER_CONFIRMED_BY_ADMIN", "REFUND", "PARTIAL_REFUND"}
+    _CLOSED_SYS_TEXT_RE = re.compile(r"подтвердил\s+успешное\s+выполнение|вернул\s+деньги", re.I)
+    _REVIEW_SYS_TYPES = {"NEW_FEEDBACK", "FEEDBACK_CHANGED"}
+    _REVIEW_SYS_TEXT_RE = re.compile(r"(?:написал|изменил)\s+отзыв\s+к\s+заказу", re.I)
+    _ORDER_ID_HASH_RE = re.compile(r"#([A-Z0-9]{6,12})\b", re.I)
+    _FAST_SKIP_LAST_RE = re.compile(
+        r"^(?:спасибо,\s*что\s+подтвердили\s+заказ|огромное\s+спасибо\s+за\s+отзыв)|"
+        r"подтвердил\s+успешное\s+выполнение\s+заказа|вернул\s+деньги\s+покупател",
+        re.I,
+    )
+
+    def _extract_order_review(self, acc, text: str, msg_obj=None) -> tuple[int | None, str, str]:
+        """Достаёт оценку (1..5), текст отзыва и ID заказа из текста/кэша/FunPay get_order."""
+        m_oid = self._ORDER_ID_HASH_RE.search(text or "")
+        oid = m_oid.group(1).upper() if m_oid else ""
+        stars: int | None = None
+        rev_txt = ""
+        m_st = re.search(r"\((\d)\s*/\s*5\)", text or "")
+        if not m_st and msg_obj is not None:
+            raw_h = str(getattr(msg_obj, "html", None) or getattr(msg_obj, "raw_html", "") or "")
+            m_st = re.search(r"rating-(\d)|\((\d)\s*/\s*5\)", raw_h, re.I)
+        if m_st:
+            g = next((x for x in m_st.groups() if x), None)
+            if g and g.isdigit():
+                stars = int(g)
+        if stars is not None or not oid:
+            return stars, rev_txt, oid
+
+        cache_rec = self._order_review_cache.get(oid)
+        if cache_rec is not None and (time.time() - cache_rec[0]) < 600.0:
+            return cache_rec[1], cache_rec[2], oid
+
+        orders_cache = self.ctx.get("orders_acc_cache") or {}
+        orders_lock = self.ctx.get("_orders_acc_lock")
+        try:
+            if orders_lock:
+                with orders_lock:
+                    cached_o = orders_cache.get(oid)
+            else:
+                cached_o = orders_cache.get(oid)
+            if isinstance(cached_o, dict):
+                c_stars = cached_o.get("review_stars") or cached_o.get("stars")
+                if c_stars is not None:
+                    stars = int(c_stars)
+                    rev_txt = str(cached_o.get("review_text") or "")[:160]
+                    self._order_review_cache[oid] = (time.time(), stars, rev_txt)
+                    return stars, rev_txt, oid
+        except Exception:
+            pass
+
+        if acc and hasattr(acc, "get_order"):
+            try:
+                ord_obj = acc.get_order(oid)
+                rev = getattr(ord_obj, "review", None)
+                if rev is not None:
+                    r_st = getattr(rev, "stars", None)
+                    if r_st is not None:
+                        stars = int(r_st)
+                    rev_txt = (getattr(rev, "text", None) or "").strip()[:160]
+                self._order_review_cache[oid] = (time.time(), stars, rev_txt)
+            except Exception:
+                pass
+        return stars, rev_txt, oid
 
     def _fetch_chat_header_info(self, chat_id: int) -> tuple[int, bool, str, str]:
         """Читает .chat-header со страницы /chat/?node=<id>: (buyer_uid, online, online_status, avatar)."""
@@ -1299,12 +1365,18 @@ class MiniAppServer:
         return buyer_uid, online, status, avatar
 
     def _chat_problem(self, cid: int, name: str, note: dict, chat_row: dict | None = None) -> dict:
-        """Разбирает переписку чата: есть ли нерешённый спор/проблема и на ком ход."""
+        """Разбирает переписку чата: учитывает закрытие заказа и пост-подтверждённую активность/отзывы."""
         acc = self._acc()
         my_id = getattr(acc, "id", None)
         is_complaint = self.ctx.get("is_buyer_complaint")
         ignored = self.ctx.get("ignored_user_ids") or set()
         out = {"kind": "ok", "since_min": None, "last_buyer": "", "last_mine": "", "buyer_uid": self._chat_uids.get(cid) or None}
+
+        tag = note.get("tag")
+        if tag == "done":
+            out["kind"] = "done"
+            return out
+
         try:
             if hasattr(acc, "get_chat_history_full"):
                 msgs = acc.get_chat_history_full(cid, name)
@@ -1314,10 +1386,51 @@ class MiniAppServer:
             out["kind"] = "unknown"
             out["error"] = str(e)[:120]
             return out
+
+        msg_list = list(msgs or [])
+        all_other_uids: set[int] = set()
+        open_oids: set[str] = set()
+        clean_close_boundary = -1
+
+        for idx_m, m in enumerate(msg_list):
+            mtype = getattr(m, "type", None)
+            mtype_name = str(getattr(mtype, "name", "NON_SYSTEM")) if mtype is not None else "NON_SYSTEM"
+            text = (getattr(m, "text", None) or "").strip()
+            aid = getattr(m, "author_id", None)
+            if mtype_name != "NON_SYSTEM" or aid == 0:
+                m_oid = self._ORDER_ID_HASH_RE.search(text)
+                oid_tok = m_oid.group(1).upper() if m_oid else "__anon__"
+                if mtype_name in ("ORDER_PURCHASED", "ORDER_REOPENED") or re.search(r"оплатил\s+заказ|повторно\s+открыт", text, re.I):
+                    open_oids.add(oid_tok)
+                elif mtype_name in self._CLOSED_SYS_TYPES or self._CLOSED_SYS_TEXT_RE.search(text):
+                    open_oids.discard(oid_tok)
+                    if not open_oids:
+                        clean_close_boundary = idx_m
+                continue
+            if aid and aid != my_id and aid not in ignored:
+                try:
+                    aid_int = int(aid)
+                    if aid_int > 0:
+                        all_other_uids.add(aid_int)
+                except (TypeError, ValueError):
+                    pass
+
+        if len(all_other_uids) == 1 and not out.get("buyer_uid"):
+            b_uid_known = next(iter(all_other_uids))
+            out["buyer_uid"] = b_uid_known
+            self._chat_uids[cid] = b_uid_known
+
+        scoped_msgs = msg_list[clean_close_boundary + 1:] if clean_close_boundary >= 0 else msg_list
+
         seq = []
         has_open_arb = False
         last_sys_text = ""
-        for m in (msgs or []):
+        bad_review = False
+        bad_rev_seq_idx = 0
+        bad_rev_label = ""
+        last_rev_msg = None
+
+        for idx_s, m in enumerate(scoped_msgs):
             mtype = getattr(m, "type", None)
             mtype_name = str(getattr(mtype, "name", "NON_SYSTEM")) if mtype is not None else "NON_SYSTEM"
             text = (getattr(m, "text", None) or "").strip()
@@ -1326,8 +1439,58 @@ class MiniAppServer:
                 if self._ANALYSIS_SYS_ARB_RE.search(text):
                     has_open_arb = True
                     last_sys_text = text[:160]
-                elif re.search(r"подтвердил\s+успешное\s+выполнение|вернул\s+деньги", text, re.I):
+                elif mtype_name in self._CLOSED_SYS_TYPES or self._CLOSED_SYS_TEXT_RE.search(text):
                     has_open_arb = False
+
+                if mtype_name == "FEEDBACK_DELETED" or "удалил отзыв" in text.lower():
+                    bad_review = False
+                    bad_rev_label = ""
+                    last_rev_msg = None
+                elif mtype_name in self._REVIEW_SYS_TYPES or self._REVIEW_SYS_TEXT_RE.search(text):
+                    # В FunPay бот шлёт «Огромное спасибо за отзыв!» только при оценке >= 4★
+                    bot_thanked = False
+                    for nxt in scoped_msgs[idx_s + 1:]:
+                        nt = getattr(nxt, "type", None)
+                        nt_name = str(getattr(nt, "name", "NON_SYSTEM")) if nt is not None else "NON_SYSTEM"
+                        nt_txt = (getattr(nxt, "text", None) or "").strip().lower()
+                        if nt_name in self._REVIEW_SYS_TYPES or nt_name == "FEEDBACK_DELETED":
+                            break
+                        if getattr(nxt, "author_id", None) == my_id and "огромное спасибо за отзыв" in nt_txt:
+                            bot_thanked = True
+                            break
+                    if bot_thanked:
+                        stars, rev_txt, rev_oid = 5, "", ""
+                    else:
+                        stars, rev_txt, rev_oid = self._extract_order_review(acc, text, m)
+                    if stars is not None and 0 < stars < 4:
+                        bad_review = True
+                        bad_rev_seq_idx = len(seq)
+                        last_rev_msg = m
+                        bad_rev_label = (
+                            f"⚠️ Отзыв {stars}/5"
+                            + (f" к #{rev_oid}" if rev_oid else "")
+                            + (f": {rev_txt[:90]}" if rev_txt else "")
+                        )
+                    elif (
+                        stars is None
+                        and rev_txt
+                        and (
+                            (callable(is_complaint) and is_complaint(rev_txt.lower()))
+                            or bool(self._ANALYSIS_EXTRA_PROB_RE.search(rev_txt.lower()))
+                        )
+                    ):
+                        bad_review = True
+                        bad_rev_seq_idx = len(seq)
+                        last_rev_msg = m
+                        bad_rev_label = (
+                            "⚠️ Отзыв"
+                            + (f" к #{rev_oid}" if rev_oid else "")
+                            + f": {rev_txt[:90]}"
+                        )
+                    elif stars is not None and stars >= 4:
+                        bad_review = False
+                        bad_rev_label = ""
+                        last_rev_msg = None
                 continue
             if aid in ignored:
                 continue
@@ -1335,11 +1498,6 @@ class MiniAppServer:
             if not text and not img:
                 continue
             seq.append(m)
-
-        tag = note.get("tag")
-        if tag == "done":
-            out["kind"] = "done"
-            return out
 
         tail = seq[-25:]
         mine = [m for m in tail if getattr(m, "author_id", None) == my_id]
@@ -1362,6 +1520,8 @@ class MiniAppServer:
             out["last_buyer"] = last_sys_text
         out["last_mine"] = (getattr(last_m, "text", "") or "")[:160] if last_m is not None else ""
         ref = last_m if last_m is not None and (last_b is None or tail.index(last_m) > tail.index(last_b)) else last_b
+        if ref is None and last_rev_msg is not None:
+            ref = last_rev_msg
         if ref is not None:
             html_raw = getattr(ref, "html", None) or getattr(ref, "raw_html", "") or ""
             mm = re.search(r'class="[^"]*chat-msg-date[^"]*"[^>]*?(?:title="([^"]+)"|>([^<]+)<)', html_raw, re.I)
@@ -1382,11 +1542,12 @@ class MiniAppServer:
             tx = (getattr(m, "text", "") or "").strip()
             tl = tx.lower()
             has_img = bool(getattr(m, "image_link", None))
-            hit_kw = (callable(is_complaint) and is_complaint(tl)) or bool(self._ANALYSIS_EXTRA_PROB_RE.search(tl))
-            if has_img or (hit_kw and not _CHAT_THANKS_RE.search(tl)):
+            explicit_prob = bool(self._ANALYSIS_EXTRA_PROB_RE.search(tl))
+            hit_kw = (callable(is_complaint) and is_complaint(tl)) or explicit_prob
+            if has_img or explicit_prob or (hit_kw and not _CHAT_THANKS_RE.search(tl)):
                 comp_idx = i
                 comp_msg_txt = "[скриншот]" if has_img and not tx else tx[:160]
-            elif comp_idx >= 0 and _CHAT_THANKS_RE.search(tl) and "?" not in tx:
+            elif comp_idx >= 0 and not explicit_prob and _CHAT_THANKS_RE.search(tl) and "?" not in tx:
                 comp_idx = -1
 
         b_text = (getattr(last_b, "text", "") or "").strip() if last_b is not None else ""
@@ -1395,7 +1556,7 @@ class MiniAppServer:
         is_unread = bool((chat_row or {}).get("unread"))
         unanswered_q = bool(
             buyer_last_overall
-            and not _CHAT_THANKS_RE.search(b_low)
+            and (bool(self._ANALYSIS_EXTRA_PROB_RE.search(b_low)) or not _CHAT_THANKS_RE.search(b_low))
             and (
                 "?" in b_text
                 or is_unread
@@ -1405,7 +1566,10 @@ class MiniAppServer:
         last_b_complaint = (comp_idx >= 0) or unanswered_q
         if comp_msg_txt and out["last_buyer"] and comp_msg_txt != out["last_buyer"]:
             out["last_buyer"] = f"{comp_msg_txt} … {out['last_buyer']}"[:180]
+        if bad_review and bad_rev_label:
+            out["last_buyer"] = f"{bad_rev_label} · {out['last_buyer']}"[:180] if out["last_buyer"] else bad_rev_label[:180]
         mine_after = 0 if buyer_last_overall else (1 if last_m is not None else 0)
+        mine_after_rev = any(getattr(mm, "author_id", None) == my_id for mm in seq[bad_rev_seq_idx:]) if bad_review else False
         m_text = (getattr(last_m, "text", "") or "") if last_m is not None else ""
         m_low = m_text.lower()
         mine_is_ai = "🤖" in m_text[:6] or "ии-помощник" in m_low[:60]
@@ -1415,10 +1579,14 @@ class MiniAppServer:
         )
         if last_b_complaint and mine_after == 0:
             out["kind"] = "buyer_waiting"    # покупатель написал о проблеме / вопрос / скрин — ответа нет
+        elif bad_review and not mine_after_rev:
+            out["kind"] = "buyer_waiting"    # после подтверждения оставлен негативный отзыв (< 4★) без ответа
         elif last_b_complaint and mine_is_escalation:
             out["kind"] = "seller_called"    # ИИ позвал продавца, а продавец ещё не ответил сам
         elif has_open_arb:
             out["kind"] = "arbitration"      # в чате открыт запрос на подтверждение / арбитраж FunPay
+        elif bad_review and out["kind"] == "ok":
+            out["kind"] = "answered"         # продавец ответил на плохой отзыв, ждём исправления / #done
         elif last_b_complaint and not mine_is_ai:
             out["kind"] = "answered"         # продавец ответил вручную, покупатель молчит
         elif last_b_complaint and mine_is_ai and out["kind"] == "ok":
@@ -1482,26 +1650,40 @@ class MiniAppServer:
                 except Exception:
                     pass
             now = time.time()
+            active_esc_cids: set[int] = set()
             for cid, ts_esc in list(esc_map.items()):
-                if now - ts_esc < esc_win and cid and cid not in by_id and not is_banned(cid):
-                    nm = (self.ctx.get("chat_names") or {}).get(cid) or f"Chat #{cid}"
-                    by_id[cid] = {"id": cid, "name": nm, "avatar": self._chat_avatars.get(cid, ""), "time": "", "unread": False}
+                if now - ts_esc < esc_win and cid:
+                    active_esc_cids.add(int(cid))
+                    if cid not in by_id and not is_banned(cid):
+                        nm = (self.ctx.get("chat_names") or {}).get(cid) or f"Chat #{cid}"
+                        by_id[cid] = {"id": cid, "name": nm, "avatar": self._chat_avatars.get(cid, ""), "time": "", "unread": False}
 
             cands = [(c, self._note_payload(f"chat:{c['id']}")) for c in by_id.values()]
             if job is not None:
                 job["total"] = len(cands)
-            sem = asyncio.Semaphore(3)
+            sem = asyncio.Semaphore(5)
 
             async def _one(c, note):
                 try:
                     cid = int(c["id"])
-                    sig = (
-                        str(c.get("last_text") or ""),
-                        bool(c.get("unread")),
-                        str(note.get("tag") or ""),
-                        str(note.get("note") or ""),
-                    )
+                    t_tag = str(note.get("tag") or "")
+                    t_note = str(note.get("note") or "")
+                    last_tx = str(c.get("last_text") or "")
+                    if t_tag == "done":
+                        return c, note, {"kind": "done", "since_min": None, "last_buyer": "", "last_mine": "", "buyer_uid": self._chat_uids.get(cid) or None}
+                    sig = (last_tx, bool(c.get("unread")), t_tag, t_note)
                     if not force:
+                        if (
+                            not c.get("unread")
+                            and t_tag not in open_tags
+                            and not t_note
+                            and cid not in active_esc_cids
+                            and last_tx
+                            and self._FAST_SKIP_LAST_RE.search(last_tx.strip())
+                        ):
+                            prob = {"kind": "ok", "since_min": None, "last_buyer": "", "last_mine": "", "buyer_uid": self._chat_uids.get(cid) or None}
+                            self._chat_problem_cache[cid] = (time.time(), sig, dict(prob))
+                            return c, note, prob
                         cached_p = self._chat_problem_cache.get(cid)
                         if cached_p is not None and (time.time() - cached_p[0]) < 300.0 and cached_p[1] == sig:
                             return c, note, dict(cached_p[2])
@@ -1527,20 +1709,24 @@ class MiniAppServer:
 
             async def _enrich_one(c, note, prob):
                 online, status = (False, "")
-                buid = prob.get("buyer_uid") or self._chat_uids.get(c["id"]) or 0
-                async with onl_sem:
-                    if buid and callable(fetch_online):
-                        online, status = await asyncio.to_thread(fetch_online, buid)
-                    elif not buid:
-                        buid, online, status, av = await asyncio.to_thread(self._fetch_chat_header_info, c["id"])
-                        if av and not c.get("avatar"):
-                            c["avatar"] = av
-                        if buid and not online and callable(fetch_online):
-                            online, status2 = await asyncio.to_thread(fetch_online, buid)
-                            if status2:
-                                status = status2
-                if buid or status:
-                    self._chat_online_cache[c["id"]] = (time.time(), bool(online), str(status or ""))
+                onl_cached = None if force else self._chat_online_cache.get(c["id"])
+                if onl_cached is not None and (time.time() - onl_cached[0]) < 90.0:
+                    online, status = bool(onl_cached[1]), str(onl_cached[2] or "")
+                else:
+                    buid = prob.get("buyer_uid") or self._chat_uids.get(c["id"]) or 0
+                    async with onl_sem:
+                        if buid and callable(fetch_online):
+                            online, status = await asyncio.to_thread(fetch_online, buid)
+                        elif not buid:
+                            buid, online, status, av = await asyncio.to_thread(self._fetch_chat_header_info, c["id"])
+                            if av and not c.get("avatar"):
+                                c["avatar"] = av
+                            if buid and not online and callable(fetch_online):
+                                online, status2 = await asyncio.to_thread(fetch_online, buid)
+                                if status2:
+                                    status = status2
+                    if buid or status:
+                        self._chat_online_cache[c["id"]] = (time.time(), bool(online), str(status or ""))
                 return {
                     "id": c["id"], "name": c["name"], "avatar": c.get("avatar", ""), "time": c.get("time", ""),
                     "unread": c.get("unread", False),

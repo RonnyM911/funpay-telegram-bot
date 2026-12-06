@@ -1148,6 +1148,94 @@ class TestMiniAppFixes(unittest.TestCase):
                     await srv3._api_chats_analysis(force=False, async_mode=False)
                     self.assertEqual(len(scan_calls), 2)
                 asyncio.run(_check_pcache())
+
+                # 15) _chat_problem: закрытые заказы не попадают в Анализ, но пост-подтверждённые жалобы/плохие отзывы/метки остаются + fast-skip
+                MT = bot.enums.MessageTypes
+                def _msg(txt="", aid=200, mtype=MT.NON_SYSTEM, img=None):
+                    return SimpleNamespace(text=txt, author_id=aid, type=mtype, image_link=img, html="", raw_html="")
+
+                # 15a) Жалоба до подтверждения -> подтверждён -> автоспасибо + 5★ -> ok (исключён)
+                acc_a = SimpleNamespace(
+                    id=1,
+                    get_chat_history_full=lambda cid, nm="": [
+                        _msg("Покупатель оплатил заказ #ORD111", 0, MT.ORDER_PURCHASED),
+                        _msg("не заходит", 200),
+                        _msg("помог, попробуй снова", 1),
+                        _msg("Покупатель подтвердил успешное выполнение заказа #ORD111.", 0, MT.ORDER_CONFIRMED),
+                        _msg("Спасибо, что подтвердили заказ!", 1),
+                        _msg("Покупатель написал отзыв к заказу #ORD111.", 0, MT.NEW_FEEDBACK),
+                        _msg("Огромное спасибо за отзыв!", 1),
+                    ],
+                )
+                srv_a = ws.MiniAppServer({"acc": acc_a, "get_acc": lambda: acc_a})
+                self.assertEqual(srv_a._chat_problem(601, "BuyerA", {})["kind"], "ok")
+
+                # 15b) Два одновременных заказа: закрыт только первый (#ORD111), жалоба по второму (#ORD222) не теряется
+                acc_b = SimpleNamespace(
+                    id=1,
+                    get_chat_history_full=lambda cid, nm="": [
+                        _msg("Покупатель оплатил заказ #ORD111", 0, MT.ORDER_PURCHASED),
+                        _msg("Покупатель оплатил заказ #ORD222", 0, MT.ORDER_PURCHASED),
+                        _msg("не работает второй акк", 200),
+                        _msg("Покупатель подтвердил успешное выполнение заказа #ORD111.", 0, MT.ORDER_CONFIRMED),
+                    ],
+                )
+                srv_b = ws.MiniAppServer({"acc": acc_b, "get_acc": lambda: acc_b})
+                self.assertEqual(srv_b._chat_problem(602, "BuyerB", {})["kind"], "buyer_waiting")
+
+                # 15c) После подтверждения оставлен отзыв 2/5 -> показывается; если позже изменён на 5/5 -> исчезает
+                rev_stars_box = [2]
+                acc_c = SimpleNamespace(
+                    id=1,
+                    get_chat_history_full=lambda cid, nm="": [
+                        _msg("Покупатель оплатил заказ #ORD333", 0, MT.ORDER_PURCHASED),
+                        _msg("Покупатель подтвердил успешное выполнение заказа #ORD333.", 0, MT.ORDER_CONFIRMED),
+                        _msg("Покупатель написал отзыв к заказу #ORD333.", 0, MT.NEW_FEEDBACK),
+                    ],
+                    get_order=lambda oid: SimpleNamespace(review=SimpleNamespace(stars=rev_stars_box[0], text="долго ждал")),
+                )
+                srv_c = ws.MiniAppServer({"acc": acc_c, "get_acc": lambda: acc_c})
+                prob_c = srv_c._chat_problem(603, "BuyerC", {})
+                self.assertEqual(prob_c["kind"], "buyer_waiting")
+                self.assertIn("2/5", prob_c["last_buyer"])
+
+                acc_c2 = SimpleNamespace(
+                    id=1,
+                    get_chat_history_full=lambda cid, nm="": [
+                        _msg("Покупатель оплатил заказ #ORD333", 0, MT.ORDER_PURCHASED),
+                        _msg("Покупатель подтвердил успешное выполнение заказа #ORD333.", 0, MT.ORDER_CONFIRMED),
+                        _msg("Покупатель написал отзыв к заказу #ORD333.", 0, MT.NEW_FEEDBACK),
+                        _msg("Покупатель изменил отзыв к заказу #ORD333. (5/5)", 0, MT.FEEDBACK_CHANGED),
+                    ],
+                )
+                srv_c2 = ws.MiniAppServer({"acc": acc_c2, "get_acc": lambda: acc_c2})
+                self.assertEqual(srv_c2._chat_problem(603, "BuyerC", {})["kind"], "ok")
+
+                # 15d) После подтверждения покупатель задал вопрос / пожаловался -> buyer_waiting; открытая метка -> open_note
+                acc_d = SimpleNamespace(
+                    id=1,
+                    get_chat_history_full=lambda cid, nm="": [
+                        _msg("Покупатель подтвердил успешное выполнение заказа #ORD444.", 0, MT.ORDER_CONFIRMED),
+                        _msg("акк восстановили?", 200),
+                    ],
+                )
+                srv_d = ws.MiniAppServer({"acc": acc_d, "get_acc": lambda: acc_d})
+                self.assertEqual(srv_d._chat_problem(604, "BuyerD", {})["kind"], "buyer_waiting")
+                self.assertEqual(srv_a._chat_problem(601, "BuyerA", {"tag": "dispute"})["kind"], "open_note")
+
+                # 15e) Fast-skip пропускает чаты с терминальным автоответом без обращения к get_chat_history_full
+                async def _check_fastskip():
+                    hits = []
+                    acc_fs = SimpleNamespace(id=1, get_chat_history_full=lambda cid, nm="": hits.append(cid) or [])
+                    srv_fs = ws.MiniAppServer({"acc": acc_fs, "get_acc": lambda: acc_fs, "is_banned": lambda cid: False})
+                    srv_fs._cache["chats_list"] = (1e18, [
+                        {"id": 701, "name": "Fast1", "avatar": "", "time": "10:00", "unread": False, "last_text": "Спасибо, что подтвердили заказ!"},
+                        {"id": 702, "name": "Fast2", "avatar": "", "time": "10:01", "unread": False, "last_text": "Огромное спасибо за отзыв! Поставлю свечку за вас"},
+                        {"id": 703, "name": "NeedScan", "avatar": "", "time": "10:02", "unread": False, "last_text": "ок"},
+                    ])
+                    await srv_fs._api_chats_analysis(force=False, async_mode=False)
+                    self.assertEqual(hits, [703])
+                asyncio.run(_check_fastskip())
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc
