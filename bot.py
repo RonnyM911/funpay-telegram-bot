@@ -2219,6 +2219,8 @@ async def blru_autolist_loop():
         return
     _blru_loop_ref = asyncio.get_running_loop()
     _blru_event = asyncio.Event()
+    _last_blk_log_key = ""
+    _last_blk_log_ts = 0.0
     await asyncio.sleep(25.0)
     while True:
         try:
@@ -2229,6 +2231,13 @@ async def blru_autolist_loop():
                 res = await asyncio.to_thread(_blru_reconcile_now, False, 1)
                 pub = res.get("published") or []
                 for item in pub:
+                    log.info(
+                        "BlRu автовыставлен: %s [%s] за %s ₽ (лот #%s)",
+                        item.get("nickname") or "",
+                        item.get("server") or "",
+                        item.get("price") or "",
+                        item.get("offer_id") or "?",
+                    )
                     try:
                         wb_blru = _webapp_btn("📱 Очередь BlRu", "tab=blru") if callable(globals().get("_webapp_btn")) else None
                         wb_lots = _webapp_btn("📦 Лоты", "tab=lots") if callable(globals().get("_webapp_btn")) else None
@@ -2241,6 +2250,16 @@ async def blru_autolist_loop():
                         )
                     except Exception:
                         pass
+                blk = str(res.get("blocked_reason") or "")
+                blk_err = str(res.get("last_error") or "")
+                if blk in ("funpay_error", "form_unavailable", "slot_limit", "rate_limit", "non_json", "unexpected_response", "server_not_found", "filtered_empty", "pending_delete"):
+                    log_k = f"{blk}:{blk_err[:80]}"
+                    if log_k != _last_blk_log_key or (time.time() - _last_blk_log_ts) >= 300.0:
+                        _last_blk_log_key = log_k
+                        _last_blk_log_ts = time.time()
+                        log.warning("BlRu автовыставление (%s): %s", blk, blk_err or "заблокировано")
+                elif pub:
+                    _last_blk_log_key = ""
                 # Слоты ещё есть и очередь не пуста — следующий лот выставим, как только выйдет пауза,
                 # а не будем ждать следующего тика цикла
                 if pub:
