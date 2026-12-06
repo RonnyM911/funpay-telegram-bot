@@ -911,6 +911,99 @@ class TestMiniAppFixes(unittest.TestCase):
 
         asyncio.run(_check_async())
 
+    def test_ai_live_chat_regressions_upgrade(self):
+        orig_cache = list(bot.lots_cache)
+        orig_snap = list(bot._ai_lots_snapshot)
+        orig_recent = dict(bot._ai_recent_buyer_msgs)
+        orig_rep = dict(bot._ai_repeat_count)
+        try:
+            bot.lots_cache[:] = [
+                {"id": 1001, "title": "💎 ГАЙД И НАСТРОЙКИ: AFK Arena ⚡ АВТОВЫДАЧА 24/7", "price": 1.1},
+                {"id": 84244192, "title": "🔥 MAKHACHKALA | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК | x2 на 7 дней, vipgold 1 д | ИМУЩКА 452К 🔥", "price": 23.22},
+                {"id": 84082402, "title": "🔥 PINK | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК | x2 на 7 дней, vipgold 1 д | ИМУЩКА 265К 🔥", "price": 23.22},
+                {"id": 84082419, "title": "🔥 VLADIKAVKAZ | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК | ИМУЩКА 360К 🔥", "price": 54.99},
+            ]
+            # 1) Игровые лоты идут первыми в _shop_context_snippet (не погребены под 100 гайдами)
+            ctx = bot._shop_context_snippet()
+            self.assertIn("MAKHACHKALA", ctx)
+            self.assertLess(ctx.index("MAKHACHKALA"), ctx.index("ГАЙД И НАСТРОЙКИ"))
+
+            # 2) Латиница сервера Black Russia (Sochi / Penza) не переключает тег на [🤖 AI Assistant]
+            r_sochi = bot._ai_route_by_rules("Sochi", recent_msgs=[{"role": "user", "content": "Сколько стоит?"}], has_order=False)
+            self.assertIsNotNone(r_sochi)
+            self.assertTrue(r_sochi[0].startswith(bot.AI_TAG_RU))
+            self.assertIn("SOCHI", r_sochi[0])
+            self.assertFalse(r_sochi[1])
+
+            parsed_ru, _ = bot._parse_ai_reply("На сервере Penza сейчас нет доступного лота.", False, "Penza", has_order=False)
+            self.assertTrue(parsed_ru.startswith(bot.AI_TAG_RU))
+
+            parsed_en, _ = bot._parse_ai_reply("Hello! This account is available right now.", False, "hi, is this account available?", has_order=False)
+            self.assertTrue(parsed_en.startswith(bot.AI_TAG_EN))
+
+            # 3) Вставленная карточка лота с «БЕЗ ПРИВЯЗОК» отвечает ценой лота, а НЕ шаблоном про промокоды (кейс Kirill208253)
+            card = "🔥 MAKHACHKALA | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК | x2 на 7 дней, vipgold 1 д | ИМУЩКА 452К 🔥"
+            r_card = bot._ai_route_by_rules(
+                card,
+                recent_msgs=[{"role": "user", "content": "Сколько стоит этот аккаунт?"}],
+                has_order=False,
+            )
+            self.assertIsNotNone(r_card)
+            self.assertIn("23.22", r_card[0])
+            self.assertNotIn("промокод", r_card[0].lower())
+
+            # 4) «Pink сервер» сразу находит активный лот и цену без LLM 402 (кейс Vor0012)
+            r_pink = bot._ai_route_by_rules("Pink сервер", has_order=False)
+            self.assertIsNotNone(r_pink)
+            self.assertTrue(r_pink[0].startswith(bot.AI_TAG_RU))
+            self.assertIn("PINK", r_pink[0])
+            self.assertIn("23.22", r_pink[0])
+
+            # Резервный ответ не оставляет предпродажный вопрос без ответа при сбое LLM
+            fb_pre = bot._ai_safe_fallback_reply("А есть скидка на 2 акка?", has_order_ctx=False)
+            self.assertIsNotNone(fb_pre)
+            self.assertTrue(fb_pre[0].startswith(bot.AI_TAG_RU))
+            self.assertTrue(fb_pre[1])
+
+            # 5) После подсказки «лежат в добыче» на «Там нету нечего» НЕ повторяется совет «Проверь сначала Добычу» (кейс Ars772)
+            hist_loot = [{"role": "assistant", "content": "[Авто-сообщение]: 💎 Валюта и опыт с аккаунта лежат в добыче — проверь их сразу после входа."}]
+            r_loot = bot._ai_route_by_rules("Там нету нечего", recent_msgs=hist_loot, has_order=True)
+            self.assertIsNotNone(r_loot)
+            self.assertTrue(r_loot[1])
+            self.assertIn("тоже пусто", r_loot[0])
+            self.assertNotIn("Проверь сначала раздел", r_loot[0])
+
+            # 6) LLM не может отправить покупателя писать в поддержку/арбитраж FunPay (кейс Denis12312i3)
+            bad_sup, ok_sup = bot._ai_verify_reply_rules(
+                f"{bot.AI_TAG_RU} Пожалуйста, отправьте скриншот в поддержку FunPay по заказу.",
+                "вот скрин",
+                has_order=True,
+            )
+            self.assertFalse(ok_sup)
+            self.assertEqual(bad_sup, "")
+
+            # 7) Опечатки «Возраст сделай» / «Закинь возырат пш» ловятся как запрос возврата/спор (кейсы Gggg1737 и Salimtopiee)
+            r_ret = bot._ai_route_by_rules("Возраст сделай", has_order=True)
+            self.assertIsNotNone(r_ret)
+            self.assertTrue(r_ret[1])
+            r_ret2 = bot._ai_route_by_rules("Закинь возырат пш", has_order=True)
+            self.assertIsNotNone(r_ret2)
+            self.assertTrue(r_ret2[1])
+            self.assertIsNone(bot._ai_route_by_rules("Какой возраст аккаунта?", has_order=False))
+
+            # 8) Вставка короткого заголовка, затем полного описания лота не считается зацикливанием
+            bot._ai_recent_buyer_msgs[9991] = [bot._norm(card)]
+            bot._ai_repeat_count[9991] = 1
+            long_card = card + " Подробное описание АВТОВЫДАЧА Характеристики аккаунта Black Russia Сервер уровень баланс имущество машина ваз 2114 скин аксессуары"
+            self.assertFalse(bot._is_buyer_looping(9991, long_card))
+        finally:
+            bot.lots_cache[:] = orig_cache
+            bot._ai_lots_snapshot[:] = orig_snap
+            bot._ai_recent_buyer_msgs.clear()
+            bot._ai_recent_buyer_msgs.update(orig_recent)
+            bot._ai_repeat_count.clear()
+            bot._ai_repeat_count.update(orig_rep)
+
 
 if __name__ == "__main__":
     unittest.main()
