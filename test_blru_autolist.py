@@ -332,6 +332,256 @@ class BlruAutoListTests(unittest.TestCase):
         groups = self.mgr.get_on_sale_price_groups()
         self.assertEqual(groups, {99: [555001]})
 
+    def _publish_env(self, accounts, save_fn, **settings):
+        """Общее окружение публикации: включённый 24/7, пустая trade-страница, save_fn решает ответ offerSave."""
+        self.mgr.update_settings({"enabled": True, "base_price": 30, "target_active_slots": 5, "min_interval_sec": 2, **settings})
+        self.mgr.upsert_accounts_from_pc(accounts)
+        self.saves = []
+
+        def _fake_method(method, ep, hdrs, payload, *_args):
+            if ep == "lots/1442/trade":
+                return _make_resp(_trade_html([]))
+            if ep.startswith("lots/offerEdit"):
+                return _make_resp(SAMPLE_FORM_HTML)
+            if ep == "lots/offerSave":
+                self.saves.append(payload)
+                return save_fn(payload)
+            raise AssertionError(f"Unexpected call {method} {ep}")
+
+        acc = MagicMock()
+        acc.method.side_effect = _fake_method
+        return acc
+
+    def test_lot_number_never_sends_bare_zero(self):
+        # FunPay на PHP считает "0" пустым полем (empty("0") === true) и отвечает «Заполните это поле.»
+        self.assertEqual(ba.lot_number(0), "0.0")
+        self.assertEqual(ba.lot_number(None), "0.0")
+        self.assertEqual(ba.lot_number(-3), "0.0")
+        self.assertEqual(ba.lot_number("abc"), "0.0")
+        self.assertEqual(ba.lot_number(105), "105")
+        self.assertEqual(ba.lot_number(105.0), "105")
+        self.assertEqual(ba.lot_number(0.5), "0.0")      # меньше тысячи — тот же ноль
+        self.assertEqual(ba.lot_number(1.25), "1")       # дробные тысячи — целое, как и раньше
+        self.assertEqual(ba.lot_number("43"), "43")
+
+    def test_format_funpay_save_error_variants(self):
+        f = ba.format_funpay_save_error
+        self.assertEqual(
+            f({"error": [["fields[property]", "Заполните это поле."]]}),
+            "FunPay: Стоимость имущества (к) — Заполните это поле.",
+        )
+        self.assertEqual(
+            f({"error": True, "errors": [{"fields[level]": "Заполните это поле."}]}),
+            "FunPay: Уровень — Заполните это поле.",
+        )
+        self.assertEqual(
+            f({"error": {"fields[currency]": ["Заполните это поле."]}}),
+            "FunPay: Валюты на балансе (к) — Заполните это поле.",
+        )
+        self.assertEqual(
+            f({"error": True, "msg": "Неверный CSRF токен"}),
+            "FunPay: Неверный CSRF токен",
+        )
+        # Прочие формы, в которых FunPay присылает ошибки формы
+        self.assertEqual(f({"error": "Заполните это поле."}), "FunPay: Заполните это поле.")
+        self.assertEqual(f({"error": ["Заполните это поле."]}), "FunPay: Заполните это поле.")
+        self.assertEqual(
+            f({"errors": {"field": "property", "msg": "Заполните это поле."}}),
+            "FunPay: Стоимость имущества (к) — Заполните это поле.",
+        )
+        self.assertEqual(
+            f({"errors": [{"0": "fields[level]", "1": "Укажите уровень"}]}),
+            "FunPay: Уровень — Укажите уровень",
+        )
+        self.assertEqual(
+            f({"error": True, "errors": {"fields[summary]": {"ru": "Слишком длинное"}}}),
+            "FunPay: Краткое описание (RU) — Слишком длинное",
+        )
+        self.assertEqual(
+            f({"errors": '[["fields[property]", "Заполните это поле."]]'}),
+            "FunPay: Стоимость имущества (к) — Заполните это поле.",
+        )
+        self.assertEqual(
+            f({"error": [["fields[summary][ru]", "Слишком длинное"], ["price", "Некорректная цена"]]}),
+            "FunPay: Краткое описание (RU) — Слишком длинное; Цена — Некорректная цена",
+        )
+        self.assertEqual(f({"error": True}), 'FunPay: {"error": true}')
+
+        fields = ba.funpay_save_error_fields
+        self.assertEqual(fields({"error": [["fields[property]", "Заполните это поле."]]}), {"fields[property]"})
+        self.assertEqual(fields({"errors": {"field": "level", "msg": "x"}}), {"fields[level]"})
+        self.assertEqual(fields({"errors": {"server": "Выберите сервер"}}), {"server_id"})
+        self.assertEqual(fields({"error": [["fields[summary][ru]", "x"]]}), {"fields[summary][ru]"})
+        self.assertEqual(fields({"error": True, "msg": "x"}), set())
+        self.assertEqual(fields({"error": "Заполните это поле."}), set())
+
+    def test_publish_zero_property_and_unknown_level_pass_funpay_validation(self):
+        acc = self._publish_env(
+            [
+                {"nickname": "Zero_Prop", "password": "P1", "server": "PLATINUM", "level": 2, "balance": 43000, "property": "NONE", "loot": "x2 на 7 дней", "created_at": "2026-12-01 10:00:00"},
+                {"nickname": "No_Lvl", "password": "P2", "server": "YELLOW", "level": 0, "balance": 1000, "property": "1052115 (БАЗ 2115)", "loot": "VIP PLATINUM 3 ДН", "created_at": "2026-12-01 10:01:00"},
+            ],
+            lambda payload: _make_resp(json_data={"done": True, "offer_id": 3001}),
+        )
+        res = self.mgr.reconcile_and_fill(acc, max_publish=1)
+        self.assertEqual(len(res["published"]), 1, res)
+        p = self.saves[0]
+        self.assertEqual(p["fields[property]"], "0.0")  # имущество отсутствует — не голый ноль
+        self.assertEqual(p["fields[level]"], "2")
+        self.assertEqual(p["fields[currency]"], "43")
+
+        self.mgr._last_publish_ts = 0.0  # пауза между лотами в тесте не нужна
+        res2 = self.mgr.reconcile_and_fill(acc, max_publish=1)
+        self.assertEqual(len(res2["published"]), 1, res2)
+        p2 = self.saves[1]
+        self.assertEqual(p2["fields[level]"], "0.0")    # уровень не распознан — не голый ноль
+        self.assertEqual(p2["fields[property]"], "1052")
+
+    def _cycle(self, acc):
+        """Очередной цикл автовыставления без ожидания пауз между лотами."""
+        self.mgr._limit_cooldown_until = 0.0
+        self.mgr._last_publish_ts = 0.0
+        return self.mgr.reconcile_and_fill(acc, max_publish=1)
+
+    def _acc(self, nick, created, balance=90000):
+        return {"nickname": nick, "password": "P", "server": "PLATINUM", "level": 3, "balance": balance, "property": "90000 (Гараж)", "loot": "x2", "created_at": created}
+
+    def test_unrecognized_funpay_error_blames_account_only_if_other_publishes(self):
+        # Имя поля в ответе не распознано — виноватого ищем сравнением с другим аккаунтом
+        broken = self._acc("Broken_A", "2026-12-01 10:00:00", 90000)
+        ok1 = self._acc("Steady_B", "2026-12-01 10:01:00", 80000)
+        ok2 = self._acc("Steady_C", "2026-12-01 10:02:00", 70000)
+
+        def _save(payload):
+            if payload["fields[currency]"] == "90":
+                return _make_resp(json_data={"error": "Не удалось сохранить лот"})
+            return _make_resp(json_data={"done": True, "offer_id": 6001})
+
+        acc = self._publish_env([broken, ok1, ok2], _save)
+        res = self._cycle(acc)
+        self.assertEqual([r["nickname"] for r in res["published"]], ["Steady_B"], res)
+        self.assertEqual(res["blocked_reason"], "funpay_error")
+        self.assertEqual(res["skipped_errors"], 0)
+        by_n = {a["nickname"]: a for a in self.mgr.get_state_for_miniapp()["accounts"]}
+        self.assertEqual(by_n["Broken_A"]["status"], "ready")  # один провал — ещё не приговор
+
+        res = self._cycle(acc)
+        self.assertEqual([r["nickname"] for r in res["published"]], ["Steady_C"], res)
+        self.assertEqual(res["skipped_errors"], 1)
+        by_n = {a["nickname"]: a for a in self.mgr.get_state_for_miniapp()["accounts"]}
+        self.assertEqual(by_n["Broken_A"]["status"], "error")  # падает повторно, пока другие выставляются
+        self.assertEqual(by_n["Broken_A"]["last_error"], "FunPay: Не удалось сохранить лот")
+
+    def test_shared_funpay_error_does_not_touch_accounts(self):
+        acc = self._publish_env(
+            [self._acc("Twin_A", "2026-12-01 10:00:00"), self._acc("Twin_B", "2026-12-01 10:01:00")],
+            lambda payload: _make_resp(json_data={"error": True, "msg": "Неверный CSRF токен"}),
+        )
+        for _ in range(4):
+            res = self._cycle(acc)
+            self.assertEqual(res["published"], [])
+            self.assertEqual(res["blocked_reason"], "funpay_error")
+            self.assertEqual(res["skipped_errors"], 0)
+        by_n = {a["nickname"]: a for a in self.mgr.get_state_for_miniapp()["accounts"]}
+        self.assertEqual((by_n["Twin_A"]["status"], by_n["Twin_B"]["status"]), ("ready", "ready"))
+        self.assertEqual(len(self.saves), 2 * 4)  # за цикл пробуются не больше двух аккаунтов
+
+    def test_lone_account_with_persistent_unknown_error_is_dropped_after_three_tries(self):
+        acc = self._publish_env(
+            [self._acc("Lone_A", "2026-12-01 10:00:00")],
+            lambda payload: _make_resp(json_data={"error": "Не удалось сохранить лот"}),
+        )
+        for _ in range(2):
+            res = self._cycle(acc)
+            self.assertEqual(res["skipped_errors"], 0)
+            self.assertEqual(self.mgr.get_state_for_miniapp()["accounts"][0]["status"], "ready")
+        res = self._cycle(acc)
+        self.assertEqual(res["skipped_errors"], 1)
+        row = self.mgr.get_state_for_miniapp()["accounts"][0]
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["last_error"], "FunPay: Не удалось сохранить лот")
+
+        # Ручной возврат в очередь сбрасывает счётчик — у аккаунта снова три попытки
+        self.mgr.set_account_status(row["fp_key"], "ready")
+        res = self._cycle(acc)
+        self.assertEqual(res["skipped_errors"], 0)
+        self.assertEqual(self.mgr.get_state_for_miniapp()["accounts"][0]["status"], "ready")
+
+    def test_account_data_error_marks_account_and_queue_proceeds(self):
+        bad = {"nickname": "Bad_Acc", "password": "P1", "server": "PLATINUM", "level": 3, "balance": 90000, "property": "90000 (Гараж)", "loot": "x2", "created_at": "2026-12-01 10:00:00"}
+        good = {"nickname": "Good_Acc", "password": "P2", "server": "YELLOW", "level": 3, "balance": 90000, "property": "90000 (Гараж)", "loot": "x2", "created_at": "2026-12-01 10:01:00"}
+
+        def _save(payload):
+            if len(self.saves) == 1:
+                return _make_resp(json_data={"error": [["fields[property]", "Заполните это поле."]]})
+            return _make_resp(json_data={"done": True, "offer_id": 4002})
+
+        acc = self._publish_env([bad, good], _save)
+        res = self.mgr.reconcile_and_fill(acc, max_publish=1)
+
+        # Раньше первый аккаунт с ошибкой оставался первым в FIFO и блокировал всю очередь
+        self.assertEqual(len(res["published"]), 1, res)
+        self.assertEqual(res["skipped_errors"], 1)
+        self.assertEqual(len(self.saves), 2)
+        st = self.mgr.get_state_for_miniapp()
+        by_n = {a["nickname"]: a for a in st["accounts"]}
+        self.assertEqual(by_n["Bad_Acc"]["status"], "error")
+        self.assertEqual(by_n["Bad_Acc"]["last_error"], "FunPay: Стоимость имущества (к) — Заполните это поле.")
+        self.assertEqual(by_n["Good_Acc"]["status"], "on_sale")
+        self.assertTrue(any("Bad_Acc" in ev["text"] and "убран из очереди" in ev["text"] for ev in st["events"]))
+
+        # Синхронизация с ПК без изменения данных НЕ возвращает ошибочный аккаунт в очередь
+        self.mgr.upsert_accounts_from_pc([bad, good])
+        by_n = {a["nickname"]: a for a in self.mgr.get_state_for_miniapp()["accounts"]}
+        self.assertEqual(by_n["Bad_Acc"]["status"], "error")
+
+        # А если данные на ПК изменились — аккаунт получает второй шанс
+        self.mgr.upsert_accounts_from_pc([dict(bad, password="NewPass"), good])
+        by_n = {a["nickname"]: a for a in self.mgr.get_state_for_miniapp()["accounts"]}
+        self.assertEqual(by_n["Bad_Acc"]["status"], "ready")
+        self.assertEqual(by_n["Bad_Acc"]["last_error"], "")
+
+    def test_non_account_funpay_error_keeps_account_ready(self):
+        acc = self._publish_env(
+            [{"nickname": "Tmpl_Acc", "password": "P1", "server": "PLATINUM", "level": 3, "balance": 90000, "property": "90000 (Гараж)", "loot": "x2", "created_at": "2026-12-01 10:00:00"}],
+            lambda payload: _make_resp(json_data={"error": [["fields[summary][ru]", "Слишком длинное описание"]]}),
+        )
+        res = self.mgr.reconcile_and_fill(acc, max_publish=1)
+        self.assertEqual(res["blocked_reason"], "funpay_error")
+        self.assertEqual(res["skipped_errors"], 0)
+        row = self.mgr.get_state_for_miniapp()["accounts"][0]
+        self.assertEqual(row["status"], "ready")  # виноват шаблон лота, а не аккаунт
+        self.assertTrue(self.mgr._limit_cooldown_until > time.time())
+
+    def test_unknown_level_can_be_included_in_filter(self):
+        self.mgr.update_settings({"allowed_levels": [2, 3]})
+        self.mgr.upsert_accounts_from_pc([
+            {"nickname": "No_Lvl", "password": "P1", "server": "PLATINUM", "level": 0, "balance": 1000, "property": "105000 (БАЗ 2115)", "loot": "VIP PLATINUM 3 ДН", "created_at": "2026-12-01 10:00:00"},
+        ])
+        st = self.mgr.get_state_for_miniapp()
+        self.assertEqual(st["accounts"][0]["level"], 0)
+        self.assertFalse(st["accounts"][0]["eligible"])
+        self.assertEqual(st["counts"]["ready"], 1)
+        self.assertEqual(st["counts"]["eligible_ready"], 0)
+
+        self.mgr.update_settings({"allowed_levels": [0, 2, 3]})
+        self.assertEqual(self.mgr.get_settings()["allowed_levels"], [0, 2, 3])
+        self.assertTrue(self.mgr.get_state_for_miniapp()["accounts"][0]["eligible"])
+        self.assertEqual(self.mgr.get_state_for_miniapp()["counts"]["eligible_ready"], 1)
+
+    def test_interval_cooldown_reports_retry_in(self):
+        acc = self._publish_env(
+            [{"nickname": "Fast_A", "password": "P1", "server": "PLATINUM", "level": 3, "balance": 90000, "property": "90000 (Гараж)", "loot": "x2", "created_at": "2026-12-01 10:00:00"},
+             {"nickname": "Fast_B", "password": "P2", "server": "YELLOW", "level": 3, "balance": 90000, "property": "90000 (Гараж)", "loot": "x2", "created_at": "2026-12-01 10:01:00"}],
+            lambda payload: _make_resp(json_data={"done": True, "offer_id": 5001}),
+            min_interval_sec=30,
+        )
+        self.assertEqual(len(self.mgr.reconcile_and_fill(acc, max_publish=1)["published"]), 1)
+        res = self.mgr.reconcile_and_fill(acc, max_publish=1)
+        self.assertEqual(res["blocked_reason"], "interval_cooldown")
+        self.assertGreater(res["retry_in"], 0)
+        self.assertLessEqual(res["retry_in"], 30)
+
 
 if __name__ == "__main__":
     unittest.main()

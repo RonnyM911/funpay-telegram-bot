@@ -176,6 +176,78 @@ SUPPORT_TEXT = os.getenv(
     "уже больше {hours:.0f} ч. Покупатель не отвечает на напоминания в чате. "
     "Прошу подтвердить заказ вручную. Спасибо!",
 ).strip()
+# Подсказка покупателю через полминуты после оплаты (один раз на заказ, только Black Russia)
+AFTER_PAYMENT_TEXT = os.getenv(
+    "AFTER_PAYMENT_TEXT",
+    "💎 Валюта и опыт с аккаунта лежат в добыче — проверь их сразу после входа. "
+    "Если добычи нет или что-то не так — напиши сюда, разберёмся.",
+).strip()
+AFTER_PAYMENT_DELAY = float(os.getenv("AFTER_PAYMENT_DELAY", "30"))
+_after_payment_inflight: set[str] = set()
+
+
+def _is_after_payment_auto_msg(low_text: str) -> bool:
+    return bool(AFTER_PAYMENT_TEXT) and AFTER_PAYMENT_TEXT[:24].lower() in low_text
+
+
+def _schedule_after_payment_hint(o) -> None:
+    """Планирует подсказку «валюта/опыт в добыче» после оплаты заказа Black Russia."""
+    oid_s = str(getattr(o, "id", "") or "")
+    buyer = str(getattr(o, "buyer_username", "") or "").strip()
+    if not AFTER_PAYMENT_TEXT or not oid_s or not buyer:
+        return
+    if reminders_last.get(f"{oid_s}:hint") or oid_s in _after_payment_inflight:
+        return
+    sub_id = getattr(getattr(o, "subcategory", None), "id", None)
+    desc = str(getattr(o, "description", "") or "").lower()
+    if not (sub_id == 1442 or _is_black_russia_account_order(o) or "black russia" in desc):
+        return
+    _after_payment_inflight.add(oid_s)
+    asyncio.create_task(_after_payment_hint_task(oid_s, buyer))
+
+
+async def _after_payment_hint_task(oid_s: str, buyer: str) -> None:
+    try:
+        await asyncio.sleep(max(5.0, AFTER_PAYMENT_DELAY))
+        if reminders_last.get(f"{oid_s}:hint"):
+            return
+        chat_id = _find_chat_id_by_name(buyer)
+        if not chat_id:
+
+            def _lookup():
+                c = acc.get_chat_by_name(buyer, True)
+                return int(c.id) if c is not None else None
+
+            chat_id = await asyncio.to_thread(_lookup)
+        if not chat_id or is_banned(chat_id):
+            return
+        try:
+            msgs = await asyncio.to_thread(acc.get_chat_history_full, chat_id, buyer)
+        except Exception:
+            msgs = []
+        if await asyncio.to_thread(_is_our_purchase_sync, chat_id, "", msgs):
+            return
+        # Покупатель уже успел написать о проблеме — подсказка про добычу будет не к месту
+        last = next(
+            (m for m in reversed(msgs or [])
+             if getattr(m, "type", enums.MessageTypes.NON_SYSTEM) is enums.MessageTypes.NON_SYSTEM
+             and ((getattr(m, "text", None) or "").strip() or getattr(m, "image_link", None))),
+            None,
+        )
+        if last is not None and getattr(last, "author_id", None) != acc.id:
+            if getattr(last, "image_link", None) or _is_buyer_complaint(getattr(last, "text", "") or ""):
+                log.info("Подсказка после оплаты пропущена: покупатель %s уже пишет о проблеме", buyer)
+                reminders_last[f"{oid_s}:hint"] = time.time()
+                _save_reminders()
+                return
+        await asyncio.to_thread(send_funpay_message, chat_id, AFTER_PAYMENT_TEXT)
+        reminders_last[f"{oid_s}:hint"] = time.time()
+        _save_reminders()
+        log.info("Подсказка после оплаты отправлена %s (заказ %s)", buyer, oid_s)
+    except Exception:
+        log.exception("Не удалось отправить подсказку после оплаты (заказ %s)", oid_s)
+    finally:
+        _after_payment_inflight.discard(oid_s)
 
 # Юзеры-боты-помощники (автоответчики), чьи сообщения не уведомляем.
 # Через запятую, дополняется в .env: NOTIFY_IGNORE_USERS=SellNode,OtherBot,21131351
@@ -239,6 +311,7 @@ funpay_runner: Runner | None = None # Runner (нужен, чтобы помеч�
 events_queue: asyncio.Queue | None = None
 chat_names: dict[int, str] = {}     # {ID чата: название} — запоминаем при уведомлениях
 pending_reply: dict[str, int] = {}  # {"chat_id": N} — ждём текст ответа от владельца
+pending_note: dict[str, int] = {}   # {"chat_id": N} — ждём текст заметки от владельца
 
 # Заготовленные ответы (по частым вопросам покупателей): (подпись кнопки, текст).
 # Формулировки универсальные — подходят и аккаунтам, и валютам, и любым другим лотам.
@@ -269,6 +342,9 @@ bot_username: str = ""              # @username нашего бота (для п
 
 # Страховочный обходчик: {(ID чата: текст последнего сообщения)}
 sweep_seen: dict[int, str] = {}
+# (текст, ts) последнего сообщения, уведомлённого обходчиком: Runner может принести то же
+# сообщение позже — тогда второе уведомление не шлём
+_sweep_notified: dict[int, tuple[str, float]] = {}
 SWEEP_INTERVAL = 45  # сек между проверками непрочитанных чатов
 
 # Последние известные ID сообщений по чатам (для дельта-запросов к FunPay)
@@ -330,6 +406,202 @@ def unban_user(chat_id: int) -> bool:
     _save_bans()
     log.info("✅ Пользователь разбанен: %s (%s)", name, chat_id)
     return True
+
+
+# ---------------------------------------------------------------------------- #
+#                     Заметки и метки продавца (notes.json)                     #
+# ---------------------------------------------------------------------------- #
+# Ключ: "chat:<chat_id>" — заметка по чату, "order:<order_id>" — заметка по заказу.
+# Запись: {"name": ..., "note": "...", "tag": "...", "ts": ...}
+chat_notes: dict[str, dict] = {}
+NOTES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notes.json")
+_notes_lock = threading.Lock()
+
+NOTE_TAGS: dict[str, dict] = {
+    "check":   {"label": "Проверить", "emoji": "🔍"},
+    "video":   {"label": "Жду видео", "emoji": "📹"},
+    "wait":    {"label": "Жду покупателя", "emoji": "🟡"},
+    "dispute": {"label": "Спор", "emoji": "🔴"},
+    "refund":  {"label": "Возврат", "emoji": "💸"},
+    "done":    {"label": "Решено", "emoji": "🟢"},
+}
+# Метки, по которым чат считается «незакрытым» (для напоминаний и анализа)
+OPEN_NOTE_TAGS = {"check", "video", "wait", "dispute", "refund"}
+
+_NOTE_TAG_HASHTAGS: list[tuple[set[str], str]] = [
+    ({"спор", "диспут", "arb", "арбитраж", "жалоба"}, "dispute"),
+    ({"возврат", "refund", "вернуть"}, "refund"),
+    ({"видео", "скрин", "запись"}, "video"),
+    ({"жду", "ждём", "ждем", "ожидание"}, "wait"),
+    ({"проверить", "проверка", "чек", "check"}, "check"),
+    ({"готово", "решено", "ок", "done", "закрыто"}, "done"),
+]
+
+
+def _load_notes():
+    global chat_notes
+    try:
+        with open(NOTES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        with _notes_lock:
+            chat_notes = {str(k): v for k, v in data.items() if isinstance(v, dict)}
+    except Exception:
+        with _notes_lock:
+            chat_notes = {}
+
+
+def _save_notes():
+    try:
+        with _notes_lock:
+            snap = dict(chat_notes)
+        tmp = f"{NOTES_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snap, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, NOTES_FILE)
+    except Exception as e:
+        log.warning("Не удалось сохранить notes.json: %s", e)
+
+
+def normalize_note_tag(tag) -> str:
+    t = str(tag or "").strip().lower()
+    return t if t in NOTE_TAGS else ""
+
+
+def parse_note_tags(text: str) -> tuple[str, str]:
+    """Достаёт метку из хэштегов в тексте заметки («ждём видео #видео») -> (текст без хэштега, метка)."""
+    tag = ""
+    clean = str(text or "").strip()
+
+    def _repl(m):
+        nonlocal tag
+        word = m.group(1).lower()
+        for words, t in _NOTE_TAG_HASHTAGS:
+            if word in words:
+                tag = tag or t
+                return ""
+        return m.group(0)
+
+    clean = re.sub(r"(?<!\w)#([\wа-яё]+)", _repl, clean, flags=re.I)
+    clean = re.sub(r"\s{2,}", " ", clean).strip()
+    return clean, tag
+
+
+def get_note(key: str) -> dict | None:
+    with _notes_lock:
+        rec = chat_notes.get(str(key))
+        return dict(rec) if rec else None
+
+
+def set_note(key: str, name: str = "", note: str = "", tag: str = "") -> dict:
+    """Сохраняет заметку/метку. Пустая заметка без метки удаляет запись."""
+    key = str(key)
+    note = re.sub(r"\s{2,}", " ", str(note or "")).strip()[:1500]
+    tag = normalize_note_tag(tag)
+    with _notes_lock:
+        if not note and not tag:
+            chat_notes.pop(key, None)
+            rec = None
+        else:
+            rec = {"name": str(name or "")[:100], "note": note, "tag": tag, "ts": time.time()}
+            chat_notes[key] = rec
+    _save_notes()
+    return dict(rec) if rec else {"name": name, "note": "", "tag": "", "ts": 0}
+
+
+def note_tag_label(tag: str) -> str:
+    t = NOTE_TAGS.get(normalize_note_tag(tag))
+    return f"{t['emoji']} {t['label']}" if t else ""
+
+
+def note_line(key: str) -> str:
+    """Строка «📝 Заметка: … (#метка)» для уведомлений или ''."""
+    rec = get_note(key)
+    if not rec:
+        return ""
+    parts = []
+    if rec.get("tag"):
+        parts.append(f"<b>{esc(note_tag_label(rec['tag']))}</b>")
+    if rec.get("note"):
+        parts.append(esc(short(rec["note"], 500)))
+    return ("📝 Заметка: " + " · ".join(parts)) if parts else ""
+
+
+def _chat_order_ids(chat_id: int) -> list[str]:
+    """Номера заказов, привязанных к покупателю из этого чата (по кэшу проданных заказов)."""
+    buyer = (chat_names.get(chat_id) or "").strip().lower()
+    if not buyer:
+        return []
+    with _orders_acc_lock:
+        return [oid for oid, r in orders_acc_cache.items()
+                if str((r or {}).get("buyer") or "").strip().lower() == buyer]
+
+
+def _note_context_lines(chat_id: int) -> list[str]:
+    """Заметки продавца, относящиеся к чату: по самому чату и по заказам этого покупателя."""
+    out: list[str] = []
+    rec = get_note(f"chat:{chat_id}")
+    if rec and (rec.get("note") or rec.get("tag")):
+        tag_txt = f" МЕТКА: {note_tag_label(rec['tag']).upper()}." if rec.get("tag") else ""
+        out.append(f"(заметка по чату){tag_txt} {rec.get('note') or ''}".strip())
+    for oid in _chat_order_ids(chat_id):
+        orec = get_note(f"order:{oid}")
+        if orec and (orec.get("note") or orec.get("tag")):
+            tag_txt = f" МЕТКА: {note_tag_label(orec['tag']).upper()}." if orec.get("tag") else ""
+            out.append(f"(заметка по заказу #{oid}){tag_txt} {orec.get('note') or ''}".strip())
+        if len(out) >= 4:
+            break
+    return out
+
+
+def fetch_user_online(uid) -> tuple[bool, str]:
+    """(онлайн?, «Был сегодня в 20:15 (44 минуты назад)») со страницы пользователя FunPay.
+
+    Результат кэшируется на минуту — анализ чатов спрашивает многих подряд."""
+    try:
+        uid_i = int(uid)
+    except (TypeError, ValueError):
+        return False, ""
+    if uid_i <= 0:
+        return False, ""
+    cached = _user_online_cache.get(uid_i)
+    if cached and time.time() - cached[0] < 60:
+        return cached[1], cached[2]
+    online, status = False, ""
+    try:
+        s = _requests.Session()
+        s.cookies.set("golden_key", acc.golden_key, domain="funpay.com")
+        r = s.get(
+            f"https://funpay.com/users/{uid_i}/",
+            headers={"user-agent": USER_AGENT or DEFAULT_UA, "accept": "text/html,application/xhtml+xml"},
+            timeout=15,
+        )
+        html = r.content.decode("utf-8", "replace")
+        online = bool(re.search(r'class="media media-user[^"]*\bonline\b', html))
+        m = re.search(r'<span class="media-user-status">(.*?)</span>', html, re.S)
+        if m:
+            status = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip()
+    except Exception as e:
+        log.debug("Не удалось получить статус пользователя %s: %s", uid_i, e)
+        if cached:
+            return cached[1], cached[2]
+        return False, ""
+    if len(_user_online_cache) > 500:
+        _user_online_cache.clear()
+    _user_online_cache[uid_i] = (time.time(), online, status)
+    return online, status
+
+
+_user_online_cache: dict[int, tuple[float, bool, str]] = {}
+
+
+_NOTE_TAG_RULES: dict[str, str] = {
+    "dispute": "По этому чату идёт СПОР: от имени продавца ничего не обещай и не отказывай — скажи, что продавец сам разберётся и ответит здесь.",
+    "refund": "По этому чату решается вопрос ВОЗВРАТА: не обещай возврат и не отказывай в нём — это решает только продавец.",
+    "video": "Продавец ЖДЁТ от покупателя видео/запись с момента покупки: если покупатель ещё не прислал — мягко напомни об этом.",
+    "wait": "Продавец ждёт действий от покупателя: не повторяй вопрос продавца, просто помоги с тем, что спрашивают.",
+    "check": "Продавец должен лично ПРОВЕРИТЬ проблему: не делай выводов о возврате или замене, скажи что продавец проверит и ответит.",
+    "done": "Проблема по этому чату УЖЕ РЕШЕНА: не предлагай заново возврат/замену.",
+}
 
 # Напоминания о подтверждении: {order_id: unix_time последнего напоминания}
 reminders_last: dict[str, float] = {}
@@ -936,7 +1208,7 @@ def funpay_session_refresher():
 # ---------------------------------------------------------------------------- #
 
 def _load_reminders(force: bool = False):
-    global reminders_last, LLM_ENABLED, PURGE_ENABLED, _reminders_loaded
+    global reminders_last, LLM_ENABLED, PURGE_ENABLED, AI_MANUAL_PAUSE, _reminders_loaded
     with _reminders_lock:
         if _reminders_loaded and not force:
             return
@@ -972,6 +1244,12 @@ def _load_reminders(force: bool = False):
             try:
                 PURGE_ENABLED = 1 if int(reminders_last["__purge_enabled__"]) else 0
             except Exception:
+                pass
+        if "__ai_pause_min__" in reminders_last:
+            # Пауза, выставленная командой /aipause, переживает перезапуск
+            try:
+                AI_MANUAL_PAUSE = max(0.0, float(reminders_last["__ai_pause_min__"]) * 60.0)
+            except (TypeError, ValueError):
                 pass
         _reminders_loaded = True
 
@@ -1420,13 +1698,85 @@ def send_support_ticket(
     return max(created)
 
 
-REMINDER_MAX_PER_ORDER = int(os.getenv("REMINDER_MAX_PER_ORDER", "4"))
+REMINDER_MAX_PER_ORDER = int(os.getenv("REMINDER_MAX_PER_ORDER", "2"))
+REMINDER_TEXT_MANY = os.getenv(
+    "REMINDER_TEXT_MANY",
+    "Привет, у тебя {n} неподтверждённых заказа(-ов) — не забудь подтвердить их "
+    "и по возможности оставить отзыв ❤️",
+).strip()
+_REMINDER_THANKS_RE = re.compile(r"(спасибо|спс|благодар|thanks|thx|работает|заш[её]л|вс[её]\s*ок|вс[её]\s+хорошо|норм)", re.I)
+_REMINDER_LOOKBACK_SEC = 5 * 24 * 3600  # претензии покупателя старше 5 суток не учитываем
+# Жалоба покупателя «с опечатками» (возрат/возврат и т.п.) — для напоминаний ловим шире, чем для тикетов
+_RE_REMINDER_COMPLAINT = re.compile(
+    r"воз?врат|возв?рат|refund|верн(?:и|ите|у)\b|"
+    r"не\s*(?:тот|та|подходит|валид|верн\w*|правильн\w*|работает)|не\s+могу\s+(?:войти|зайти)|"
+    r"арбитраж|обман|скам|кинул|мошенник|жалоб|не\s+подтверж|"
+    r"в\s+бан\w*|забанен|плохой|ужасн|"
+    r"нету?\s+(?:акк|уровн|лвл|денег|машин|имуществ)|где\s+(?:моя|мой|мои)\s",
+    re.I,
+)
+
+
+def _is_buyer_complaint(text: str) -> bool:
+    t = text or ""
+    # вопрос ДО покупки («без бана?», «есть ли бан») — не претензия
+    if t.strip() and not _RE_PREDISP_QUESTION.sub("", t).strip(" ?!,.­"):
+        return False
+    return bool(
+        _RE_REMINDER_COMPLAINT.search(t)
+        or _HARD_DISPUTE_RE.search(t)
+        or _SUPPORT_DISPUTE_RE.search(t)
+        or _RE_BUYER_DISPUTE.search(t)
+    )
+
+
+def _reminder_block_reason(msgs: list, my_id) -> str:
+    """Причина НЕ напоминать покупателю о подтверждении ('' — можно напоминать).
+
+    Напоминание «подтверди заказ» в чате, где покупатель ждёт решения проблемы
+    (спор, возврат, неверные данные, скриншот без ответа), выглядит как издевательство
+    и провоцирует негативный отзыв."""
+    buyer_msgs: list[tuple[str, bool]] = []  # (текст, это скриншот) — от свежих к старым
+    now = time.time()
+    scanned = 0
+    for m in reversed(msgs or []):
+        scanned += 1
+        if scanned > 80:
+            break
+        if getattr(m, "type", enums.MessageTypes.NON_SYSTEM) is not enums.MessageTypes.NON_SYSTEM:
+            continue
+        author_id = getattr(m, "author_id", None)
+        if author_id == my_id or author_id in NOTIFY_IGNORE_IDS:
+            continue
+        ts = _msg_html_ts(getattr(m, "html", None) or getattr(m, "raw_html", "") or "")
+        if ts is not None and now - ts > _REMINDER_LOOKBACK_SEC:
+            break  # дальше только старое
+        text = (getattr(m, "text", None) or "").strip()
+        buyer_msgs.append((text, bool(getattr(m, "image_link", None))))
+        if len(buyer_msgs) >= 5:
+            break
+    if not buyer_msgs:
+        return ""
+    last_text, last_img = buyer_msgs[0]
+    last = last_text.strip()
+    thanked = bool(_REMINDER_THANKS_RE.search(last)) or bool(_CLEAN_ACK_RE.match(last))
+    for idx, (text, is_img) in enumerate(buyer_msgs):
+        if _is_buyer_complaint(text):
+            if not thanked and idx <= 2:
+                return f"{'покупатель пишет' if idx == 0 else 'спор не закрыт'}: «{text[:60]}»"
+        if idx == 0 and is_img and not thanked:
+            return "последнее от покупателя — скриншот без ответа"
+    return ""
 
 
 def remind_unconfirmed() -> tuple[int, int]:
     """Напоминает покупателям о неподтверждённых заказах.
     Первое напоминание — не раньше чем через интервал после оплаты,
-    дальше — каждые N часов (максимум REMINDER_MAX_PER_ORDER раз на заказ)."""
+    дальше — каждые N часов (максимум REMINDER_MAX_PER_ORDER раз на заказ).
+
+    Одно сообщение на чат за цикл, сколько бы неподтверждённых заказов ни было
+    (раньше слалось по сообщению на каждый заказ — получались дубли подряд).
+    Чатам с открытым спором/проблемой напоминание не шлём."""
     if not REMINDER_TEXT and not SUPPORT_TEXT:
         return 0, 0
     try:
@@ -1437,10 +1787,10 @@ def remind_unconfirmed() -> tuple[int, int]:
 
     now = time.time()
     interval = REMINDER_INTERVAL_HOURS * 3600
-    sent = 0
+    due_by_buyer: dict[str, list] = {}
     for order in orders:
         oid = str(order.id)
-        buyer = getattr(order, "buyer_username", None)
+        buyer = (getattr(order, "buyer_username", None) or "").strip()
         paid = _order_paid_ts(order)
         if not buyer:
             continue
@@ -1450,22 +1800,44 @@ def remind_unconfirmed() -> tuple[int, int]:
         if REMINDER_MAX_PER_ORDER > 0 and rem_cnt >= REMINDER_MAX_PER_ORDER:
             continue
 
-        # напоминание покупателю
         last = reminders_last.get(oid)
         due = (now - last >= interval * 0.95) if last is not None else (
             paid is not None and now - paid >= interval * 0.95)
         if due:
+            due_by_buyer.setdefault(buyer.lower(), (buyer, []))[1].append((oid, rem_cnt))
+
+    sent = 0
+    for buyer, items in due_by_buyer.values():
+        try:
+            chat = acc.get_chat_by_name(buyer, True)
+            if chat is None:
+                continue
+            nrec = get_note(f"chat:{chat.id}")
+            if nrec and nrec.get("tag") in OPEN_NOTE_TAGS:
+                log.info("Напоминание пропущено — %s: метка продавца «%s»", buyer, note_tag_label(nrec["tag"]))
+                continue
+            reason = ""
             try:
-                chat = acc.get_chat_by_name(buyer, True)
-                if chat is not None:
-                    send_funpay_message(chat.id, REMINDER_TEXT)
-                    reminders_last[oid] = now
-                    reminders_last[f"{oid}:rem_count"] = rem_cnt + 1
-                    sent += 1
-                    log.info("Напоминание о подтверждении отправлено %s (заказ %s, %d/%d)",
-                             buyer, oid, rem_cnt + 1, REMINDER_MAX_PER_ORDER)
-            except Exception:
-                log.exception("Не удалось отправить напоминание по заказу %s", oid)
+                if hasattr(acc, "get_chat_history_full"):
+                    msgs = acc.get_chat_history_full(chat.id, chat.name)
+                else:
+                    msgs = (acc.get_chats_histories({chat.id: chat.name}) or {}).get(chat.id) or []
+                reason = _reminder_block_reason(msgs, acc.id)
+            except Exception as e:
+                log.warning("Напоминание: не удалось прочитать чат %s (%s)", chat.id, e)
+            if reason:
+                log.info("Напоминание пропущено — %s: %s", buyer, reason)
+                continue
+            text = REMINDER_TEXT if len(items) == 1 else REMINDER_TEXT_MANY.format(n=len(items))
+            send_funpay_message(chat.id, text)
+            for oid, rem_cnt in items:
+                reminders_last[oid] = now
+                reminders_last[f"{oid}:rem_count"] = rem_cnt + 1
+            sent += 1
+            log.info("Напоминание о подтверждении отправлено %s (заказы: %s)",
+                     buyer, ", ".join(f"#{oid} {cnt + 1}/{REMINDER_MAX_PER_ORDER}" for oid, cnt in items))
+        except Exception:
+            log.exception("Не удалось отправить напоминание покупателю %s", buyer)
 
     # чистим записи по уже подтверждённым/закрытым заказам
     paid_ids = {str(o.id) for o in orders}
@@ -1827,6 +2199,8 @@ def _blru_publish_now(fp_key: str | None = None, custom_price: int | None = None
                 except Exception:
                     pass
             if not r.get("ok"):
+                if r.get("account_error"):
+                    continue  # провальный аккаунт уже помечен error — пробуем следующий
                 break
     if any(x.get("ok") for x in out):
         global _lots_cache_ts
@@ -1856,16 +2230,32 @@ async def blru_autolist_loop():
                 pub = res.get("published") or []
                 for item in pub:
                     try:
+                        wb_blru = _webapp_btn("📱 Очередь BlRu", "tab=blru") if callable(globals().get("_webapp_btn")) else None
+                        wb_lots = _webapp_btn("📦 Лоты", "tab=lots") if callable(globals().get("_webapp_btn")) else None
+                        blru_btns = [[b for b in (wb_blru, wb_lots) if b]] if (wb_blru or wb_lots) else None
                         await notify(
                             f"🤖 <b>Автовыставление BlRu</b>\n"
                             f"🆕 Выставлен: <b>{esc(item.get('nickname') or '')}</b> [{esc(item.get('server') or '')}]\n"
-                            f"💰 Цена: <b>{esc(item.get('price'))} ₽</b> · Лот <code>#{esc(item.get('offer_id') or '?')}</code>"
+                            f"💰 Цена: <b>{esc(item.get('price'))} ₽</b> · Лот <code>#{esc(item.get('offer_id') or '?')}</code>",
+                            buttons=blru_btns,
                         )
                     except Exception:
                         pass
+                # Слоты ещё есть и очередь не пуста — следующий лот выставим, как только выйдет пауза,
+                # а не будем ждать следующего тика цикла
+                if pub:
+                    free_slots, eligible = blru_manager.fill_pending()
+                    if free_slots > 0 and eligible > 0:
+                        min_iv = float(blru_manager.get_settings().get("min_interval_sec") or 6.0)
+                        passed = time.time() - blru_manager._last_publish_ts
+                        _schedule_blru_reconcile(delay_sec=max(0.5, min_iv - passed + 0.5))
                 # Если всё ещё ждём подтверждения исчезновения проданного лота — повторим скоро
                 if blru_manager.has_blocking_pending_deletions():
                     _schedule_blru_reconcile(delay_sec=10.0)
+                # Пауза между лотами ещё не вышла — проснемся точно к её концу, а не через весь тик
+                retry_in = float(res.get("retry_in") or 0.0)
+                if retry_in > 0:
+                    _schedule_blru_reconcile(delay_sec=retry_in + 0.5)
         except Exception:
             log.exception("Ошибка цикла автовыставления BlRu")
 
@@ -2033,6 +2423,43 @@ def _check_support_inbox_alerts() -> list[tuple[int, str]]:
     return alerts
 
 
+def _support_item_buttons(item_html: str) -> list | None:
+    """Кнопки действия для уведомлений support_loop (Mini App, чат, возврат, тикет)."""
+    plain = strip_html(item_html or "")
+    oid_m = re.search(r"#([A-Za-z0-9]{5,})", plain)
+    oid = oid_m.group(1) if oid_m else ""
+    tid_m = re.search(r"тикет\s+#(\d+)", plain, re.I)
+    tid = tid_m.group(1) if tid_m else ""
+    buyer_m = re.search(r"#(?:[A-Za-z0-9]{5,})\s*\(([^)]+)\)", plain)
+    buyer = buyer_m.group(1).strip() if buyer_m else ""
+    chat_id = _find_chat_id_by_name(buyer) if buyer else None
+    rows: list[list] = []
+    if chat_id:
+        r1 = [Button.inline("✉️ Ответить", f"reply:{chat_id}".encode())]
+        wb_chat = _webapp_btn("📱 Чат в Mini App", f"tab=chat&chat_id={chat_id}") if callable(globals().get("_webapp_btn")) else None
+        if wb_chat:
+            r1.append(wb_chat)
+        else:
+            r1.append(Button.url("🔗 FunPay", chat_url(chat_id)))
+        rows.append(r1)
+    if oid:
+        r2 = []
+        wb_ord = _webapp_btn("📱 Заказ в Mini App", f"tab=order&order_id={oid}") if callable(globals().get("_webapp_btn")) else None
+        if wb_ord:
+            r2.append(wb_ord)
+        r2.append(Button.inline("💸 Возврат", f"rfm:{oid}".encode()))
+        rows.append(r2)
+    elif tid and callable(globals().get("_webapp_btn")):
+        wb_t = _webapp_btn("📱 Открыть тикет", f"tab=ticket&ticket_id={tid}")
+        if wb_t:
+            rows.append([wb_t])
+    if not rows and callable(globals().get("_webapp_btn")):
+        wb_home = _webapp_btn("📱 В Mini App")
+        if wb_home:
+            rows.append([wb_home])
+    return rows or Button.clear()
+
+
 async def support_loop():
     """Каждые SUPPORT_CHECK_MINUTES минут проверяет неподтверждённые заказы и входящие ответы поддержки."""
     await asyncio.to_thread(_load_reminders)
@@ -2041,11 +2468,12 @@ async def support_loop():
             if SUPPORT_TEXT:
                 done = await asyncio.to_thread(check_support_tickets)
                 for item in done:
-                    await notify(item, buttons=Button.clear())
+                    await notify(item, buttons=_support_item_buttons(item))
             inbox_alerts = await asyncio.to_thread(_check_support_inbox_alerts)
             for tid, alert_txt in inbox_alerts:
                 wb = _webapp_btn("📱 Открыть тикет", f"tab=ticket&ticket_id={tid}")
-                btns = [[wb]] if wb else [[Button.url("🎫 Открыть на FunPay", f"https://support.funpay.com/tickets/{tid}")]]
+                fp_btn = Button.url("🎫 FunPay", f"https://support.funpay.com/tickets/{tid}")
+                btns = [[wb, fp_btn]] if wb else [[fp_btn]]
                 await notify(alert_txt, buttons=btns)
         except Exception:
             log.exception("Ошибка цикла заявок в поддержку")
@@ -2265,11 +2693,28 @@ def _ai_reset_chat_limits(chat_id: int):
     _ai_last_buyer_norm.pop(chat_id, None)
 
 
+def _ai_rearm_task(chat_id: int, cancelled=None):
+    """(в цикле событий) Возвращает отложенный AI-ответ, снятый ручным ответом продавца."""
+    if not LLM_ENABLED:
+        return
+    cur = _ai_pending.get(chat_id)
+    if cur is not None and not cur.done() and cur is not cancelled:
+        return  # покупатель уже написал заново — его задача и так ждёт конца паузы
+    _ai_pending[chat_id] = asyncio.create_task(ai_reply_task(chat_id))
+
+
 def _ai_pause_on_manual_reply(chat_id: int, source: str = ""):
-    """Ставит AI на паузу (5 мин) и сбрасывает таймер заново при каждом ручном сообщении продавца."""
+    """Ставит AI на паузу и сбрасывает таймер заново при каждом ручном сообщении продавца.
+
+    Длительность — AI_MANUAL_PAUSE (по умолчанию 5 мин). Сообщение покупателя, ждавшее
+    ответа, не теряется: после конца паузы AI посмотрит контекст и ответит, если продавец
+    не ответил сам."""
     _ai_reset_chat_limits(chat_id)
+    rearm = False
     old = _ai_pending.get(chat_id)
     if old is not None and not old.done():
+        if chat_id not in _ai_in_flight:
+            rearm = True
         try:
             running_loop = None
             try:
@@ -2286,13 +2731,25 @@ def _ai_pause_on_manual_reply(chat_id: int, source: str = ""):
     pause_s = max(0.0, AI_MANUAL_PAUSE)
     if pause_s > 0:
         _ai_manual_pause_until[chat_id] = time.time() + pause_s
-        log.info(
-            "AI: чат %s на паузе %.0f с после ручного ответа продавца%s",
-            chat_id, pause_s, f" ({source})" if source else "",
-        )
+    log.info(
+        "AI: чат %s на паузе %.0f с после ручного ответа продавца%s",
+        chat_id, pause_s, f" ({source})" if source else "",
+    )
+    if rearm and LLM_ENABLED:
+        lp = _ai_loop_ref
+        if lp is not None and not lp.is_closed():
+            if old is not None and old.get_loop() is lp:
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                if running_loop is lp:
+                    _ai_rearm_task(chat_id, old)
+                else:
+                    lp.call_soon_threadsafe(_ai_rearm_task, chat_id, old)
 
 
-def send_funpay_message(chat_id: int, text: str, is_ai: bool = False, manual: bool = False):
+def send_funpay_message(chat_id: int, text: str, is_ai: bool = False, manual: bool = False, source: str = "Telegram"):
     """Блокирующая отправка сообщения в FunPay (вызывается в отдельном потоке)."""
     msg = acc.send_message(chat_id, text, chat_name=chat_names.get(chat_id))
     norm_sent = _norm(msg.text or text or "")
@@ -2300,7 +2757,7 @@ def send_funpay_message(chat_id: int, text: str, is_ai: bool = False, manual: bo
     if is_ai:
         return msg
     if manual:
-        _ai_pause_on_manual_reply(chat_id, source="Telegram")
+        _ai_pause_on_manual_reply(chat_id, source=source)
     else:
         now_ts = time.time()
         recent = [(t, s) for t, s in _ai_nonai_bot_sent.get(chat_id, []) if now_ts - t < 120]
@@ -2790,12 +3247,34 @@ def chat_url(chat_id: int) -> str:
 
 
 def author_name(message) -> str:
-    """Имя автора сообщения с запасными вариантами."""
-    for attr in ("author_username", "author", "chat_name"):
+    """Имя автора сообщения с запасными вариантами (без ложной подстановки чата под системки FunPay)."""
+    for attr in ("author_username", "author"):
         val = getattr(message, attr, None)
         if val:
             return str(val)
+    raw_html = getattr(message, "html", None) or getattr(message, "raw_html", "") or ""
+    if getattr(message, "author_id", None) == 0 or _is_funpay_moderation_or_arb(
+        getattr(message, "text", "") or "",
+        str(getattr(message, "badge", "") or ""),
+        raw_html,
+    ):
+        badge = str(getattr(message, "badge", "") or "").strip()
+        return f"FunPay ({badge})" if badge else "FunPay (система)"
+    cname = getattr(message, "chat_name", None)
+    if cname:
+        return str(cname)
     return str(getattr(message, "author_id", "?"))
+
+
+def _sender_display_name(message) -> str:
+    """Точный отправитель для уведомлений: никогда не подписывает системку FunPay ником покупателя."""
+    raw_html = getattr(message, "html", None) or getattr(message, "raw_html", "") or ""
+    txt = getattr(message, "text", "") or ""
+    badge = str(getattr(message, "badge", "") or "").strip()
+    aid = getattr(message, "author_id", None)
+    if aid == 0 or _is_funpay_moderation_or_arb(txt, badge, raw_html):
+        return f"FunPay ({badge})" if badge else "FunPay (система)"
+    return author_name(message)
 
 
 def chat_name(message) -> str:
@@ -2863,6 +3342,8 @@ _SYS_PATTERNS = [
      enums.MessageTypes.PARTIAL_REFUND),
     (re.compile(r"Заказ #\S+ открыт повторно"),
      enums.MessageTypes.ORDER_REOPENED),
+    (re.compile(r"Вы можете перейти в Discord|Общение за пределами сервера FunPay считается нарушением правил", re.I),
+     enums.MessageTypes.DISCORD),
 ]
 
 
@@ -2924,9 +3405,11 @@ def _build_chat_buttons(chat_id: int, raw_text: str = "", include_ban: bool = Fa
     row2 = []
     if wb:
         row2.append(wb)
+    row2.append(Button.inline("📝 Заметка", f"note:{chat_id}".encode()))
+    rows = [row1, row2]
     if include_ban:
-        row2.append(Button.inline("🚫 Забанить", f"ban:{chat_id}".encode()))
-    return [row1, row2] if row2 else [row1]
+        rows.append([Button.inline("🚫 Забанить", f"ban:{chat_id}".encode())])
+    return rows
 
 
 async def _notify_missed_feedback(chat_id: int) -> int:
@@ -3129,20 +3612,20 @@ def _describe_funpay_error(err_text: str) -> str:
     return "подробности в логе"
 
 
-async def _send_manual_reply_resilient(chat_id: int, text: str) -> None:
-    """Отправка ручного ответа из Telegram с дедуп-проверкой и повтором при временном сбое TLS."""
+async def _send_manual_reply_resilient(chat_id: int, text: str, source: str = "Telegram") -> None:
+    """Отправка ручного ответа (из Telegram или Mini App) с дедуп-проверкой и повтором при сбое TLS."""
     try:
-        await asyncio.to_thread(send_funpay_message, chat_id, text, manual=True)
+        await asyncio.to_thread(send_funpay_message, chat_id, text, manual=True, source=source)
         return
     except _TRANSIENT_FUNPAY_ERRORS as e:
         log.warning("Ручной ответ в чат %s: временный сбой (%s), проверяю и повторяю через %.1f с",
                     chat_id, e, _MANUAL_REPLY_RETRY_DELAY)
         await asyncio.sleep(_MANUAL_REPLY_RETRY_DELAY)
         if await _funpay_reply_already_in_chat(chat_id, text):
-            _ai_pause_on_manual_reply(chat_id, source="Telegram")
+            _ai_pause_on_manual_reply(chat_id, source=source)
             log.info("Ручной ответ в чат %s: сообщение уже дошло при первой попытке", chat_id)
             return
-        await asyncio.to_thread(send_funpay_message, chat_id, text, manual=True)
+        await asyncio.to_thread(send_funpay_message, chat_id, text, manual=True, source=source)
 
 
 async def _send_auto_reply_once(chat_id: int, text: str, signature: str, kind: str) -> str:
@@ -3320,8 +3803,8 @@ def _find_chat_id_by_name(username: str) -> int | None:
     return None
 
 
-def _build_order_buttons(oid_s: str, chat_id: int | None) -> list:
-    """Единый набор кнопок для уведомления о покупке (чат + заказ)."""
+def _build_order_buttons(oid_s: str, chat_id: int | None, refund: bool = True) -> list:
+    """Единый набор кнопок для уведомления о покупке (чат + заказ + возврат)."""
     rows = []
     if chat_id:
         rows.append([
@@ -3334,6 +3817,14 @@ def _build_order_buttons(oid_s: str, chat_id: int | None) -> list:
             rows.append([wb, Button.url("🛒 FunPay", f"https://funpay.com/orders/{oid_s}/")])
         else:
             rows.append([Button.url("🛒 Открыть заказ на FunPay", f"https://funpay.com/orders/{oid_s}/")])
+        if refund:
+            # Возврат необратим — кнопка только спрашивает подтверждение, деньги возвращает rfy:
+            rows.append([
+                Button.inline("📝 Заметка", f"onote:{oid_s}".encode()),
+                Button.inline("💸 Вернуть деньги", f"rfm:{oid_s}".encode()),
+            ])
+        else:
+            rows.append([Button.inline("📝 Заметка", f"onote:{oid_s}".encode())])
     return rows
 
 
@@ -3446,6 +3937,7 @@ async def notify_sweep_hit(c, prefix: str = "💬 <b>Новое сообщени
     # После рестарта память пуста и своё сообщение можно принять за чужое:
     # проверяем автора последнего сообщения чата — своё или бота-помощника
     # (SellNode и т.п.) не уведомляем
+    last_author_display = c.name
     if mtype is enums.MessageTypes.NON_SYSTEM:
         try:
             if hasattr(acc, "get_chat_history_full"):
@@ -3454,27 +3946,47 @@ async def notify_sweep_hit(c, prefix: str = "💬 <b>Новое сообщени
                 hist = await asyncio.to_thread(acc.get_chats_histories, {c.id: c.name})
                 msgs = hist.get(c.id) or []
             if msgs:
-                last_author = msgs[-1].author_id
+                last_m = msgs[-1]
+                last_author = last_m.author_id
                 if last_author == acc.id or last_author in NOTIFY_IGNORE_IDS:
                     sweep_seen[c.id] = _norm(c.last_message_text)
                     return False
+                last_author_display = _sender_display_name(last_m)
         except Exception as e:
             log.warning("Обходчик: не удалось проверить автора в чате %s: %s", c.id, e)
+
+    if _is_funpay_moderation_or_arb(c.last_message_text or "", last_author_display, ""):
+        if last_author_display == c.name:
+            last_author_display = "FunPay (система)"
 
     if mtype and mtype is not enums.MessageTypes.NON_SYSTEM:
         if not _claim_sys_notify(c.id, mtype, c.last_message_text or ""):
             sweep_seen[c.id] = _norm(c.last_message_text)
             return False
 
+    # Оформление — как у уведомления из Runner: одно и то же сообщение, пришедшее двумя путями,
+    # даёт одинаковый текст, и защита от дублей его отбрасывает
     label = NOTIFY_SYSTEM_TYPES.get(mtype) if mtype else None
-    header = label or prefix
-    body = f"👤 От: <b>{esc(c.name)}</b>\n\n{esc(short(c.last_message_text))}"
+    header = label or ("⚠️ <b>Уведомление FunPay</b>" if last_author_display.startswith("FunPay") else prefix)
+    raw_last = (c.last_message_text or "").strip()
+    if not label and mtype is enums.MessageTypes.NON_SYSTEM:
+        hdr_block = f"{header}\n👤 От: <b>{esc(last_author_display)}</b>\n📄 Чат: <i>{esc(c.name)}</i>"
+        body = esc(short(raw_last)) if raw_last not in ("", "Изображение", "🖼 Изображение") else ""
+        text_n = hdr_block + (f"\n\n{body}" if body else "")
+        note_ln = note_line(f"chat:{c.id}")
+        if note_ln:
+            text_n += f"\n\n{note_ln}"
+    else:
+        text_n = f"{header}\n📄 Чат: <i>{esc(c.name)}</i>\n\n{esc(short(c.last_message_text))}"
     buttons = _build_chat_buttons(c.id, c.last_message_text or "", include_ban=True)
     review_block, auto_status = await _collect_review_and_autoreply(c.id, c.last_message_text or "", mtype)
     if review_block:
-        body += esc(review_block)
+        text_n += esc(review_block)
+    text_n += auto_status
 
-    await notify(fit_text(f"{header}\n{body}{auto_status}", 4000), buttons)
+    await notify(fit_text(text_n, 4000), buttons)
+    if mtype is enums.MessageTypes.NON_SYSTEM:
+        _sweep_notified[c.id] = (_norm(c.last_message_text or ""), time.time())
     await asyncio.to_thread(_is_our_purchase_sync, c.id, c.last_message_text or "")
     if mtype is enums.MessageTypes.NON_SYSTEM and (c.last_message_text or "").strip():
         _ai_schedule(c.id, c.last_message_text or "", c.name or "")
@@ -3625,7 +4137,13 @@ async def notify(text: str, buttons: list | None = None):
                 except Exception:
                     pass
             log.error("Уведомление не ушло (попытка %d/3): %s", attempt + 1, e)
-            await asyncio.sleep(10)
+            if attempt < 2:
+                # Запрос мог дойти до Telegram, а ответ — потеряться: прежде чем слать повтор,
+                # убеждаемся, что этого сообщения нет в чате (иначе получится дубль)
+                if await _tg_already_sent(text):
+                    log.info("Уведомление на самом деле доставлено (ответ не дошёл) — повтор не нужен")
+                    return None
+                await asyncio.sleep(10)
     return None
 
 
@@ -5126,7 +5644,8 @@ def ui_row(offline_count: int = 0) -> list:
         Button.url("🔗 Открыть FunPay", "https://funpay.com/"),
     ])
     rows.append([
-        Button.inline("📨 Проверить непрочитанные", b"offline:msgs"),
+        Button.inline("🔎 Анализ споров и заметок", b"check:disputes"),
+        Button.inline("📨 Непрочитанные", b"offline:msgs"),
     ])
     if offline_count:
         rows.append([Button.inline(
@@ -5228,7 +5747,33 @@ def _set_purge_enabled(enabled: int):
     reminders_last["__purge_enabled__"] = PURGE_ENABLED
     _save_reminders()
     return PURGE_ENABLED
-    log.info("AI-автоответчик %s", "включён" if LLM_ENABLED else "выключен")
+
+
+def _fmt_ai_pause(seconds: float | None = None) -> str:
+    """«5 мин», «2.5 мин», «90 мин (1,5 ч)» или «выключена»."""
+    sec = AI_MANUAL_PAUSE if seconds is None else max(0.0, float(seconds))
+    if sec <= 0:
+        return "выключена"
+    minutes = sec / 60.0
+    txt = f"{minutes:g} мин".replace(".", ",")
+    if minutes >= 60:
+        txt += f" ({(minutes / 60):g} ч)".replace(".", ",")
+    return txt
+
+
+def _set_ai_pause_minutes(minutes: float) -> float:
+    """Пауза AI после ручного ответа продавца (в минутах); сохраняется в reminders.json."""
+    global AI_MANUAL_PAUSE
+    new_sec = max(0.0, float(minutes)) * 60.0
+    old_sec = max(0.0, AI_MANUAL_PAUSE)
+    AI_MANUAL_PAUSE = new_sec
+    reminders_last["__ai_pause_min__"] = new_sec / 60.0
+    _save_reminders()
+    # Уже идущие паузы пересчитываем под новое значение (ожидающие задачи проснутся сами)
+    now = time.time()
+    for cid, until in list(_ai_manual_pause_until.items()):
+        _ai_manual_pause_until[cid] = max(now, until - old_sec + new_sec)
+    return AI_MANUAL_PAUSE
 
 
 def _ai_status_payload() -> tuple[str, list]:
@@ -5240,9 +5785,11 @@ def _ai_status_payload() -> tuple[str, list]:
         f"🤖 AI-автоответчик: <b>{state}</b>\n"
         f"Модель: <i>{esc(LLM_MODEL)}</i> ({api_label})\n"
         f"Задержка ответа: {LLM_REPLY_DELAY:.0f} с, кулдаун на чат: {LLM_COOLDOWN:.0f} с\n"
-        f"Пауза после ручного ответа: {AI_MANUAL_PAUSE / 60:.0f} мин (сбрасывается каждым вашим сообщением)\n"
+        f"Пауза после ручного ответа: <b>{esc(_fmt_ai_pause())}</b> (сбрасывается каждым вашим сообщением; "
+        "сообщения покупателя за это время AI не теряет — ответит после паузы, если вы не ответили сами)\n"
         "Метка: в каждом сообщении ставится тег <code>[🤖 ИИ-помощник]</code>\n\n"
-        "Команды: <code>/ai on</code> | <code>/ai off</code> (или кнопка ниже)\n"
+        "Команды: <code>/ai on</code> | <code>/ai off</code> (или кнопка ниже), "
+        "<code>/aipause &lt;мин&gt;</code> — пауза после вашего ответа\n"
         "<code>/aitest &lt;текст&gt;</code> — проверить ответ нейронки (в песочнице)."
     )
     return txt, [[Button.inline(btn_label, btn_data)]]
@@ -5385,6 +5932,7 @@ async def on_tg_message(event):
 
     if text == "/start":
         pending_reply.clear()
+        pending_note.clear()
         pending_price = None
         pending_find = False
         await event.reply(HELP_TEXT, buttons=ui_row(len(offline_hits)))
@@ -5473,6 +6021,34 @@ async def on_tg_message(event):
         await event.reply(msg_txt, buttons=msg_btns)
         return
 
+    if cmd0 in ("/aipause", "/ai_pause"):
+        how = (
+            "Каждое твоё сообщение покупателю запускает паузу заново. Сообщения покупателя за это время "
+            "AI не теряет: дождётся конца паузы, посмотрит контекст и ответит, если ты не ответил сам.\n\n"
+            "<code>/aipause 5</code> — 5 минут (можно дробное: <code>2.5</code>)\n"
+            "<code>/aipause 0</code> — без паузы, AI отвечает сразу"
+        )
+        if not cmd_arg:
+            await event.reply(
+                f"⏱ Пауза AI после твоего ручного ответа: <b>{esc(_fmt_ai_pause())}</b>.\n\n{how}",
+                parse_mode="html",
+            )
+            return
+        try:
+            minutes = float(cmd_arg.replace(",", "."))
+        except ValueError:
+            await event.reply(f"⚠️ Нужное число минут, например <code>/aipause 5</code>.\n\n{how}", parse_mode="html")
+            return
+        if not (0 <= minutes <= 180):
+            await event.reply("⚠️ Пауза: от 0 до 180 минут.", parse_mode="html")
+            return
+        _set_ai_pause_minutes(minutes)
+        await event.reply(
+            f"✅ Пауза AI после твоего ручного ответа: <b>{esc(_fmt_ai_pause())}</b>.\n\n{how}",
+            parse_mode="html",
+        )
+        return
+
     if cmd0 == "/aitest":
         sample = text[len(cmd_parts[0]):].strip()
         if not sample:
@@ -5546,10 +6122,99 @@ async def on_tg_message(event):
         pending_price = None
         pending_find = False
         was_reply = pending_reply.pop("chat_id", None) is not None
-        if was_reply or was_price or was_find:
+        was_note = (pending_note.pop("chat_id", None) is not None) or (pending_note.pop("order_id", None) is not None)
+        if was_reply or was_price or was_find or was_note:
             await event.reply("❌ Отменено.")
         else:
             await event.reply("Нечего отменять.")
+        return
+
+    if text == "/notes":
+        # Открытые заметки/метки: по каким чатам и заказам продавец ещё должен что-то сделать
+        with _notes_lock:
+            items = list(chat_notes.items())
+        lines_out: list[str] = []
+        btn_rows: list[list] = []
+        for key, rec in items:
+            tag = normalize_note_tag(rec.get("tag"))
+            if tag not in OPEN_NOTE_TAGS:
+                continue
+            note_txt = f": {esc(short(rec.get('note') or '', 160))}" if rec.get("note") else ""
+            if key.startswith("chat:"):
+                cid = int(key[5:])
+                name = chat_names.get(cid) or rec.get("name") or f"Чат {cid}"
+                lines_out.append(f"{note_tag_label(tag)} · чат <b>{esc(name)}</b>{note_txt}")
+                btn_rows.append([Button.inline(f"✉️ {name[:24]}", f"reply:{cid}".encode())])
+            elif key.startswith("order:"):
+                oid = key[6:]
+                lines_out.append(f"{note_tag_label(tag)} · заказ <b>#{esc(oid)}</b>{note_txt}")
+                btn_rows.append([Button.inline(f"📝 Заказ #{oid}", f"onote:{oid}".encode())])
+        if not lines_out:
+            await event.reply(
+                "📝 Открытых заметок нет.\n"
+                "Добавить: кнопка «📝 Заметка» под сообщением/заказом или:\n"
+                "<code>/note #ORDER текст #спор</code>"
+            )
+            return
+        body = "📝 <b>Открытые заметки</b> (нужно твоё внимание):\n\n" + "\n".join(
+            f"{i + 1}. {ln}" for i, ln in enumerate(lines_out[:40]))
+        btn_rows.insert(0, [Button.inline("🔎 Проверить и проанализировать", b"check:disputes")])
+        await event.reply(body[:4000], buttons=btn_rows[:14], parse_mode="html")
+        return
+
+    if cmd0 in ("/note", "/tag") or re.match(r"^(?:заметка|метка)\b", text, re.I):
+        rest = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+        if not rest:
+            await event.reply(
+                "📝 <b>Заметка / метка по заказу или чату</b>\n"
+                "Формат:\n"
+                "<code>/note #HKJEWKZW нет видео, спор #спор</code>\n"
+                "<code>/note Salimtopiee ждём ссылку на гугл диск #видео</code>\n\n"
+                "Доступные метки: <code>#спор</code> <code>#возврат</code> <code>#видео</code> <code>#жду</code> <code>#проверить</code> <code>#готово</code>",
+                parse_mode="html",
+            )
+            return
+        parts_n = rest.split(maxsplit=1)
+        target_tok = parts_n[0].strip()
+        body_txt = parts_n[1].strip() if len(parts_n) > 1 else ""
+        oid_m = re.match(r"^#?([A-Za-z0-9]{6,12})$", target_tok)
+        if oid_m and (target_tok.startswith("#") or oid_m.group(1).upper() in orders_acc_cache):
+            oid = oid_m.group(1).upper()
+            note_txt, tag_val = parse_note_tags(body_txt or "#check")
+            set_note(f"order:{oid}", f"Заказ #{oid}", note_txt, tag_val or "check")
+            await event.reply(
+                f"📝 Заметка для заказа <b>#{esc(oid)}</b> сохранена.\n"
+                f"Метка: <b>{esc(note_tag_label(tag_val or 'check'))}</b>\n"
+                + (f"Текст: {esc(note_txt)}" if note_txt else ""),
+                buttons=_order_note_buttons(oid),
+                parse_mode="html",
+            )
+            return
+        cid = _find_chat_id_by_name(target_tok)
+        if not cid and target_tok.isdigit():
+            cid = int(target_tok)
+        if not cid:
+            try:
+                ch = await asyncio.to_thread(acc.get_chat_by_name, target_tok, True)
+                if ch is not None:
+                    cid = int(ch.id)
+                    remember_chat(cid, target_tok)
+            except Exception:
+                cid = None
+        if cid:
+            await _save_note_from_telegram(event, cid, body_txt or "#check")
+            return
+        await event.reply("⚠️ Укажи <code>#НОМЕР_ЗАКАЗА</code> или ник покупателя первым словом.", parse_mode="html")
+        return
+
+    if cmd0 in ("/check", "/disputes") or re.match(r"^(?:проверить|проверь|споры|анализ)(?:\s+.*)?$", text, re.I):
+        q_arg = ""
+        if cmd0 in ("/check", "/disputes"):
+            q_arg = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+        else:
+            sp_m = text.split(maxsplit=1)
+            q_arg = sp_m[1].strip() if len(sp_m) > 1 else ""
+        await _run_disputes_check(event, query=q_arg, via_callback=False)
         return
 
     if text == "/bans" or text.startswith("/ban"):
@@ -5724,6 +6389,29 @@ async def on_tg_message(event):
             pass
         return
 
+    if "order_id" in pending_note:
+        oid = pending_note.pop("order_id")
+        note_txt, tag_val = parse_note_tags(text)
+        rec = set_note(f"order:{oid}", f"Заказ #{oid}", note_txt, tag_val)
+        tag_label = note_tag_label(rec.get("tag")) if rec.get("tag") else ""
+        if rec.get("note") or rec.get("tag"):
+            parts = []
+            if tag_label:
+                parts.append(f"Метка: <b>{esc(tag_label)}</b>")
+            if rec.get("note"):
+                parts.append(f"Текст: {esc(rec['note'])}")
+            summary = f"📝 <b>Заметка по заказу #{esc(oid)} сохранена</b>:\n" + "\n".join(parts)
+            summary += "\n\n<i>Напиши «проверить», чтобы проанализировать все открытые метки и споры.</i>"
+        else:
+            summary = f"🗑 Заметка по заказу <b>#{esc(oid)}</b> удалена."
+        await event.reply(summary, parse_mode="html", buttons=_order_note_buttons(oid))
+        return
+
+    if "chat_id" in pending_note:
+        chat_id = pending_note.pop("chat_id")
+        await _save_note_from_telegram(event, chat_id, text)
+        return
+
     if "chat_id" in pending_reply:
         chat_id = pending_reply.pop("chat_id")
         note = await event.reply("⏳ Отправляю...")
@@ -5791,6 +6479,224 @@ async def _deliver_manual_reply_ui(chat_id: int, text: str, target_msg, reply_fa
 _recent_callbacks: dict[str, float] = {}
 
 
+async def _save_note_from_telegram(event, chat_id: int, text: str) -> None:
+    """Текст владельца после кнопки «📝 Заметка» становится заметкой по чату (метка — через #хэштег)."""
+    note, tag = parse_note_tags(text)
+    name = chat_names.get(chat_id, "")
+    rec = set_note(f"chat:{chat_id}", name, note, tag)
+    tag_label = note_tag_label(rec.get("tag")) if rec.get("tag") else ""
+    summary = "📝 <b>Заметка сохранена</b>"
+    if rec.get("note") or rec.get("tag"):
+        parts = []
+        if tag_label:
+            parts.append(f"Метка: <b>{esc(tag_label)}</b>")
+        if rec.get("note"):
+            parts.append(f"Текст: {esc(rec['note'])}")
+        summary += f" по чату <i>{esc(name or chat_id)}</i>:\n" + "\n".join(parts)
+        summary += "\n\n<i>ИИ видит её при ответе покупателю; она показывается в уведомлениях по этому чату. /notes — список открытых.</i>"
+    else:
+        summary = f"🗑 Заметка по чату <i>{esc(name or chat_id)}</i> удалена."
+    await event.reply(summary, parse_mode="html", buttons=_note_buttons(chat_id))
+
+
+def _note_buttons(chat_id: int) -> list:
+    rec = get_note(f"chat:{chat_id}") or {}
+    rows = []
+    row = []
+    for t, meta in NOTE_TAGS.items():
+        mark = "✅ " if rec.get("tag") == t else ""
+        row.append(Button.inline(f"{mark}{meta['emoji']} {meta['label']}", f"nt:{chat_id}:{t}".encode()))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([
+        Button.inline("✏️ Изменить текст", f"note:{chat_id}".encode()),
+        Button.inline("🗑 Удалить", f"ntc:{chat_id}".encode()),
+    ])
+    return rows
+
+
+def _order_note_buttons(oid: str) -> list:
+    rec = get_note(f"order:{oid}") or {}
+    rows = []
+    row = []
+    for t, meta in NOTE_TAGS.items():
+        mark = "✅ " if rec.get("tag") == t else ""
+        row.append(Button.inline(f"{mark}{meta['emoji']} {meta['label']}", f"ont:{oid}:{t}".encode()))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([
+        Button.inline("✏️ Изменить текст", f"onote:{oid}".encode()),
+        Button.inline("🗑 Удалить", f"ontc:{oid}".encode()),
+    ])
+    return rows
+
+
+async def on_note_button(event):
+    """Кнопки заметок: note:/onote: — ввести текст, nt:/ont: — поставить/снять метку, ntc:/ontc: — удалить."""
+    data = event.data or b""
+    if not data.startswith((b"note:", b"nt:", b"ntc:", b"onote:", b"ont:", b"ontc:")):
+        return
+    if not is_allowed(event.sender_id):
+        await event.answer("⛔ Нет доступа", alert=True)
+        return
+    if _is_duplicate_cb(event.id, event.message_id, data):
+        await event.answer()
+        return
+    parts = data.decode(errors="ignore").split(":")
+    if data.startswith((b"onote:", b"ont:", b"ontc:")):
+        oid = parts[1].strip().upper() if len(parts) > 1 else ""
+        if not oid:
+            await event.answer()
+            return
+        key = f"order:{oid}"
+        if data.startswith(b"onote:"):
+            await event.answer()
+            pending_note.pop("chat_id", None)
+            pending_note["order_id"] = oid
+            rec = get_note(key) or {}
+            cur = f"\n\nТекущая заметка: {esc(short(rec.get('note') or '—', 300))}" if rec.get("note") else ""
+            await event.respond(
+                f"📝 Напиши заметку по заказу <b>#{esc(oid)}</b> — она не уйдёт покупателю, её видит ИИ и бот при команде «проверить»."
+                f"\nМетку можно добавить хэштегом: <code>#спор</code> <code>#возврат</code> <code>#видео</code> <code>#жду</code> <code>#проверить</code> <code>#готово</code>."
+                f"{cur}\n/cancel — отмена.",
+                buttons=[[Button.inline("❌ Отмена", b"qrc")]],
+                parse_mode="html",
+            )
+            return
+        if data.startswith(b"ont:"):
+            tag = normalize_note_tag(parts[2] if len(parts) > 2 else "")
+            rec = get_note(key) or {}
+            new_tag = "" if rec.get("tag") == tag else tag
+            set_note(key, f"Заказ #{oid}", rec.get("note", ""), new_tag)
+            rec = get_note(key) or {}
+            await event.answer("Метка: " + (note_tag_label(new_tag) if new_tag else "снята"))
+            body = f"📝 Заметка по заказу <b>#{esc(oid)}</b>\n"
+            body += f"Метка: <b>{esc(note_tag_label(rec['tag']))}</b>\n" if rec.get("tag") else "Метка: нет\n"
+            body += f"Текст: {esc(rec['note'])}" if rec.get("note") else "Текст: —"
+            try:
+                await safe_edit(event, body, buttons=_order_note_buttons(oid))
+            except Exception:
+                await event.respond(body, buttons=_order_note_buttons(oid), parse_mode="html")
+            return
+        set_note(key, f"Заказ #{oid}", "", "")
+        await event.answer("🗑 Заметка удалена")
+        try:
+            await safe_edit(event, f"🗑 Заметка по заказу <b>#{esc(oid)}</b> удалена.", buttons=[])
+        except Exception:
+            pass
+        return
+    try:
+        chat_id = int(parts[1])
+    except (IndexError, ValueError):
+        await event.answer()
+        return
+    name = chat_names.get(chat_id, "")
+    key = f"chat:{chat_id}"
+    if data.startswith(b"note:"):
+        await event.answer()
+        pending_note.pop("order_id", None)
+        pending_note["chat_id"] = chat_id
+        rec = get_note(key) or {}
+        cur = f"\n\nТекущая заметка: {esc(short(rec.get('note') or '—', 300))}" if rec.get("note") else ""
+        await event.respond(
+            f"📝 Напиши заметку по чату <i>{esc(name or chat_id)}</i> — она не уйдёт покупателю, её видит только ИИ и ты."
+            f"\nМожно добавить метку хэштегом: <code>#спор</code> <code>#возврат</code> <code>#видео</code> <code>#жду</code> <code>#проверить</code> <code>#готово</code>."
+            f"{cur}\n/cancel — отмена.",
+            buttons=[[Button.inline("❌ Отмена", b"qrc")]],
+            parse_mode="html",
+        )
+        return
+    if data.startswith(b"nt:"):
+        tag = normalize_note_tag(parts[2] if len(parts) > 2 else "")
+        rec = get_note(key) or {}
+        new_tag = "" if rec.get("tag") == tag else tag
+        set_note(key, name, rec.get("note", ""), new_tag)
+        rec = get_note(key) or {}
+        await event.answer("Метка: " + (note_tag_label(new_tag) if new_tag else "снята"))
+        body = f"📝 Заметка по чату <i>{esc(name or chat_id)}</i>\n"
+        body += f"Метка: <b>{esc(note_tag_label(rec['tag']))}</b>\n" if rec.get("tag") else "Метка: нет\n"
+        body += f"Текст: {esc(rec['note'])}" if rec.get("note") else "Текст: —"
+        try:
+            await safe_edit(event, body, buttons=_note_buttons(chat_id))
+        except Exception:
+            await event.respond(body, buttons=_note_buttons(chat_id), parse_mode="html")
+        return
+    # ntc: — удалить
+    set_note(key, name, "", "")
+    await event.answer("🗑 Заметка удалена")
+    try:
+        await safe_edit(event, f"🗑 Заметка по чату <i>{esc(name or chat_id)}</i> удалена.", buttons=[])
+    except Exception:
+        pass
+
+
+async def on_refund_button(event):
+    """Кнопки возврата: rfm:<заказ> — показать подтверждение, rfy:<заказ> — оформить возврат."""
+    data = event.data or b""
+    if not data.startswith((b"rfm:", b"rfy:")):
+        return
+    if not is_allowed(event.sender_id):
+        await event.answer("⛔ Нет доступа", alert=True)
+        return
+    if _is_duplicate_cb(event.id, event.message_id, data):
+        await event.answer()
+        return
+    oid = data.split(b":", 1)[1].decode(errors="ignore").strip()
+    if not oid:
+        await event.answer()
+        return
+    if data.startswith(b"rfm:"):
+        await event.answer()
+        with _orders_acc_lock:
+            rec = dict(orders_acc_cache.get(oid) or {})
+        buyer = rec.get("buyer") or "?"
+        price = rec.get("price")
+        title = rec.get("title") or ""
+        lines = [f"💸 <b>Возврат по заказу #{esc(oid)}</b>"]
+        if title:
+            lines.append(f"📦 {esc(str(title)[:120])}")
+        lines.append(f"👤 Покупатель: <b>{esc(str(buyer))}</b>")
+        if price:
+            lines.append(f"💰 Сумма: <b>{esc(str(price))}</b>")
+        lines.append("\n⚠️ Возврат нельзя отменить. Убедись, что спор действительно требует возврата.")
+        await event.respond("\n".join(lines), buttons=[
+            [Button.inline("✅ Да, вернуть деньги", f"rfy:{oid}".encode())],
+            [Button.inline("❌ Отмена", b"qrc")],
+        ], parse_mode="html")
+        return
+    await event.answer("Оформляю возврат…")
+    try:
+        await asyncio.to_thread(acc.refund, oid)
+    except Exception as e:
+        log.exception("Возврат по заказу %s не выполнен", oid)
+        try:
+            await event.edit(
+                f"⚠️ Не удалось оформить возврат по заказу #{esc(oid)}: {esc(_describe_funpay_error(str(e)))}\n"
+                "Возврат можно оформить на FunPay: https://funpay.com/orders/",
+                buttons=[[Button.inline("🔁 Повторить", f"rfy:{oid}".encode())], [Button.inline("❌ Отмена", b"qrc")]],
+            )
+        except Exception:
+            pass
+        return
+    with _orders_acc_lock:
+        if oid in orders_acc_cache and isinstance(orders_acc_cache[oid], dict):
+            orders_acc_cache[oid]["status_name"] = "REFUNDED"
+    _invalidate_stats_cache(keep_raw=True)
+    _invalidate_find_cache(lots=False, sells=True)
+    await _blru_record_order_sync(oid)
+    log.info("💸 Возврат оформлен по заказу %s (кнопка в Telegram)", oid)
+    try:
+        await event.edit(f"✅ Возврат по заказу #{esc(oid)} оформлен.", buttons=[])
+    except Exception:
+        pass
+
+
 def _is_duplicate_cb(query_id, msg_id, data: bytes) -> bool:
     key = str(query_id) if query_id else f"{msg_id}:{data!r}"
     now = time.monotonic()
@@ -5838,6 +6744,8 @@ async def on_reply_button(event):
 
         if data == b"qrc":
             await event.answer()
+            pending_note.pop("chat_id", None)  # отмена и ввода заметки (у неё та же кнопка)
+            pending_note.pop("order_id", None)
             try:
                 await event.edit("❌ Отменено.")
             except Exception:
@@ -6053,6 +6961,9 @@ def create_client(proxy: tuple | None) -> TelegramClient:
     client.add_event_handler(on_reply_button, events.CallbackQuery)
     client.add_event_handler(on_lot_button, events.CallbackQuery)
     client.add_event_handler(on_ban_button, events.CallbackQuery)
+    client.add_event_handler(on_note_button, events.CallbackQuery)
+    client.add_event_handler(on_refund_button, events.CallbackQuery)
+    client.add_event_handler(on_disputes_callback, events.CallbackQuery)
     return client
 
 
@@ -6146,6 +7057,233 @@ async def on_ban_button(event):
         else:
             await event.answer("Уже не забанен")
     return
+
+
+def _collect_disputes_and_notes_sync(target_query: str = "") -> dict:
+    """Сканирует открытые заметки/метки по чатам/заказам и последние чаты FunPay на нерешённые споры."""
+    q = (target_query or "").strip()
+    q_low = q.lower().lstrip("#")
+    open_items: list[dict] = []
+    seen_cids: set[int] = set()
+
+    try:
+        chats = acc.request_chats() or []
+    except Exception:
+        chats = []
+    by_cid = {}
+    for c in chats[:30]:
+        cid = int(getattr(c, "id", 0) or 0)
+        if not cid or is_banned(cid) or is_ignored_bot_user(getattr(c, "name", "") or ""):
+            continue
+        remember_chat(cid, getattr(c, "name", "") or "")
+        by_cid[cid] = getattr(c, "name", "") or f"Чат {cid}"
+
+    # Сначала проверяем открытые заметки/метки (#спор, #возврат, #видео, #жду, #проверить)
+    with _notes_lock:
+        notes_snap = list(chat_notes.items())
+    for key, rec in notes_snap:
+        tag = normalize_note_tag(rec.get("tag"))
+        note_txt = str(rec.get("note") or "")
+        if tag not in OPEN_NOTE_TAGS and not q_low:
+            continue
+        if key.startswith("chat:"):
+            cid = int(key[5:])
+            cname = chat_names.get(cid) or rec.get("name") or f"Чат {cid}"
+            if q_low and q_low not in cname.lower() and q_low != str(cid) and q_low not in note_txt.lower():
+                continue
+            by_cid.setdefault(cid, cname)
+        elif key.startswith("order:"):
+            oid = key[6:]
+            with _orders_acc_lock:
+                orec = dict(orders_acc_cache.get(oid) or {})
+            buyer = str(orec.get("buyer") or rec.get("name") or "")
+            if q_low and q_low not in oid.lower() and q_low not in buyer.lower() and q_low not in note_txt.lower():
+                continue
+            cid = _find_chat_id_by_name(buyer) if buyer else None
+            if cid:
+                by_cid.setdefault(cid, buyer)
+            open_items.append({
+                "kind": "order_note",
+                "order_id": oid,
+                "chat_id": cid or 0,
+                "name": buyer or f"Заказ #{oid}",
+                "tag": tag,
+                "note": note_txt,
+                "last_buyer": "",
+                "last_mine": "",
+                "online_str": "",
+                "priority": 1 if tag in ("dispute", "refund", "check") else 2,
+            })
+
+    # Добираем или углублённо анализируем чаты
+    candidates = list(by_cid.items())
+    if q_low:
+        candidates = [(cid, nm) for cid, nm in candidates if q_low in nm.lower() or q_low == str(cid)]
+        if not candidates and q_low.upper() in orders_acc_cache:
+            buyer = str((orders_acc_cache.get(q_low.upper()) or {}).get("buyer") or "")
+            cid = _find_chat_id_by_name(buyer)
+            if cid:
+                candidates = [(cid, buyer)]
+    else:
+        candidates = candidates[:25]
+
+    for cid, cname in candidates:
+        if cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+        nrec = get_note(f"chat:{cid}") or {}
+        tag = normalize_note_tag(nrec.get("tag"))
+        if tag == "done" and not q_low:
+            continue
+        note_txt = str(nrec.get("note") or "")
+        try:
+            if hasattr(acc, "get_chat_history_full"):
+                msgs = acc.get_chat_history_full(cid, cname)
+            else:
+                msgs = (acc.get_chats_histories({cid: cname}) or {}).get(cid) or []
+        except Exception:
+            msgs = []
+        seq = [
+            m for m in (msgs or [])
+            if getattr(m, "type", enums.MessageTypes.NON_SYSTEM) is enums.MessageTypes.NON_SYSTEM
+            and ((getattr(m, "text", None) or "").strip() or getattr(m, "image_link", None))
+        ]
+        tail = seq[-15:]
+        my_id = getattr(acc, "id", None)
+        theirs = [m for m in tail if getattr(m, "author_id", None) != my_id]
+        mine = [m for m in tail if getattr(m, "author_id", None) == my_id]
+        last_b = theirs[-1] if theirs else None
+        last_m = mine[-1] if mine else None
+        b_txt = ("[скриншот] " + str(getattr(last_b, "text", "") or "")).strip() if (last_b and getattr(last_b, "image_link", None)) else str(getattr(last_b, "text", "") or "")
+        m_txt = str(getattr(last_m, "text", "") or "")
+        is_comp = bool(last_b is not None and (getattr(last_b, "image_link", None) or (_is_buyer_complaint(b_txt.lower()) and not re.search(r"^(?:спс|спасибо|ок|хорошо|понял|вс[её]\s+норм)", b_txt.strip(), re.I))))
+        buyer_last_overall = bool(tail and last_b is not None and tail[-1] is last_b)
+        has_open_note = tag in OPEN_NOTE_TAGS or bool(note_txt and tag != "done")
+        if not q_low and not has_open_note and not is_comp and not (time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE):
+            continue
+        # Не показываем давний решённый спор без открытой метки, если последним отвечали давно и покупатель не ждёт
+        if not q_low and not has_open_note and not buyer_last_overall and not (time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE):
+            continue
+        online_str = ""
+        buyer_uid = getattr(last_b, "author_id", None) if last_b else None
+        if buyer_uid:
+            onl, st_txt = fetch_user_online(buyer_uid)
+            online_str = "🟢 онлайн" if onl else (f"⚪ {st_txt}" if st_txt else "")
+        oids = _chat_order_ids(cid)
+        prio = 0 if (is_comp and buyer_last_overall) else (1 if (has_open_note or time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE) else 2)
+        open_items.append({
+            "kind": "buyer_waiting" if (is_comp and buyer_last_overall) else ("open_note" if has_open_note else "dispute"),
+            "chat_id": cid,
+            "order_id": oids[-1] if oids else "",
+            "name": cname,
+            "tag": tag,
+            "note": note_txt,
+            "last_buyer": short(b_txt, 180),
+            "last_mine": short(m_txt, 140),
+            "online_str": online_str,
+            "priority": prio,
+        })
+
+    open_items.sort(key=lambda x: (x["priority"], x["name"].lower()))
+    return {"items": open_items, "scanned": len(by_cid)}
+
+
+async def _run_disputes_check(event, query: str = "", via_callback: bool = False):
+    """Анализирует открытые метки и последние чаты на нерешённые споры и предлагает действия."""
+    note_msg = await (event.respond("🔎 Проверяю метки и анализирую последние чаты…") if via_callback else event.reply("🔎 Проверяю метки и анализирую последние чаты…"))
+    try:
+        res = await asyncio.to_thread(_collect_disputes_and_notes_sync, query)
+    except Exception as e:
+        log.exception("Ошибка проверки споров")
+        await note_msg.edit(f"⚠️ Не удалось проверить чаты: {esc(e)}")
+        return
+
+    items = res.get("items") or []
+    scanned = res.get("scanned", 0)
+    if not items:
+        wb_an = _webapp_btn("📱 Открыть Mini App") if callable(globals().get("_webapp_btn")) else None
+        await note_msg.edit(
+            f"✅ <b>Нерешённых споров и открытых меток не найдено</b> (проверено чатов: {scanned}).",
+            buttons=[[wb_an]] if wb_an else None,
+            parse_mode="html",
+        )
+        return
+
+    lines = [f"🔎 <b>Найдено проблемных/открытых: {len(items)}</b> (проверено чатов: {scanned})\n"]
+    btns: list[list] = []
+    for i, it in enumerate(items[:10], 1):
+        tag_s = note_tag_label(it["tag"]) if it.get("tag") else ("🔴 Ждёт ответа" if it["kind"] == "buyer_waiting" else "⚠️ Спор")
+        hdr = f"<b>{i}. {esc(it['name'])}</b> · {esc(tag_s)}"
+        if it.get("order_id"):
+            hdr += f" · <code>#{esc(it['order_id'])}</code>"
+        if it.get("online_str"):
+            hdr += f" · {esc(it['online_str'])}"
+        sub = []
+        if it.get("note"):
+            sub.append(f"📝 {esc(short(it['note'], 120))}")
+        if it.get("last_buyer"):
+            sub.append(f"💬 Покупатель: <i>{esc(it['last_buyer'])}</i>")
+        if it.get("last_mine"):
+            sub.append(f"↩️ Ты/ИИ: <i>{esc(it['last_mine'])}</i>")
+        lines.append(hdr + ("\n" + "\n".join(sub) if sub else ""))
+
+        cid = int(it.get("chat_id") or 0)
+        oid = str(it.get("order_id") or "")
+        row: list = []
+        if cid:
+            row.append(Button.inline(f"✉️ {it['name'][:14]}", f"reply:{cid}".encode()))
+            if LLM_ENABLED:
+                row.append(Button.inline("🤖 ИИ", f"check:ai:{cid}".encode()))
+            wb = _webapp_btn("📱 Чат", f"tab=chat&chat_id={cid}") if callable(globals().get("_webapp_btn")) else None
+            if wb:
+                row.append(wb)
+            row.append(Button.inline("✅", f"check:done:chat:{cid}".encode()))
+        elif oid:
+            wb_o = _webapp_btn(f"📱 #{oid}", f"tab=order&order_id={oid}") if callable(globals().get("_webapp_btn")) else None
+            if wb_o:
+                row.append(wb_o)
+            row.append(Button.inline("💸 Возврат", f"rfm:{oid}".encode()))
+            row.append(Button.inline("✅", f"check:done:order:{oid}".encode()))
+        if row and len(btns) < 12:
+            btns.append(row)
+
+    await note_msg.edit("\n\n".join(lines)[:4000], buttons=btns or None, parse_mode="html")
+
+
+async def on_disputes_callback(event):
+    """Кнопки анализа споров/заметок: check:disputes, check:ai:<cid>, check:done:<key>."""
+    data = event.data or b""
+    if not data.startswith(b"check:"):
+        return
+    if not is_allowed(event.sender_id):
+        await event.answer("⛔ Нет доступа", alert=True)
+        return
+    if _is_duplicate_cb(event.id, event.message_id, data):
+        await event.answer()
+        return
+    parts = data.decode(errors="ignore").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "disputes":
+        await event.answer("Анализирую чаты…")
+        await _run_disputes_check(event, via_callback=True)
+        return
+    if action == "ai" and len(parts) > 2 and parts[2].isdigit():
+        cid = int(parts[2])
+        if not LLM_ENABLED:
+            await event.answer("AI выключен (/ai on)", alert=True)
+            return
+        await event.answer("Запускаю AI по контексту чата и заметок…")
+        _ai_manual_pause_until.pop(cid, None)
+        _ai_muted_until.pop(cid, None)
+        _ai_mute_meta.pop(cid, None)
+        asyncio.create_task(ai_reply_task(cid))
+        return
+    if action == "done" and len(parts) >= 4:
+        key = f"{parts[2]}:{parts[3]}"
+        rec = get_note(key) or {}
+        set_note(key, rec.get("name", ""), rec.get("note", ""), "done")
+        await event.answer("✅ Отмечено как решённое")
+        return
 
 
 def _tgws_local_proxy() -> tuple[str, int, str] | None:
@@ -6370,8 +7508,8 @@ AI_SYSTEM_PROMPT = (
 )
 
 AI_ESCALATION_PAUSE = 1800  # окно подавления повторного «🆘 AI позвал тебя» в Telegram (30 мин)
-AI_MANUAL_PAUSE = float(os.getenv("AI_MANUAL_PAUSE", "1800"))  # пауза AI после ручного ответа продавца (30 мин)
-AI_MANUAL_HANDOFF_HOURS = float(os.getenv("AI_MANUAL_HANDOFF_HOURS", "6"))  # сколько часов в ветке после живого ответа продавца AI не влезает сам
+AI_MANUAL_PAUSE = float(os.getenv("AI_MANUAL_PAUSE", "300"))  # пауза AI после ручного ответа продавца (5 мин)
+AI_MANUAL_HANDOFF_HOURS = float(os.getenv("AI_MANUAL_HANDOFF_HOURS", "0"))  # 0 = AI отвечает, как только покупатель напишет после ручного ответа
 AI_SPAM_WINDOW = 120        # окно учёта частых сообщений (2 мин)
 AI_SPAM_MAX_MSGS = 9        # >= 9 сообщений за 2 мин = спам/флуд (короткие реплики не режем)
 AI_SPAM_MUTE = 1800         # пауза при спаме/оффтопе (30 мин)
@@ -6384,12 +7522,14 @@ _ai_last_reply: dict[int, float] = {}          # chat_id -> ts последне�
 _ai_escalated: dict[int, float] = {}           # chat_id -> ts эскалации продавцу
 _ai_video_state: dict[int, str] = {}           # chat_id -> 'asked_video' | 'waiting_upload' | 'buyer_no_rec' | 'buyer_sent_media'
 _ai_manual_pause_until: dict[int, float] = {}  # chat_id -> пауза AI до ts после ручного ответа
+_ai_loop_ref: asyncio.AbstractEventLoop | None = None  # цикл, где живут отложенные AI-задачи (для ручного ответа из потока)
 _recent_purchase_chat_ts: dict[int, float] = {}  # chat_id -> ts события оплаты (для распознавания автовыдачи FunPay)
 _ai_nonai_bot_sent: dict[int, list[tuple[float, str]]] = {}  # chat_id -> авто-сообщения бота (не от человека)
 _ai_last_sent: dict[int, str] = {}             # chat_id -> нормализованный последний ответ AI
 _ai_msg_times: dict[int, list[float]] = {}     # chat_id -> timestamps сообщений покупателя
 _ai_reply_times: dict[int, list[float]] = {}   # chat_id -> timestamps ответов AI за час
 _ai_muted_until: dict[int, float] = {}         # chat_id -> молчим до ts
+_ai_mute_meta: dict[int, tuple[float, str]] = {}  # chat_id -> (ts, 'spam'|'loop'|'offtopic'|'stop_ai')
 _ai_mute_notified: dict[int, float] = {}       # защита от повтора уведомления о муте
 _ai_offtopic_streak: dict[int, int] = {}       # подряд отказов по оффтопу
 _ai_last_buyer_norm: dict[int, str] = {}       # прошлый текст покупателя
@@ -6686,10 +7826,12 @@ def _classify_own_msg(text: str, bot_char: str = "⁤") -> str:
         return "ai"
     if (
         "данные от твоего аккаунта" in low
+        or ("👤" in clean and "🔑" in clean)
         or "незабудь подтвердить" in low
         or "не забудь подтвердить и оставить отзыв" in low
         or "огромное спасибо за отзыв" in low
         or "запись экрана от момента покупки (не обрезана" in low
+        or _is_after_payment_auto_msg(low)
         or ("поддержка 24/7" in low and ("инструкция:" in low or "новая авторизация" in low or "старую регистрацию" in low))
     ):
         return "auto"
@@ -6746,6 +7888,17 @@ def _check_manual_seller_handoff(
                 msgs_since_seller += 1
     if not manual_after_order:
         return False, False, None
+    # Если покупатель уже ответил после ручной реплики продавца — AI снова можно.
+    last_non_sys = next(
+        (
+            m for m in reversed(msgs)
+            if getattr(m, "type", enums.MessageTypes.NON_SYSTEM) is enums.MessageTypes.NON_SYSTEM
+            and ((getattr(m, "text", None) or "").strip() or getattr(m, "image_link", None))
+        ),
+        None,
+    )
+    if last_non_sys is not None and getattr(last_non_sys, "author_id", None) != acc_id:
+        return False, True, last_seller_ts
     if last_seller_ts is not None:
         should_skip = cutoff_sec > 0 and ((now_val - last_seller_ts) < cutoff_sec)
         return should_skip, True, last_seller_ts
@@ -7271,6 +8424,18 @@ async def ai_reply_task(chat_id: int):
         if not LLM_ENABLED:
             log.info("AI: чат %s пропущен — AI выключен", chat_id)
             return
+        # Если продавец только что ответил вручную — не теряем сообщение
+        # покупателя: дожидаемся конца паузы и отвечаем после неё.
+        while LLM_ENABLED:
+            pause_left = _ai_manual_pause_until.get(chat_id, 0) - time.time()
+            if pause_left <= 0:
+                _ai_manual_pause_until.pop(chat_id, None)
+                break
+            log.info("AI: чат %s ждёт конца ручной паузы (ещё %.0f с)", chat_id, pause_left)
+            await asyncio.sleep(min(pause_left, 60))
+        if not LLM_ENABLED:
+            log.info("AI: чат %s пропущен — AI выключен", chat_id)
+            return
         if _ai_lock is None:
             _ai_lock = asyncio.Lock()
         _ai_in_flight.add(chat_id)
@@ -7343,20 +8508,23 @@ async def ai_reply_task(chat_id: int):
                 await asyncio.to_thread(send_funpay_message, chat_id, warn_reply, True)
                 _ai_last_reply[chat_id] = now_chk
                 _ai_muted_until[chat_id] = now_chk + AI_TURNS_WINDOW
+                _ai_mute_meta[chat_id] = (now_chk, "loop")
                 _ai_escalated[chat_id] = now_chk
                 stop_why = "покупатель повторяет одно и то же по кругу" if looping_buyer else f"аварийный лимит {AI_MAX_TURNS} ответов за час"
                 log.info("AI: передача чата %s продавцу (%s)", chat_id, stop_why)
+                wb_chat = _webapp_btn("📱 В Mini App", f"tab=chat&chat_id={chat_id}") if callable(globals().get("_webapp_btn")) else None
                 warn_btns = [[
                     Button.inline("✉️ Ответить", f"reply:{chat_id}".encode()),
-                    Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
+                    wb_chat or Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
                 ], [
+                    Button.inline("📝 Заметка", f"note:{chat_id}".encode()),
                     Button.inline("🚫 Забанить", f"ban:{chat_id}".encode()),
                 ]]
                 await notify(
                     f"⏳ <b>AI сам остановил диалог</b> ({esc(stop_why)}, {len(recent_turns) + 1} отв. за час)\n"
                     f"👤 Покупатель: <b>{esc(chat_names.get(chat_id, chat_id))}</b>\n"
                     + (f"💬 Последнее: <i>{esc(short(buyer_last_txt, 300))}</i>\n\n" if buyer_last_txt else "\n")
-                    + "AI передал чат тебе и отключился на 1 ч (пока ты не ответишь).",
+                    + "AI передал чат тебе (вернётся к нормальному диалогу сам через пару минут, если спам прекратится, или после твоего ответа).",
                     warn_btns,
                 )
                 return
@@ -7440,6 +8608,18 @@ async def ai_reply_task(chat_id: int):
                         + "\n- ".join(seller_notes)
                         + "]"
                     )
+                # Заметки и метки, которые продавец оставил по чату/заказу в боте
+                note_lines = await asyncio.to_thread(_note_context_lines, chat_id)
+                note_rules: list[str] = []
+                for key in (f"chat:{chat_id}", *[f"order:{o}" for o in _chat_order_ids(chat_id)]):
+                    nrec = get_note(key)
+                    if nrec and nrec.get("tag") and _NOTE_TAG_RULES[nrec["tag"]] not in note_rules:
+                        note_rules.append(_NOTE_TAG_RULES[nrec["tag"]])
+                if note_lines or note_rules:
+                    sys_prompt += (
+                        "\n[ЗАМЕТКИ ПРОДАВЦА ПО ЭТОМУ ЧАТУ (продавец написал их специально для тебя — "
+                        "опирайся на них и не противоречь):\n- " + "\n- ".join([*note_lines, *note_rules]) + "]"
+                    )
                 if not has_order_ctx:
                     sys_prompt += (
                         "\n[СТАТУС ОПЛАТЫ: В истории этого чата НЕТ оплаченного заказа. "
@@ -7512,7 +8692,8 @@ async def ai_reply_task(chat_id: int):
             _ai_reply_times.setdefault(chat_id, []).append(now_ts)
             if rule_reason == "отключение AI по просьбе покупателя" or llm_wants_stop:
                 _ai_muted_until[chat_id] = now_ts + AI_TURNS_WINDOW
-                log.info("AI: чат %s поставлен на паузу 1 ч (%s)", chat_id, rule_reason or "решение LLM [STOP_AI]")
+                _ai_mute_meta[chat_id] = (now_ts, "stop_ai" if rule_reason == "отключение AI по просьбе покупателя" else "loop")
+                log.info("AI: чат %s поставлен на паузу (%s)", chat_id, rule_reason or "решение LLM [STOP_AI]")
             if rule_reason in (
                 "покупатель прислал видео/скриншот",
                 "покупатель прислал скриншот (подсказка + вызов продавца)",
@@ -7533,9 +8714,11 @@ async def ai_reply_task(chat_id: int):
                 _ai_offtopic_streak[chat_id] = _ai_offtopic_streak.get(chat_id, 0) + 1
                 if _ai_offtopic_streak[chat_id] >= AI_OFFTOPIC_LIMIT:
                     _ai_muted_until[chat_id] = now_ts + AI_SPAM_MUTE
+                    _ai_mute_meta[chat_id] = (now_ts, "offtopic")
                     log.info("AI: %s отказа по оффтопу подряд в чате %s — пауза 30 мин", AI_OFFTOPIC_LIMIT, chat_id)
             else:
                 _ai_offtopic_streak[chat_id] = 0
+            wb_chat = _webapp_btn("📱 В Mini App", f"tab=chat&chat_id={chat_id}") if callable(globals().get("_webapp_btn")) else None
             if escalated or escalated_active:
                 is_media = (rule_reason == "покупатель прислал видео/скриншот")
                 if not escalated_active or is_media:
@@ -7549,7 +8732,10 @@ async def ai_reply_task(chat_id: int):
                     log.info("AI позвал продавца в чат %s (%s): %.80s", chat_id, rule_reason or "LLM", reply)
                     esc_buttons = [[
                         Button.inline("✉️ Ответить", f"reply:{chat_id}".encode()),
-                        Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
+                        wb_chat or Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
+                    ], [
+                        Button.inline("📝 Заметка", f"note:{chat_id}".encode()),
+                        Button.url("🔗 FunPay", chat_url(chat_id)),
                     ]]
                     await notify(
                         f"{title}\n"
@@ -7561,12 +8747,18 @@ async def ai_reply_task(chat_id: int):
                     )
                 else:
                     log.info("AI доответил в чат %s (продавец уже позван): %.80s", chat_id, reply)
-                    await notify(f"🤖 <b>AI доответил</b> в чат <i>{esc(chat_names.get(chat_id, chat_id))}</i>:\n"
-                                 f"{esc(short(reply, 300))}")
+                    await notify(
+                        f"🤖 <b>AI доответил</b> в чат <i>{esc(chat_names.get(chat_id, chat_id))}</i>:\n"
+                        f"{esc(short(reply, 300))}",
+                        buttons=[[wb_chat]] if wb_chat else None,
+                    )
             else:
                 log.info("AI ответил в чат %s: %.80s", chat_id, reply)
-                await notify(f"🤖 <b>AI ответил</b> в чат <i>{esc(chat_names.get(chat_id, chat_id))}</i>:\n"
-                             f"{esc(short(reply, 300))}")
+                await notify(
+                    f"🤖 <b>AI ответил</b> в чат <i>{esc(chat_names.get(chat_id, chat_id))}</i>:\n"
+                    f"{esc(short(reply, 300))}",
+                    buttons=[[wb_chat]] if wb_chat else None,
+                )
     except Exception:
         log.exception("Ошибка AI-ответа в чат %s", chat_id)
     finally:
@@ -7579,22 +8771,25 @@ async def _notify_spam_mute(chat_id: int, reason: str):
     if now - _ai_mute_notified.get(chat_id, 0) < AI_SPAM_MUTE:
         return
     _ai_mute_notified[chat_id] = now
+    wb_chat = _webapp_btn("📱 В Mini App", f"tab=chat&chat_id={chat_id}") if callable(globals().get("_webapp_btn")) else None
     btns = [[
         Button.inline("✉️ Ответить", f"reply:{chat_id}".encode()),
-        Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
+        wb_chat or Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
     ], [
+        Button.inline("📝 Заметка", f"note:{chat_id}".encode()),
         Button.inline("🚫 Забанить", f"ban:{chat_id}".encode()),
     ]]
     await notify(
         f"🛡 <b>AI: антиспам в чате {esc(chat_names.get(chat_id, chat_id))}</b>\n"
         f"Причина: {esc(reason)}\n"
-        f"Нейросеть отключена для этого чата на 30 мин (до твоего ответа).",
+        f"Нейросеть поставлена на паузу; если покупатель начнёт писать спокойно через 2–3 мин, AI сам вернётся к диалогу.",
         btns,
     )
 
 
 def _ai_schedule(chat_id: int, msg_text: str = "", author: str = "", raw_html: str = "", has_image: bool = False):
     """Планирует AI-ответ на сообщение покупателя (с антиспамом, дебаунсом и кулдауном)."""
+    global _ai_loop_ref
     if not LLM_ENABLED:
         return
     if _chat_last_role.get(chat_id) == "buyer" or _sys_msg_role(msg_text) == "buyer":
@@ -7606,14 +8801,39 @@ def _ai_schedule(chat_id: int, msg_text: str = "", author: str = "", raw_html: s
     now = time.time()
     manual_until = _ai_manual_pause_until.get(chat_id, 0)
     if now < manual_until:
-        log.info("AI: чат %s на паузе после ручного ответа продавца (осталось %.0f с) — пропускаю",
+        # Не выбрасываем сообщение покупателя: задача ниже дождётся конца паузы
+        # и ответит, если продавец за это время не перехватил диалог.
+        log.info("AI: чат %s на паузе после ручного ответа продавца (ещё %.0f с) — отвечу после паузы",
                  chat_id, manual_until - now)
-        return
     elif chat_id in _ai_manual_pause_until:
         _ai_manual_pause_until.pop(chat_id, None)
+
+    norm_msg = _norm(msg_text)
+    times = [t for t in _ai_msg_times.get(chat_id, []) if now - t < AI_SPAM_WINDOW]
+    # Склейка дробления одной мысли подряд (< 1.5 с) не должна засчитываться как спам-атака
+    if not times or (now - times[-1] >= 1.5):
+        times.append(now)
+    _ai_msg_times[chat_id] = times
+
     if now < _ai_muted_until.get(chat_id, 0):
-        log.info("AI: чат %s на тихой паузе (спам/лимит) — пропускаю", chat_id)
-        return
+        muted_at, mute_kind = _ai_mute_meta.get(chat_id, (0.0, ""))
+        recent_1m = [t for t in times if now - t < 60]
+        calm_recovery = (
+            mute_kind in ("spam", "loop")
+            and muted_at > 0
+            and (now - muted_at >= 150.0)
+            and len(recent_1m) <= 3
+            and bool(norm_msg)
+            and norm_msg != _ai_last_buyer_norm.get(chat_id)
+        )
+        if calm_recovery:
+            _ai_muted_until.pop(chat_id, None)
+            _ai_mute_meta.pop(chat_id, None)
+            _ai_repeat_count[chat_id] = 1
+            log.info("AI: чат %s вышел из спам-паузы — покупатель снова пишет нормально", chat_id)
+        else:
+            log.info("AI: чат %s на тихой паузе (спам/лимит) — пропускаю", chat_id)
+            return
     low_msg = (msg_text or "").strip().lower()
     has_img_hint = (
         bool(has_image)
@@ -7626,11 +8846,6 @@ def _ai_schedule(chat_id: int, msg_text: str = "", author: str = "", raw_html: s
         else None
     )
 
-    times = [t for t in _ai_msg_times.get(chat_id, []) if now - t < AI_SPAM_WINDOW]
-    times.append(now)
-    _ai_msg_times[chat_id] = times
-
-    norm_msg = _norm(msg_text)
     if norm_msg:
         _ai_recent_buyer_msgs.setdefault(chat_id, []).append(norm_msg)
         if len(_ai_recent_buyer_msgs[chat_id]) > 8:
@@ -7648,8 +8863,9 @@ def _ai_schedule(chat_id: int, msg_text: str = "", author: str = "", raw_html: s
         if old is not None and not old.done():
             old.cancel()
         _ai_muted_until[chat_id] = now + AI_SPAM_MUTE
+        _ai_mute_meta[chat_id] = (now, "spam")
         reason = f"флуд ({len(times)} сообщ. за 2 мин)" if is_burst else "повторяет одно и то же сообщение подряд"
-        log.warning("AI антиспам: чат %s (%s) — мут на 30 мин", chat_id, reason)
+        log.warning("AI антиспам: чат %s (%s) — мут", chat_id, reason)
         asyncio.create_task(_notify_spam_mute(chat_id, reason))
         return
 
@@ -7667,6 +8883,7 @@ def _ai_schedule(chat_id: int, msg_text: str = "", author: str = "", raw_html: s
             return
         old.cancel()  # покупатель дописывает во время паузы дебаунса — сдвигаем таймер
     log.info("AI: запланирован ответ в чат %s (через %.0f с)", chat_id, LLM_REPLY_DELAY)
+    _ai_loop_ref = asyncio.get_running_loop()
     _ai_pending[chat_id] = asyncio.create_task(ai_reply_task(chat_id))
 
 
@@ -7742,16 +8959,30 @@ async def handle_event(event):
 
         if mtype is enums.MessageTypes.NON_SYSTEM:
             remember_chat(m.chat_id, chat_name(m))
-            buttons = _build_chat_buttons(m.chat_id, "", include_ban=True)
+            buttons = _build_chat_buttons(m.chat_id, m.text or "", include_ban=True)
+            sender_disp = _sender_display_name(m)
+            is_fp_sys = sender_disp.startswith("FunPay")
+            title_hdr = "⚠️ <b>Уведомление FunPay</b>" if is_fp_sys else "💬 <b>Новое сообщение на FunPay</b>"
             header = (
-                "💬 <b>Новое сообщение на FunPay</b>\n"
-                f"👤 От: <b>{esc(author_name(m))}</b>\n"
+                f"{title_hdr}\n"
+                f"👤 От: <b>{esc(sender_disp)}</b>\n"
                 f"📄 Чат: <i>{esc(chat_name(m))}</i>"
             )
             image_url = getattr(m, "image_link", None)
             body = "" if (not m.text or m.text in ("Изображение", "🖼 Изображение")) else esc(short(m.text))
             text = header + (f"\n\n{body}" if body else "")
-            if image_url:
+            note_ln = note_line(f"chat:{m.chat_id}")
+            if note_ln:
+                text += f"\n\n{note_ln}"
+            # Обходчик мог уведомить об этом же сообщении раньше Runner — повтор текстом не шлём
+            # (скриншот шлём всегда: обходчик присылает его без картинки)
+            sv = _sweep_notified.pop(m.chat_id, None)
+            already_by_sweep = bool(
+                not image_url and sv and time.time() - sv[1] < 90 and sv[0] and _same_msg(sv[0], _norm(m.text or ""))
+            )
+            if already_by_sweep:
+                log.info("Уведомление уже прислал обходчик — повтор пропущен (чат %s)", m.chat_id)
+            elif image_url:
                 await notify_photo(fit_text(text, 1000), image_url, buttons)
                 _ai_schedule(
                     m.chat_id,
@@ -7770,6 +9001,13 @@ async def handle_event(event):
                         author_name(m) + (f" [{getattr(m, 'badge', '')}]" if getattr(m, "badge", None) else ""),
                         getattr(m, "html", None) or getattr(m, "raw_html", "") or "",
                     )
+            if already_by_sweep and m.text and len(m.text.strip()) >= 1:
+                _ai_schedule(
+                    m.chat_id,
+                    m.text,
+                    author_name(m) + (f" [{getattr(m, 'badge', '')}]" if getattr(m, "badge", None) else ""),
+                    getattr(m, "html", None) or getattr(m, "raw_html", "") or "",
+                )
             return
 
         # Системное сообщение (покупка/подтверждение/отзыв и т.п.)
@@ -7821,6 +9059,7 @@ async def handle_event(event):
         _schedule_stats_refresh(4.0)
         _invalidate_find_cache(lots=True, sells=True)
         asyncio.create_task(_bg_cache_order(str(o.id), o))
+        _schedule_after_payment_hint(o)
         await _notify_new_order_event(o)
         return
 
@@ -7848,13 +9087,16 @@ async def handle_event(event):
         # дублирующее «Статус заказа изменился: CLOSED» пользователю не отправляем.
         if str(status).upper() == "CLOSED":
             return
+        oid_s = str(getattr(o, "id", "") or "")
+        buyer_s = str(getattr(o, "buyer_username", "?") or "?")
         text = (
             "🔄 <b>Статус заказа изменился</b>\n"
             f"📦 {esc(getattr(o, 'description', '?'))}\n"
-            f"👤 Покупатель: <b>{esc(getattr(o, 'buyer_username', '?'))}</b>\n"
+            f"👤 Покупатель: <b>{esc(buyer_s)}</b>\n"
             f"📌 Новый статус: {esc(status)}"
         )
-        await notify(text)
+        btns = _build_order_buttons(oid_s, _find_chat_id_by_name(buyer_s), refund=False) if (oid_s or buyer_s != "?") else None
+        await notify(text, buttons=btns or None)
         return
 
 
@@ -8010,6 +9252,7 @@ async def main():
 
     await asyncio.to_thread(_load_reminders)
     await asyncio.to_thread(_load_bans)
+    _load_notes()
     await asyncio.to_thread(_load_orders_acc_cache)
     if banned_users:
         log.info("Забаненных пользователей: %d", len(banned_users))
@@ -8077,6 +9320,16 @@ async def main():
                 "is_banned": is_banned,
                 "bans": banned_users,
                 "set_chat_ban": lambda cid, b, nm="": ban_user(cid, nm) if b else unban_user(cid),
+                "get_note": get_note,
+                "set_note": set_note,
+                "NOTE_TAGS": NOTE_TAGS,
+                "OPEN_NOTE_TAGS": OPEN_NOTE_TAGS,
+                "is_buyer_complaint": _is_buyer_complaint,
+                "_is_funpay_moderation_or_arb": _is_funpay_moderation_or_arb,
+                "parse_note_tags": parse_note_tags,
+                "fetch_user_online": fetch_user_online,
+                "ignored_user_ids": set(NOTIFY_IGNORE_IDS),
+                "ai_manual_pause_default": AI_MANUAL_PAUSE,
                 "_get_balance_safe": _get_balance_safe,
                 "_known_trade_nodes": _known_trade_nodes,
                 "_raise_node_unlock": _raise_node_unlock,

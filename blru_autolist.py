@@ -64,6 +64,7 @@ DEFAULT_LOT_TEMPLATE = """🔑 ДАННЫЕ АККАУНТА / ACCOUNT DATA
 
 💬 СООБЩЕНИЕ ПОКУПАТЕЛЮ ПОСЛЕ ОПЛАТЫ:
 🎉 Спасибо за покупку! Данные от твоего аккаунта отправлены ниже.
+💎 Валюта и опыт с аккаунта лежат в добыче — проверь их сразу после входа. Если добычи нет — напиши в чат, разберёмся.
 ✅ После успешного входа и проверки аккаунта, пожалуйста, не забудь подтвердить заказ и оставить отзыв. Приятной игры!
 
 🔵 АНГЛИЙСКАЯ ВЕРСИЯ / ENGLISH VERSION
@@ -91,6 +92,7 @@ If you chose the wrong server, changed your mind, or found a better account, the
 
 💬 MESSAGE TO BUYER AFTER PAYMENT:
 🎉 Thank you for your purchase! Your account details are sent below.
+💎 The account's currency and XP are in the Loot (Добыча) tab — check them right after logging in. If the Loot is missing, message us in the chat.
 ✅ After successfully logging in and checking the account, please don't forget to confirm the order and leave a review. Have a great game!"""
 
 DEFAULT_FUNPAY_SERVERS: dict[str, str] = {
@@ -587,6 +589,183 @@ def _extract_offer_id_from_save_response(res_json: dict[str, Any]) -> str:
     return ""
 
 
+# Подписи полей лота — как в форме FunPay (для читаемых ошибок валидации)
+_LOT_FIELD_LABELS = {
+    "fields[level]": "Уровень",
+    "fields[currency]": "Валюты на балансе (к)",
+    "fields[property]": "Стоимость имущества (к)",
+    "fields[summary][ru]": "Краткое описание (RU)",
+    "fields[summary][en]": "Short description (EN)",
+    "fields[desc][ru]": "Подробное описание (RU)",
+    "fields[desc][en]": "Detailed description (EN)",
+    "fields[payment_msg][ru]": "Сообщение покупателю (RU)",
+    "fields[payment_msg][en]": "Сообщение покупателю (EN)",
+    "price": "Цена",
+    "amount": "Наличие",
+    "secrets": "Товары",
+}
+
+# Поля, значение которых берётся из данных конкретного аккаунта: отказ по ним — проблема аккаунта,
+# а не общих настроек (шаблона лота), поэтому такой аккаунт убирается из очереди.
+_ACCOUNT_DATA_FIELDS = {"fields[level]", "fields[currency]", "fields[property]", "server_id"}
+
+
+def lot_number(value_k: Any) -> str:
+    """Строка для обязательного числового поля лота (значение в тысячах), как раньше целое.
+
+    FunPay валидирует поля через empty(), а в PHP empty("0") === true — голый ноль
+    приходит как «Заполните это поле.». Поэтому ноль уходит как "0.0" (не пустая строка),
+    остальные значения — целыми, как и до исправления."""
+    try:
+        v = float(value_k)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v < 1:
+        return "0.0"
+    return str(int(v))
+
+
+_FIELD_NAME_RE = re.compile(r"^[A-Za-z_][\w.\-]*(\[[^\]]*\])*$")
+_ERR_FIELD_KEYS = {"field", "fieldname", "field_name", "name", "input", "inputname", "input_name", "target", "key", "id"}
+_ERR_MSG_KEYS = {"msg", "message", "text", "error", "errors", "description", "value"}
+# Как FunPay может назвать поле без оболочки fields[...] — приводим к каноническому имени
+_FIELD_ALIASES = {
+    "level": "fields[level]", "fields_level": "fields[level]", "[level]": "fields[level]",
+    "currency": "fields[currency]", "fields_currency": "fields[currency]", "money": "fields[currency]",
+    "property": "fields[property]", "fields_property": "fields[property]",
+    "server": "server_id", "server": "server_id", "fields_server": "server_id",
+}
+_GENERIC_ERROR_WORDS = {"", "error", "true", "1", "yes"}
+
+
+def canon_lot_field(name: Any) -> str:
+    """Приводит имя поля из ответа FunPay к виду «fields[property]» / «fields[summary][ru]» / «server_id»."""
+    n = str(name or "").strip()
+    m = re.match(r"^fields\[([^\]\[]+)\]", n)
+    if m:
+        canon = f"fields[{m.group(1)}]"
+        return canon if canon in _ACCOUNT_DATA_FIELDS else n
+    return _FIELD_ALIASES.get(n.lower(), n)
+
+
+def _looks_like_field_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(_FIELD_NAME_RE.match(value.strip()))
+
+
+def _iter_funpay_field_errors(err: Any, _depth: int = 0):
+    """Разворачивает структуру errors из ответа offerSave в пары (поле, текст).
+
+    Формат у FunPay плавающий: словарь «поле: текст», список пар, список словарей,
+    иногда просто строка (порой с JSON внутри) — разбираем все варианты."""
+    if err is None or _depth > 6:
+        return
+    if isinstance(err, dict):
+        keys = [str(k) for k in err.keys()]
+        field_keys = [k for k in err if str(k).lower() in _ERR_FIELD_KEYS]
+        msg_keys = [k for k in err if str(k).lower() in _ERR_MSG_KEYS]
+        if field_keys and msg_keys:
+            # {"field": "fields[property]", "msg": "Заполните это поле."}
+            hint = ""
+            for k in field_keys:
+                v = err[k]
+                if _looks_like_field_name(v):
+                    hint = canon_lot_field(v)
+                    break
+            for k in msg_keys:
+                yield from _iter_funpay_field_errors({hint: err[k]} if hint else err[k], _depth + 1)
+            return
+        if keys and all(k.isdigit() for k in keys):
+            # {"0": "fields[property]", "1": "Заполните это поле."}
+            yield from _iter_funpay_field_errors([err[k] for k in sorted(err.keys(), key=lambda x: int(x))], _depth + 1)
+            return
+        for k, v in err.items():
+            lk = str(k).lower()
+            if lk in _ERR_MSG_KEYS or (lk in _ERR_FIELD_KEYS and not isinstance(v, (list, tuple, dict)) and not _looks_like_field_name(v)):
+                # {"error": "Заполните это поле."} — это текст ошибки, а не имя поля
+                yield from _iter_funpay_field_errors(v, _depth + 1)
+                continue
+            field = canon_lot_field(k)
+            if isinstance(v, dict):
+                for sub_k, sub_v in v.items():
+                    yield from _iter_funpay_field_errors({f"{field}[{sub_k}]": sub_v} if field else sub_v, _depth + 1)
+            elif isinstance(v, (list, tuple)):
+                yield from _iter_funpay_field_errors([field, *list(v)], _depth + 1)
+            else:
+                yield field, str(v or "").strip()
+        return
+    if isinstance(err, (list, tuple)):
+        if not err:
+            return
+        scalars = all(not isinstance(x, (list, tuple, dict)) for x in err)
+        if scalars:
+            if _looks_like_field_name(err[0]) and err[0].strip().lower() not in ("error", "errors") and len(err) >= 2:
+                # ["fields[property]", "Заполните это поле."]
+                yield canon_lot_field(err[0]), " ".join(str(x) for x in err[1:] if x is not None and str(x).strip()).strip()
+            else:
+                # ["Заполните это поле.", ...] — поле не указано
+                for x in err:
+                    yield "", str(x or "").strip()
+            return
+        if _looks_like_field_name(err[0]) and err[0].strip().lower() not in ("error", "errors"):
+            # ["fields[summary]", ["текст ru", "текст en"]]
+            yield from _iter_funpay_field_errors([canon_lot_field(err[0]), *list(err[1:])], _depth + 1)
+            return
+        for item in err:
+            yield from _iter_funpay_field_errors(item, _depth + 1)
+        return
+    if isinstance(err, str):
+        s = err.strip()
+        if s[:1] in ("[", "{"):
+            try:
+                yield from _iter_funpay_field_errors(json.loads(s), _depth + 1)
+                return
+            except Exception:
+                pass
+        yield "", s
+        return
+    if isinstance(err, (bool, int, float)):
+        return
+    yield "", str(err).strip()
+
+
+def funpay_save_error_fields(res_json: dict[str, Any]) -> set[str]:
+    """Канонические имена полей, на которые пожаловался FunPay в ответе offerSave."""
+    out: set[str] = set()
+    for src in (res_json.get("errors"), res_json.get("error")):
+        if isinstance(src, bool):
+            continue
+        out.update(f for f, _t in _iter_funpay_field_errors(src) if f)
+    return out
+
+
+def format_funpay_save_error(res_json: dict[str, Any]) -> str:
+    """Читаемое сообщение об отказе offerSave: «FunPay: Стоимость имущества (к) — Заполните это поле.»"""
+    if not isinstance(res_json, dict):
+        return f"FunPay: {str(res_json)[:300]}"
+    raw_msg = str(res_json.get("msg") or "").strip()
+    err_val = res_json.get("error")
+    pairs = [p for p in _iter_funpay_field_errors(res_json.get("errors")) if p[0] or p[1]]
+    if not pairs and isinstance(err_val, (dict, list, tuple, str)):
+        pairs = [p for p in _iter_funpay_field_errors(err_val) if p[0] or p[1]]
+    parts: list[str] = []
+    for field, text in pairs:
+        label = _LOT_FIELD_LABELS.get(field, field)
+        if label and text:
+            parts.append(f"{label} — {text}" if label != text else label)
+        elif text:
+            parts.append(text)
+    if not parts and raw_msg.lower() not in _GENERIC_ERROR_WORDS:
+        parts.append(raw_msg)
+    if not parts and isinstance(err_val, str) and err_val.strip().lower() not in _GENERIC_ERROR_WORDS:
+        parts.append(err_val.strip())
+    if not parts:
+        try:
+            parts.append(json.dumps(res_json, ensure_ascii=False)[:300])
+        except Exception:
+            parts.append(str(res_json)[:300])
+    return "FunPay: " + "; ".join(dict.fromkeys(p for p in parts if p))
+
+
 class BlruAutoListManager:
     """Управляет БД аккаунтов BlRu, ценами и 24/7 автовыставлением на FunPay."""
 
@@ -599,6 +778,8 @@ class BlruAutoListManager:
         self._publish_lock = threading.RLock()
         self._last_publish_ts = 0.0
         self._limit_cooldown_until = 0.0
+        # Сколько раз подряд аккаунт упал с неопознанной ошибкой FunPay (в памяти, для проверки «виноват ли аккаунт»)
+        self._funpay_error_strikes: dict[str, int] = {}
         self._data: dict[str, Any] = self._load_locked()
 
     # ---- Persistence ----
@@ -723,7 +904,9 @@ class BlruAutoListManager:
         for it in items:
             try:
                 v = int(float(str(it).strip()))
-                if 1 <= v <= 99:
+                # 0 = уровень не распознан ПК; такие аккаунты тоже бывают продаваемыми,
+                # поэтому их можно явно включить в фильтр
+                if 0 <= v <= 99:
                     out.add(v)
             except (TypeError, ValueError):
                 continue
@@ -737,7 +920,7 @@ class BlruAutoListManager:
         for k, v in raw.items():
             try:
                 lvl = int(float(str(k).strip()))
-                if not (1 <= lvl <= 99):
+                if not (0 <= lvl <= 99):
                     continue
                 if v in (None, "", 0, "0"):
                     continue
@@ -1022,10 +1205,13 @@ class BlruAutoListManager:
                         if ext_order and not cur.get("order_id"):
                             cur["order_id"] = ext_order
                         changed = True
-                    elif cur.get("status") == "error" and pwd and ext_status in ("", "ready"):
+                    elif cur.get("status") == "error" and changed and ext_status in ("", "ready"):
+                        # В очередь возвращаем только если данные аккаунта реально изменились —
+                        # иначе аккаунт, проваливший публикацию, снова займёт попытку
                         cur["status"] = "ready"
                         cur["last_error"] = ""
                         changed = True
+                        self._funpay_error_strikes.pop(cur.get("fp_key"), None)
                     cur["synced_at"] = now
                     if changed:
                         cur["updated_at"] = now
@@ -1100,6 +1286,13 @@ class BlruAutoListManager:
                 "events": list(reversed(self._data.get("events") or []))[:25],
             }
 
+    def fill_pending(self) -> tuple[int, int]:
+        """(свободных слотов, готовых под фильтр аккаунтов) — есть ли ещё что выставлять."""
+        with self._lock:
+            target = int(self._data["settings"].get("target_active_slots") or DEFAULT_TARGET_SLOTS)
+            on_sale = sum(1 for r in self._data["accounts"].values() if r.get("status") == "on_sale")
+            return max(0, target - on_sale), len(self._eligible_ready_accounts_locked())
+
     def set_account_price(self, fp_key: str, price: Any) -> dict[str, Any]:
         key = str(fp_key or "").strip().lower()
         with self._lock:
@@ -1134,9 +1327,28 @@ class BlruAutoListManager:
             rec["status"] = st
             if st == "ready":
                 rec["last_error"] = ""
+                self._funpay_error_strikes.pop(key, None)
             rec["updated_at"] = _now_str()
             self._save_locked()
             return {"fp_key": key, "status": st}
+
+    def _mark_account_error(self, key: str, message: str) -> bool:
+        """Убирает ready-аккаунт из очереди автовыставления (status=error) с понятной причиной.
+
+        Без этого провалившийся аккаунт оставался первым в FIFO и каждый цикл снова
+        занимал попытку публикации, блокируя всю очередь."""
+        with self._lock:
+            rec = self._data["accounts"].get(key)
+            if not rec or rec.get("status") != "ready":
+                return False
+            rec["status"] = "error"
+            rec["last_error"] = str(message or "")[:300]
+            rec["updated_at"] = _now_str()
+            self._push_event_locked(
+                f"⚠️ {rec.get('nickname')} [{rec.get('server')}] убран из очереди: {rec['last_error']}"
+            )
+            self._save_locked()
+            return True
 
     # ---- Order / Purchase Handling & Verified Lot Removal ----
 
@@ -1414,8 +1626,12 @@ class BlruAutoListManager:
         *,
         custom_price: Optional[int] = None,
         acc_method_retry: Optional[Callable] = None,
+        exclude: Optional[set] = None,
     ) -> dict[str, Any]:
-        """Публикует конкретный (или следующий ready) аккаунт на FunPay."""
+        """Публикует конкретный (или следующий ready) аккаунт на FunPay.
+
+        exclude — fp_key аккаунтов, которые не нужно брать автоматом (используется сверкой,
+        чтобы проверить «зависшую» ошибку на другом аккаунте)."""
         with self._publish_lock:
             with self._lock:
                 if fp_key:
@@ -1426,6 +1642,8 @@ class BlruAutoListManager:
                 else:
                     # Выбираем следующий готовый аккаунт с учётом фильтра уровней, мин. баланса и сортировки
                     cands = self._eligible_ready_accounts_locked()
+                    if exclude:
+                        cands = [r for r in cands if r.get("fp_key") not in exclude]
                     if not cands:
                         any_ready = any(r.get("status") == "ready" for r in self._data["accounts"].values())
                         if any_ready:
@@ -1499,9 +1717,9 @@ class BlruAutoListManager:
                 "deleted": "",
                 form_state["server_field_name"]: str(server_id),
                 "fields[server]": stats["server"],
-                "fields[level]": str(stats["level_num"]),
-                "fields[currency]": str(stats["money_k"]),
-                "fields[property]": str(stats["property_k"]),
+                "fields[level]": lot_number(stats["level_num"]),
+                "fields[currency]": lot_number(stats["money_k"]),
+                "fields[property]": lot_number(stats["property_k"]),
                 "fields[summary][ru]": texts["summary_ru"],
                 "fields[summary][en]": texts["summary_en"],
                 "fields[desc][ru]": texts["desc_ru"],
@@ -1535,11 +1753,20 @@ class BlruAutoListManager:
                 return {"ok": False, "code": "non_json", "message": f"Неожиданный ответ FunPay: {txt}"}
 
             if res_json.get("error"):
-                err_msg = str(res_json.get("msg") or json.dumps(res_json.get("errors") or res_json, ensure_ascii=False))
-                code = "slot_limit" if _looks_like_limit_error(err_msg) else "funpay_error"
-                if code == "slot_limit":
+                err_msg = format_funpay_save_error(res_json)
+                if _looks_like_limit_error(err_msg):
                     self._limit_cooldown_until = time.time() + 90.0
-                return {"ok": False, "code": code, "message": err_msg}
+                    return {"ok": False, "code": "slot_limit", "message": err_msg, "fp_key": key}
+                if funpay_save_error_fields(res_json) & _ACCOUNT_DATA_FIELDS:
+                    # Отказ завязан на данных этого аккаунта (уровень/баланс/имущество): повторять
+                    # его первым в очереди бессмысленно — помечаем и уступаем дорогу следующему.
+                    self._mark_account_error(key, err_msg)
+                    return {"ok": False, "code": "funpay_error", "message": err_msg, "fp_key": key, "account_error": True}
+                # Прочее (шаблон лота, CSRF, разовый сбой) — аккаунт не виноват: короткая пауза
+                self._limit_cooldown_until = max(self._limit_cooldown_until, time.time() + 30.0)
+                strikes = self._funpay_error_strikes.get(key, 0) + 1
+                self._funpay_error_strikes[key] = strikes
+                return {"ok": False, "code": "funpay_error", "message": err_msg, "fp_key": key, "strikes": strikes}
 
             if not res_json.get("done"):
                 return {"ok": False, "code": "unexpected_response", "message": f"FunPay не подтвердил публикацию: {res_json}"}
@@ -1554,6 +1781,7 @@ class BlruAutoListManager:
 
             now = _now_str()
             self._last_publish_ts = time.time()
+            self._funpay_error_strikes.pop(key, None)
             with self._lock:
                 if key in self._data["accounts"]:
                     r_db = self._data["accounts"][key]
@@ -1687,6 +1915,8 @@ class BlruAutoListManager:
 
             published: list[dict[str, Any]] = []
             blocked_reason = ""
+            retry_in = 0.0
+            skipped_errors = 0
             if self.has_blocking_pending_deletions():
                 blocked_reason = "pending_delete"
             elif any(r.get("is_empty") for r in rows):
@@ -1700,19 +1930,59 @@ class BlruAutoListManager:
                 free_slots = max(0, target_slots - len(rows))
                 to_pub = min(free_slots, max(1, int(max_publish)))
                 min_iv = float(settings.get("min_interval_sec") or 6.0)
-                for idx in range(to_pub):
+                attempts = 0
+                # Запас попыток: провальные аккаунты помечаются error и пропускаются, не съедая слоты
+                max_attempts = to_pub + 4
+                # Аккаунты с неопознанной ошибкой FunPay: проверяем на другом аккаунте, виноват ли именно он
+                deferred: list[dict[str, Any]] = []
+
+                def _drop_suspect(suspect: dict[str, Any]) -> None:
+                    self._funpay_error_strikes.pop(suspect.get("fp_key"), None)
+                    self._mark_account_error(str(suspect.get("fp_key")), str(suspect.get("message") or ""))
+
+                while len(published) < to_pub and attempts < max_attempts:
+                    attempts += 1
                     wait = min_iv - (time.time() - self._last_publish_ts)
-                    if wait > 0 and idx == 0 and not force_fill:
+                    if wait > 0 and attempts == 1 and not force_fill:
                         blocked_reason = "interval_cooldown"
+                        retry_in = wait
                         break
                     if wait > 0:
                         time.sleep(wait)
-                    res = self.publish_account_to_funpay(acc, acc_method_retry=acc_method_retry)
+                    res = self.publish_account_to_funpay(
+                        acc,
+                        acc_method_retry=acc_method_retry,
+                        exclude={str(r.get("fp_key")) for r in deferred},
+                    )
                     if res.get("ok"):
                         published.append(res)
-                    else:
-                        blocked_reason = str(res.get("code") or "publish_error")
+                        if deferred and int(deferred[0].get("strikes") or 0) >= 2:
+                            # Другой аккаунт выставился, а этот падает уже не первый раз — убираем его из очереди
+                            _drop_suspect(deferred.pop(0))
+                            skipped_errors += 1
+                        continue
+                    code = str(res.get("code") or "publish_error")
+                    if res.get("account_error"):
+                        # Аккаунт уже помечен error — берём следующий из очереди
+                        skipped_errors += 1
+                        continue
+                    if code == "funpay_error" and res.get("fp_key"):
+                        deferred.append(res)
+                        if len(deferred) >= 2:
+                            # Два разных аккаунта падают одинаково — проблема общая (шаблон лота, CSRF), аккаунты не трогаем
+                            break
+                        continue
+                    if code in ("filtered_empty", "queue_empty") and deferred:
+                        # Проверить подозрение не на ком: снимаем аккаунт только после трёх провалов подряд
+                        suspect = deferred[0]
+                        if int(suspect.get("strikes") or 0) >= 3:
+                            _drop_suspect(suspect)
+                            skipped_errors += 1
                         break
+                    blocked_reason = code
+                    break
+                if not blocked_reason and deferred:
+                    blocked_reason = "funpay_error"
 
             return {
                 "ok": True,
@@ -1722,6 +1992,8 @@ class BlruAutoListManager:
                 "purged_extra": purged_extra,
                 "published": published,
                 "blocked_reason": blocked_reason,
+                "retry_in": retry_in,
+                "skipped_errors": skipped_errors,
                 "counts": self.get_state_for_miniapp()["counts"],
             }
 

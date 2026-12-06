@@ -259,14 +259,29 @@ class TestAiContextAndManualHandoff(unittest.TestCase):
         self.assertFalse(skip)
         self.assertFalse(manual)
 
-        # 2. Продавец лично ответил (без html-времени, свежий диалог) -> AI замолкает
+        # 2. Продавец лично ответил и последним писал он: при включённом handoff AI уступает диалог
         msgs_manual = msgs_auto_only + [
             self._msg(acc_id, "Старую регистрацию включите"),
             self._msg(200, "Так старую ставил", author_name="Buyer"),
+            self._msg(acc_id, "Старую и включай"),
         ]
-        skip2, manual2, _ = bot._check_manual_seller_handoff(msgs_manual, acc_id, now_ts=now_ts)
+        skip2, manual2, _ = bot._check_manual_seller_handoff(msgs_manual, acc_id, now_ts=now_ts, handoff_hours=6)
         self.assertTrue(skip2)
         self.assertTrue(manual2)
+
+        # 2a. Покупатель ответил после ручной реплики продавца -> AI снова можно
+        msgs_buyer_after = msgs_manual + [self._msg(200, "всё равно не пускает", author_name="Buyer")]
+        skip2a, manual2a, _ = bot._check_manual_seller_handoff(msgs_buyer_after, acc_id, now_ts=now_ts, handoff_hours=6)
+        self.assertFalse(skip2a)
+        self.assertTrue(manual2a)
+
+        # 2b. Дефолт (handoff выключен): после ручного ответа AI держит только пауза AI_MANUAL_PAUSE
+        #     (5 мин), а по её концу AI смотрит контекст и отвечает — пропускать диалог не нужно
+        self.assertEqual(bot.AI_MANUAL_HANDOFF_HOURS, 0)
+        self.assertEqual(bot.AI_MANUAL_PAUSE, 300)
+        skip2b, manual2b, _ = bot._check_manual_seller_handoff(msgs_manual, acc_id, now_ts=now_ts)
+        self.assertFalse(skip2b)
+        self.assertTrue(manual2b)
 
         # 3. Новый оплаченный заказ от того же покупателя сбрасывает прошлый ручной handoff
         msgs_new_order = msgs_manual + [
@@ -274,7 +289,7 @@ class TestAiContextAndManualHandoff(unittest.TestCase):
             self._msg(acc_id, "🔥 Данные от твоего аккаунта:\nНик: n2\nПароль: p2"),
             self._msg(200, "ошибка входа", author_name="Buyer"),
         ]
-        skip3, manual3, _ = bot._check_manual_seller_handoff(msgs_new_order, acc_id, now_ts=now_ts)
+        skip3, manual3, _ = bot._check_manual_seller_handoff(msgs_new_order, acc_id, now_ts=now_ts, handoff_hours=6)
         self.assertFalse(skip3)
         self.assertFalse(manual3)
 
@@ -631,11 +646,13 @@ class TestMiniAppFixes(unittest.TestCase):
         try:
             bot.WEBAPP_URL = "https://miniapp.example.com"
             rows_ord = bot._build_chat_buttons(306495113, "отзыв #LSVJKYLM", include_ban=True)
-            self.assertEqual(len(rows_ord), 2)
+            # ряд 1 — ответить/ссылка, ряд 2 — Mini App + заметка, ряд 3 — бан
+            self.assertEqual(len(rows_ord), 3)
             self.assertEqual(len(rows_ord[1]), 2)
+            self.assertIn(b"note:306495113", [getattr(btn, "data", b"") for btn in rows_ord[1]])
             rows_chat = bot._build_chat_buttons(306495113, "привет", include_ban=False)
             self.assertEqual(len(rows_chat), 2)
-            self.assertEqual(len(rows_chat[1]), 1)
+            self.assertEqual(len(rows_chat[1]), 2)
         finally:
             bot.WEBAPP_URL = orig_url
 
@@ -728,6 +745,88 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertEqual(calc["buyer_price"], 38.5)
         self.assertEqual(calc["buyer_price_str"], "38.50 ₽")
         self.assertEqual(len(calc["methods"]), 2)
+
+    def test_discord_system_author_support_buttons_and_chat_online(self):
+        import asyncio
+        discord_txt = "Вы можете перейти в Discord . • Общение за пределами сервера FunPay считается нарушением правил ."
+        m_disc = SimpleNamespace(
+            id=1,
+            author_id=0,
+            author=None,
+            author_username=None,
+            chat_name="Crive27",
+            badge="",
+            text=discord_txt,
+            html="",
+            type=bot.enums.MessageTypes.NON_SYSTEM,
+        )
+        self.assertEqual(bot.effective_type(discord_txt, bot.enums.MessageTypes.NON_SYSTEM), bot.enums.MessageTypes.DISCORD)
+        self.assertTrue(bot._sender_display_name(m_disc).startswith("FunPay"))
+
+        # support_loop item buttons: always contain Mini App + reply + refund
+        old_chats = dict(bot.chat_names)
+        old_wapp = bot.WEBAPP_URL
+        try:
+            bot.chat_names[987654] = "Salimtopiee"
+            bot.WEBAPP_URL = "https://miniapp.example.com"
+            btns = bot._support_item_buttons(
+                "⏸ Заказ <b>#HKJEWKZW</b> (Salimtopiee) НЕ отправлен в авто-тикет: вопрос"
+            )
+            flat_texts = [b.text for row in btns for b in row]
+            self.assertTrue(any("Mini App" in t for t in flat_texts))
+            self.assertTrue(any("Возврат" in t for t in flat_texts))
+            self.assertTrue(any("Ответить" in t for t in flat_texts))
+        finally:
+            bot.chat_names.clear()
+            bot.chat_names.update(old_chats)
+            bot.WEBAPP_URL = old_wapp
+
+        # _api_chat_messages includes online + online_status and marks Discord alert is_system
+        m_buyer = SimpleNamespace(id=10, author_id=555111, author="Ngfddsafgg", chat_name="Ngfddsafgg", text="Привет", image_link="", html="", type=bot.enums.MessageTypes.NON_SYSTEM)
+        m_sys = SimpleNamespace(id=11, author_id=0, author=None, chat_name="Ngfddsafgg", text=discord_txt, image_link="", html="", type=bot.enums.MessageTypes.NON_SYSTEM)
+        acc = SimpleNamespace(id=777, get_chat_history_full=lambda cid, nm: [m_buyer, m_sys])
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: acc,
+            "chat_names": {42: "Ngfddsafgg"},
+            "fetch_user_online": lambda uid: (False, "Был 15 минут назад") if uid == 555111 else (False, ""),
+            "_is_funpay_moderation_or_arb": bot._is_funpay_moderation_or_arb,
+        })
+        res = asyncio.run(srv._api_chat_messages(42))
+        self.assertFalse(res["online"])
+        self.assertEqual(res["online_status"], "Был 15 минут назад")
+        self.assertTrue(res["messages"][1]["is_system"])
+        self.assertTrue(res["messages"][1]["author"].startswith("FunPay"))
+
+    def test_spam_calm_recovery_clears_mute(self):
+        import asyncio
+        cid = 888999
+        old_llm = bot.LLM_ENABLED
+        try:
+            bot.LLM_ENABLED = 1
+            bot._chat_last_role[cid] = "seller"
+            bot._ai_muted_until[cid] = bot.time.time() + 1200
+            bot._ai_mute_meta[cid] = (bot.time.time() - 200, "spam")
+            bot._ai_msg_times[cid] = []
+            bot._ai_last_buyer_norm[cid] = "верните деньги"
+            bot._ai_pending.pop(cid, None)
+
+            async def _run():
+                bot._ai_schedule(cid, "а какой сервер там был?")
+                self.assertNotIn(cid, bot._ai_muted_until)
+                task = bot._ai_pending.pop(cid, None)
+                self.assertIsNotNone(task)
+                if task:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+
+            asyncio.run(_run())
+        finally:
+            bot.LLM_ENABLED = old_llm
+            bot._ai_muted_until.pop(cid, None)
+            bot._ai_mute_meta.pop(cid, None)
 
 
 if __name__ == "__main__":

@@ -37,7 +37,16 @@
     chatQuery: "",
     activeChatId: null,
     activeChatName: "",
+    activeChatAvatar: "",
+    activeChatOnline: false,
+    activeChatOnlineStatus: "",
+    topAvatarSig: "",
     activeChatMsgs: [],
+    activeChatSig: "",
+    activeChatNote: null,
+    analysis: null,
+    pendingImages: [], // прикреплённые фото текущего чата: { id, file, url, status, ... }
+    justSent: [],      // свои тексты, отправленные только что (пока их нет в истории FunPay)
     ordersType: "sales",
     ordersState: "",
     ordersQuery: "",
@@ -59,6 +68,26 @@
     botStatus: null,
     moreSub: "overview",
     pollTimer: null,
+    liveRun: null,
+    restoreScroll: null, // прокрутка, которую нужно вернуть списку после «назад»
+    listScroll: 0,       // где был прокручен список, когда с него ушли в чат / заказ
+    blruSig: "",
+    shellSig: "",
+    orderSig: "",
+  };
+
+  // Как часто (мс) открытый экран сам подтягивает свежие данные — без перезагрузки страницы.
+  // Интервалы не меньше серверного кэша соответствующего запроса, чтобы не дёргать FunPay зря.
+  const LIVE = {
+    chat: 4500,     // открытый чат — почти вживую
+    chats: 8000,    // список чатов (сервер кэширует его на 8 с)
+    blru: 5000,     // очередь автовыставления — локальная база, дёшево
+    orders: 12000,
+    order: 15000,
+    lots: 60000,
+    tickets: 45000,
+    stats: 60000,
+    bot: 15000,
   };
 
   function updateBlruBadge(data) {
@@ -78,7 +107,7 @@
     const t = e.target;
     if (!t || !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
     if (t.type === "checkbox" || t.type === "color" || t.type === "file") return;
-    if (t.id !== "chat-input") document.body.classList.add("kb-open");
+    if (t.id !== "chat-input" && window.innerWidth <= 640) document.body.classList.add("kb-open");
   });
   document.addEventListener("focusout", () => {
     setTimeout(() => {
@@ -270,6 +299,9 @@
     const maxAttempts = isIdempotent ? 2 : 1;
     let lastErr = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      // Для фоновых опросов ставим таймаут: зависший запрос не должен останавливать живое обновление
+      const ctrl = opts.timeout ? new AbortController() : null;
+      const killer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeout) : null;
       try {
         const headers = {
           "Content-Type": "application/json",
@@ -280,6 +312,7 @@
           method,
           headers,
           body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+          signal: ctrl ? ctrl.signal : undefined,
         });
         const text = await res.text();
         let json;
@@ -290,6 +323,7 @@
         }
         if (!res.ok || !json.ok) {
           const err = new Error(json.error || `Ошибка HTTP ${res.status}`);
+          err.data = json;
           if ((json.retryable || res.status >= 502) && attempt < maxAttempts) {
             lastErr = err;
             await new Promise((r) => setTimeout(r, 450));
@@ -305,12 +339,16 @@
           continue;
         }
         throw e;
+      } finally {
+        if (killer) clearTimeout(killer);
       }
     }
     throw lastErr || new Error("Ошибка сети");
   }
 
-  function compressImageToBase64(file, maxDim = 1600, quality = 0.82) {
+  // Читает картинку и сжимает до maxDim по большей стороне. JPEG — маленький (для отправки),
+  // PNG — без потерь (запасной вариант, если FunPay не примет JPEG).
+  function compressImageToBase64(file, maxDim = 1600, quality = 0.82, fmt = "jpeg") {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
@@ -318,23 +356,32 @@
         const img = new Image();
         img.onerror = () => reject(new Error("Файл не является изображением"));
         img.onload = () => {
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            const k = Math.min(maxDim / width, maxDim / height);
-            width = Math.round(width * k);
-            height = Math.round(height * k);
-          }
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext("2d");
-          ctx.drawImage(img, 0, 0, width, height);
-          const dataUrl = canvas.toDataURL("image/jpeg", quality);
-          resolve({
-            base64: dataUrl.split(",")[1],
-            filename: (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg",
-            mime: "image/jpeg",
-          });
+          try {
+            let { width, height } = img;
+            if (!width || !height) throw new Error("Пустое изображение");
+            if (width > maxDim || height > maxDim) {
+              const k = Math.min(maxDim / width, maxDim / height);
+              width = Math.max(1, Math.round(width * k));
+              height = Math.max(1, Math.round(height * k));
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext("2d");
+            const png = fmt === "png";
+            if (!png) {
+              ctx.fillStyle = "#ffffff"; // JPEG не хранит прозрачность — подкладываем белый фон
+              ctx.fillRect(0, 0, width, height);
+            }
+            ctx.drawImage(img, 0, 0, width, height);
+            const dataUrl = canvas.toDataURL(png ? "image/png" : "image/jpeg", quality);
+            if (!dataUrl || dataUrl.length < 60) throw new Error("Не удалось обработать изображение");
+            resolve({
+              base64: dataUrl.split(",")[1],
+              filename: (file.name || "photo").replace(/\.[^.]+$/, "") + (png ? ".png" : ".jpg"),
+              mime: png ? "image/png" : "image/jpeg",
+            });
+          } catch (e) { reject(e instanceof Error ? e : new Error(String(e))); }
         };
         img.src = reader.result;
       };
@@ -367,7 +414,66 @@
   // Navigation
   function stopPolling() {
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    state.liveRun = null;
+    state.restoreScroll = null;
   }
+
+  // Экран не должен дёргаться при живом обновлении. #view прокручивается, и замена innerHTML
+  // сбрасывает прокрутку наверх. Поэтому: данные не изменились — DOM не трогаем; изменились —
+  // перерисовываем, возвращая прокрутку на место. Возвращает true, если перерисовали.
+  function redrawStable(box, sig, html) {
+    if (!box) return false;
+    if (box.dataset.redrawSig === sig) return false;
+    box.dataset.redrawSig = sig;
+    const top = state.restoreScroll !== null ? state.restoreScroll : view.scrollTop;
+    state.restoreScroll = null;
+    box.innerHTML = html;
+    view.scrollTop = top;
+    return true;
+  }
+
+  // Полная замена экрана. defer=true — прокрутку возвращаем не сейчас (экран ещё пустой),
+  // а при первой перерисовке списка внутри него.
+  function setViewHtml(html, defer = false) {
+    const top = state.restoreScroll !== null ? state.restoreScroll : view.scrollTop;
+    state.restoreScroll = defer ? top : null;
+    view.innerHTML = html;
+    if (!defer) view.scrollTop = top;
+  }
+
+  // Пользователь печатает в поле на этом экране — перерисовка собьёт ввод
+  function typingGuard() {
+    const ae = document.activeElement;
+    if (!ae || !view.contains(ae)) return false;
+    if (ae.tagName === "TEXTAREA" || ae.tagName === "SELECT") return true;
+    return (ae.tagName === "INPUT") && !["checkbox", "radio", "button"].includes(ae.type) && String(ae.value || "").trim() !== "";
+  }
+
+  // Живое обновление: экран сам говорит, как молча обновить свои данные, пока он открыт.
+  // guard() === true — сейчас не время (например, пользователь редактирует форму).
+  // stillHere() === false — экран уже закрыли, пока он догружался; тогда чужой таймер не трогаем.
+  function startLiveRefresh(fn, everyMs, guard = typingGuard, stillHere = null) {
+    if (stillHere && !stillHere()) return;
+    stopPolling();
+    let running = false;
+    const run = async () => {
+      if (running || document.hidden) return;
+      if (stillHere && !stillHere()) return;
+      if (guard && guard()) return;
+      running = true;
+      try { await fn(); } catch (_) { /* фоновый опрос молчит об ошибках */ }
+      finally { running = false; }
+    };
+    state.liveRun = run;
+    state.pollTimer = setInterval(run, everyMs);
+  }
+
+  const onTab = (tab) => () => state.tab === tab && !state.subView;
+
+  // Вернулись в приложение — сразу подтягиваем свежее, не ждём таймер
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.liveRun) state.liveRun();
+  });
 
   function setHeader(title, sub = "", actionsHtml = "", showBack = false, avatarHtml = "") {
     topTitle.textContent = title;
@@ -396,6 +502,7 @@
     state.subView = null;
     state.activeChatId = null;
     view.classList.remove("chat-mode");
+    state.restoreScroll = state.listScroll; // список ждёт там, где его оставили
     renderTab(state.tab, false);
   }
   btnBack.onclick = goBack;
@@ -408,6 +515,7 @@
       state.subView = null;
       state.activeChatId = null;
       view.classList.remove("chat-mode");
+      view.scrollTop = 0;
       switchTab(b.dataset.tab);
     };
   });
@@ -450,40 +558,65 @@
     state.activeChatId = null;
     state.moreSub = "settings";
     view.classList.remove("chat-mode");
+    view.scrollTop = 0;
     switchTab("more");
   }
 
   // ==================== TAB 1: CHATS ====================
+  // Метки продавца (те же, что в NOTES бота): [значение, подпись]
+  const NOTE_TAG_CHIPS = [
+    ["check", "🔍 Проверить"],
+    ["video", "📹 Жду видео"],
+    ["wait", "🟡 Жду покупателя"],
+    ["dispute", "🔴 Спор"],
+    ["refund", "💸 Возврат"],
+    ["done", "🟢 Решено"],
+  ];
+  const NOTE_TAG_LABEL = Object.fromEntries(NOTE_TAG_CHIPS);
+
+  function noteBadgesHtml(c) {
+    const out = [];
+    if (c.tag) out.push(`<span class="tag ${c.tag === "done" ? "ok" : (["dispute", "refund"].includes(c.tag) ? "esc" : "pause")}">${esc(c.tag_emoji || "")} ${esc(c.tag_label || NOTE_TAG_LABEL[c.tag] || c.tag)}</span>`);
+    if (c.note) out.push(`<span class="tag muted-t">📝</span>`);
+    return out.join("");
+  }
+
   async function renderChatsTab(force = false) {
-    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="icon-btn" id="act-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="act-refresh" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="chip-btn" id="act-analysis" title="Найти нерешённые споры">🔎 Анализ</button><button class="icon-btn" id="act-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="act-refresh" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("act-settings").onclick = openSettingsPage;
     $("act-refresh").onclick = () => renderChatsTab(true);
+    $("act-analysis").onclick = () => openAnalysis(true);
 
-    view.innerHTML = `
+    const f = state.chatFilter;
+    setViewHtml(`
       <div class="sticky-tools">
-        <input id="chat-q" class="search-input" type="text" placeholder="Поиск чата или текста..." value="${esc(state.chatQuery)}" />
+        <input id="chat-q" class="search-input" type="text" placeholder="Поиск чата, текста или заметки..." value="${esc(state.chatQuery)}" />
         <div class="pills">
-          <button class="pill ${state.chatFilter === "all" ? "active" : ""}" data-f="all">Все</button>
-          <button class="pill ${state.chatFilter === "unread" ? "active" : ""}" data-f="unread">Непрочитанные</button>
-          <button class="pill ${state.chatFilter === "escalated" ? "active" : ""}" data-f="escalated">🆘 Зовут тебя</button>
+          <button class="pill ${f === "all" ? "active" : ""}" data-f="all">Все</button>
+          <button class="pill ${f === "unread" ? "active" : ""}" data-f="unread">Непрочитанные</button>
+          <button class="pill ${f === "escalated" ? "active" : ""}" data-f="escalated">🆘 Зовут тебя</button>
+          <button class="pill ${f === "notes" ? "active" : ""}" data-f="notes">📝 Заметки</button>
+          <button class="pill ${f === "open" ? "active" : ""}" data-f="open">⏳ Открытые</button>
+        </div>
+        <div class="pills pills-scroll" style="padding-top:0">
+          ${NOTE_TAG_CHIPS.map(([v, lbl]) => `<button class="pill ${f === `tag:${v}` ? "active" : ""}" data-f="tag:${v}">${lbl}</button>`).join("")}
         </div>
       </div>
       <div id="chats-list" class="list"><div class="center-msg">Загружаю чаты...</div></div>
-    `;
+    `, true);
     $("chat-q").oninput = (e) => { state.chatQuery = e.target.value; drawChatsList(); };
-    view.querySelectorAll(".pill").forEach((p) => {
+    view.querySelectorAll(".pill[data-f]").forEach((p) => {
       p.onclick = () => {
+        haptic("light");
         state.chatFilter = p.dataset.f;
-        view.querySelectorAll(".pill").forEach((x) => x.classList.toggle("active", x.dataset.f === state.chatFilter));
+        view.querySelectorAll(".pill[data-f]").forEach((x) => x.classList.toggle("active", x.dataset.f === state.chatFilter));
         loadChats(false);
       };
     });
 
     await loadChats(force);
-    stopPolling();
-    state.pollTimer = setInterval(() => {
-      if (state.tab === "chats" && !state.subView) loadChats(false, true);
-    }, 15000);
+    // Список чатов живёт сам: новые сообщения, непрочитанные и статусы AI подтягиваются без перезагрузки
+    startLiveRefresh(() => loadChats(false, true), LIVE.chats, typingGuard, onTab("chats"));
   }
 
   function applyChatsPayload(data) {
@@ -506,12 +639,12 @@
       applyChatsPayload(cached);
     }
     try {
-      const data = await api(`/api/chats?filter=${encodeURIComponent(state.chatFilter)}&q=${encodeURIComponent(state.chatQuery)}&refresh=${force ? 1 : 0}`);
+      const data = await api(`/api/chats?filter=${encodeURIComponent(state.chatFilter)}&q=${encodeURIComponent(state.chatQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
       if (!qTrim) setCached(cKey, data);
       if (state.tab === "chats" && !state.subView) applyChatsPayload(data);
     } catch (e) {
       if (!silent && !cached && $("chats-list")) {
-        $("chats-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+        redrawStable($("chats-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
     }
   }
@@ -520,13 +653,17 @@
     const box = $("chats-list");
     if (!box) return;
     const q = state.chatQuery.trim().toLowerCase();
-    const list = state.chats.filter((c) => !q || c.name.toLowerCase().includes(q) || c.last_text.toLowerCase().includes(q));
+    // сервер ищет и по тексту заметки — здесь фильтруем так же, иначе такая строка «теряла» чат
+    const list = state.chats.filter((c) => !q || c.name.toLowerCase().includes(q) || (c.last_text || "").toLowerCase().includes(q) || (c.note || "").toLowerCase().includes(q));
     if (!list.length) {
-      box.innerHTML = `<div class="center-msg">Чатов не найдено</div>`;
+      redrawStable(box, `none:${q}`, `<div class="center-msg">Чатов не найдено</div>`);
       return;
     }
-    box.innerHTML = list.map((c) => {
+    const sig = JSON.stringify([q, list.map((c) => [c.id, c.name, c.avatar, c.last_text, c.unread, c.time, c.tag, c.tag_label, c.tag_emoji, c.note, c.escalated, c.ai_paused, c.ai_muted, c.banned, c.online, c.online_status])]);
+    const changed = redrawStable(box, sig, list.map((c) => {
       const badges = [
+        noteBadgesHtml(c),
+        c.online ? `<span class="tag ok">онлайн</span>` : "",
         c.escalated ? `<span class="tag esc">SOS</span>` : "",
         c.ai_paused ? `<span class="tag pause">пауза AI</span>` : "",
         c.ai_muted ? `<span class="tag muted-t">мут AI</span>` : "",
@@ -534,22 +671,277 @@
       ].join("");
       return `
         <div class="chat-row ${c.unread ? "unread" : ""}" data-cid="${c.id}" data-name="${esc(c.name)}" data-av="${esc(c.avatar || "")}">
-          ${renderAvatar(c.name, c.avatar || "", 46)}
+          <div class="av-box">${renderAvatar(c.name, c.avatar || "", 46)}${c.online ? `<span class="online-dot" title="В сети"></span>` : ""}</div>
           <div class="chat-main">
             <div class="chat-top">
               <div class="chat-name"><span>${esc(c.name)}</span>${badges}</div>
               <div class="chat-time">${esc(c.time)}</div>
             </div>
+            ${c.note ? `<div class="small chat-note-line">📝 ${esc(c.note)}</div>` : ""}
             <div class="chat-bot">
               <div class="chat-preview">${esc(c.last_text || "—")}</div>
               ${c.unread ? `<span class="dot-unread"></span>` : ""}
             </div>
           </div>
+          <button class="icon-btn chat-note-btn" data-note="${c.id}" title="Заметка и метка">📝</button>
         </div>`;
-    }).join("");
+    }).join(""));
+    if (!changed) return; // живое обновление ничего не поменяло — DOM и обработчики не трогаем
     box.querySelectorAll(".chat-row").forEach((el) => {
       el.onclick = () => openChat(Number(el.dataset.cid), el.dataset.name, el.dataset.av || "");
     });
+    box.querySelectorAll("[data-note]").forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const c = list.find((x) => String(x.id) === b.dataset.note);
+        if (c) openChatNoteModal(c.id, c.name);
+      };
+    });
+  }
+
+  // ---- Заметка / метка по чату ----
+  function openChatNoteModal(chatId, chatName, current = null) {
+    const cur = current || (state.chats || []).find((x) => Number(x.id) === Number(chatId)) || {};
+    openNoteModal("chats", chatId, chatName, cur, () => {
+      if (state.subView && state.subView.type === "analysis") {
+        state.analysis = null;
+        openAnalysis(false);
+        return;
+      }
+      if (state.tab === "chats" && !state.subView) loadChats(false);
+      if (state.activeChatId === Number(chatId)) refreshActiveChat(false, true);
+    });
+  }
+
+  function openNoteModal(kind, id, title, cur, after) {
+    let tag = cur.tag || "";
+    const picked = (body) => {
+      body.querySelectorAll("[data-nt]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.nt === tag);
+        b.classList.toggle("tag-picked", b.dataset.nt === tag);
+      });
+    };
+    openModal(`📝 Заметка • ${title}`, `
+      <div class="small muted" style="margin-bottom:8px">Заметка видна только тебе и ИИ: ИИ учитывает её (и метку), когда отвечает покупателю. Метку можно задать и хэштегом в тексте: <code>#спор</code> <code>#видео</code> <code>#готово</code>.</div>
+      <div class="field">
+        <textarea id="note-txt" rows="3" placeholder="Например: выдал замену 03.12, ждём подтверждение…">${esc(cur.note || "")}</textarea>
+      </div>
+      <div class="small muted" style="font-weight:600;margin-bottom:6px">Метка:</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px">
+        ${NOTE_TAG_CHIPS.map(([v, lbl]) => `<button class="chip-btn ${v === "done" ? "success" : (v === "dispute" || v === "refund" ? "danger" : "")}" data-nt="${v}">${lbl}</button>`).join("")}
+      </div>
+      <div class="row-actions" style="margin-top:12px">
+        <button class="chip-btn danger" id="note-del">🗑 Удалить</button>
+        <button class="chip-btn primary" id="note-save" style="flex:1">💾 Сохранить</button>
+      </div>
+    `, (body) => {
+      picked(body);
+      body.querySelectorAll("[data-nt]").forEach((b) => {
+        b.onclick = () => { tag = tag === b.dataset.nt ? "" : b.dataset.nt; haptic("light"); picked(body); };
+      });
+      const save = async (noteText, noteTag) => {
+        try {
+          await api(`/api/${kind}/${id}/note`, { method: "POST", body: { note: noteText, tag: noteTag } });
+          haptic("ok");
+          toast("📝 Заметка сохранена — ИИ будет её учитывать");
+          closeModal();
+          if (after) after();
+        } catch (err) { toast(`⚠️ ${err.message}`); }
+      };
+      $("note-save").onclick = () => save($("note-txt").value, tag);
+      $("note-del").onclick = () => save("", "");
+    });
+  }
+
+  // ---- Возврат по последнему заказу покупателя: два шага, отменить нельзя ----
+  async function openLastOrderRefundModal(chatId, buyerName) {
+    openModal("💸 Возврат", `<div class="center-msg">Ищу последний заказ покупателя...</div>`);
+    let orders = [];
+    try {
+      const data = await api(`/api/chats/${chatId}/orders?buyer=${encodeURIComponent(buyerName)}`, { timeout: 45000 });
+      orders = data.orders || [];
+    } catch (err) {
+      if ($("modal-body")) $("modal-body").innerHTML = `<div class="center-msg">⚠️ ${esc(err.message)}</div>`;
+      return;
+    }
+    const o = orders.find((x) => x.id !== "CHAT" && String(x.status || "").toUpperCase() !== "REFUNDED");
+    if (!o) {
+      if ($("modal-body")) $("modal-body").innerHTML = `<div class="center-msg">У <b>${esc(buyerName)}</b> нет заказов, доступных для возврата.</div>`;
+      return;
+    }
+    openModal("💸 Подтвердить возврат", `
+      <p>Вернуть покупателю <b>${esc(buyerName)}</b> деньги по заказу <b>#${esc(o.id)}</b>${o.price ? ` (${esc(o.price)} ₽)` : ""}?</p>
+      <p class="small muted">${esc(o.title || "")}</p>
+      <div class="small" style="background:rgba(240,90,90,.12);border:1px solid rgba(240,90,90,.35);border-radius:10px;padding:8px 10px;margin:8px 0">⚠️ Возврат нельзя отменить. Убедись, что спор действительно требует возврата.</div>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button class="btn secondary" id="rf-no" style="flex:1">Отмена</button>
+        <button class="btn danger" id="rf-yes" style="flex:2">Да, вернуть деньги</button>
+      </div>`, () => {
+      $("rf-no").onclick = closeModal;
+      $("rf-yes").onclick = async () => {
+        $("rf-yes").disabled = true;
+        try {
+          await api(`/api/orders/${o.id}/refund`, { method: "POST", body: { confirm: true }, timeout: 60000 });
+          haptic("ok");
+          toast("✅ Возврат оформлен");
+          closeModal();
+          if (state.activeChatId === Number(chatId)) refreshActiveChat(false, true);
+        } catch (err) {
+          haptic("err");
+          if ($("rf-yes")) $("rf-yes").disabled = false;
+          toast(`⚠️ ${err.message}`);
+        }
+      };
+    });
+  }
+
+  // ---- «Анализ»: чаты с нерешённым спором/проблемой ----
+  const ANALYSIS_KIND_LABEL = {
+    buyer_waiting: { cls: "esc", label: "🔴 Покупатель ждёт ответа" },
+    seller_called: { cls: "esc", label: "🆘 ИИ позвал тебя — ответь сам" },
+    open_note: { cls: "pause", label: "🏷 Открытая метка" },
+    answered: { cls: "pause", label: "🟡 Ты ответил — покупатель молчит" },
+    unknown: { cls: "muted-t", label: "❓ Не удалось прочитать чат" },
+  };
+
+  function analysisCard(it) {
+    const p = it.problem || {};
+    const kind = ANALYSIS_KIND_LABEL[p.kind] || { cls: "", label: p.kind || "" };
+    const ago = p.since_min === null || p.since_min === undefined ? "" : fmtAgo(p.since_min);
+    const online = it.online ? `<span class="tag ok">🟢 онлайн</span>` : `<span class="tag muted-t">⚪ ${esc(it.status || "не в сети")}</span>`;
+    return `
+      <div class="card" data-an="${it.id}">
+        <div style="display:flex;gap:10px;align-items:center">
+          ${renderAvatar(it.name, it.avatar || "", 40)}
+          <div style="flex:1;min-width:0">
+            <div class="card-title" style="font-size:15px">${esc(it.name)} ${online}</div>
+            <div class="small muted">${ago ? `последнее сообщение ${ago} · ` : ""}незакрытых заказов: <b>${Number(it.unconfirmed || 0)}</b></div>
+          </div>
+        </div>
+        <div style="margin-top:8px"><span class="tag ${kind.cls}">${kind.label}</span>${it.tag ? `<span class="tag pause">${esc(it.tag_emoji || "")} ${esc(it.tag_label || "")}</span>` : ""}</div>
+        ${p.last_buyer ? `<div class="small" style="margin-top:6px"><b>Покупатель:</b> ${esc(p.last_buyer)}</div>` : ""}
+        ${p.last_mine ? `<div class="small muted" style="margin-top:2px"><b>Ты / ИИ:</b> ${esc(p.last_mine)}</div>` : ""}
+        ${it.note ? `<div class="small" style="margin-top:4px">📝 ${esc(it.note)}</div>` : ""}
+        <div class="row-actions" style="margin-top:10px">
+          <button class="chip-btn primary" data-an-chat="${it.id}" data-an-name="${esc(it.name)}" data-an-av="${esc(it.avatar || "")}">💬 Открыть чат</button>
+          <button class="chip-btn" data-an-note="${it.id}">📝 Заметка</button>
+          <button class="chip-btn success" data-an-done="${it.id}">✅ Решено</button>
+        </div>
+      </div>`;
+  }
+
+  function fmtAgo(min) {
+    if (min < 1) return "только что";
+    if (min < 60) return `${min} мин назад`;
+    const h = Math.floor(min / 60);
+    if (h < 24) return `${h} ч назад`;
+    const d = Math.floor(h / 24);
+    return `${d} ${d % 10 === 1 && d % 100 !== 11 ? "день" : (d % 10 >= 2 && d % 10 <= 4 && (d % 100 < 10 || d % 100 >= 20) ? "дня" : "дней")} назад`;
+  }
+
+  async function openAnalysis(force = false) {
+    haptic("light");
+    stopPolling();
+    state.listScroll = view.scrollTop;
+    state.subView = { type: "analysis" };
+    state.activeChatId = null;
+    view.classList.remove("chat-mode");
+
+    const draw = (data) => {
+      const items = data.items || [];
+      setHeader("🔎 Анализ чатов", items.length ? `Нужно внимание: ${items.length} · проверено ${data.scanned || "?"}` : `Всё чисто · проверено ${data.scanned || "?"} чатов`, `<button class="icon-btn" id="an-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
+      if (!items.length) {
+        view.innerHTML = `<div class="center-msg">✅ Нерешённых споров нет среди последних ${esc(data.scanned || "?")} чатов.<br><span class="small muted">Сюда попадают чаты, где покупатель написал о проблеме или прислал скрин и ждёт ответа, где ИИ позвал тебя, и чаты с открытыми метками.</span></div>`;
+      } else {
+        view.innerHTML = `<div class="small muted" style="padding:4px 2px 8px">Сверху — те, где покупатель ждёт твоего ответа. Нажми «✅ Решено», когда разобрался.</div>` + items.map(analysisCard).join("");
+        view.querySelectorAll("[data-an-chat]").forEach((b) => {
+          b.onclick = () => openChat(Number(b.dataset.anChat), b.dataset.anName, b.dataset.anAv || "");
+        });
+        view.querySelectorAll("[data-an-note]").forEach((b) => {
+          b.onclick = () => {
+            const it = items.find((x) => String(x.id) === b.dataset.anNote);
+            if (it) openChatNoteModal(it.id, it.name, it);
+          };
+        });
+        view.querySelectorAll("[data-an-done]").forEach((b) => {
+          b.onclick = async () => {
+            const it = items.find((x) => String(x.id) === b.dataset.anDone);
+            if (!it) return;
+            b.disabled = true;
+            try {
+              await api(`/api/chats/${it.id}/note`, { method: "POST", body: { note: it.note || "", tag: "done" } });
+              haptic("ok");
+              toast(`✅ ${it.name}: помечено решённым`);
+              state.analysis = null;
+              openAnalysis(false);
+            } catch (err) { b.disabled = false; toast(`⚠️ ${err.message}`); }
+          };
+        });
+      }
+      const ref = $("an-ref");
+      if (ref) ref.onclick = () => openAnalysis(true);
+    };
+
+    const fresh = state.analysis && Date.now() - Number(state.analysis.generated_at || 0) * 1000 < 90000;
+    if (!force && fresh) {
+      draw(state.analysis);
+      return;
+    }
+    setHeader("🔎 Анализ чатов", "Смотрю последние чаты…", "", true);
+    view.innerHTML = `<div class="center-msg">🔎 Анализирую переписку, метки и статусы покупателей…</div>`;
+    try {
+      const data = await api("/api/chats/analysis?refresh=0", { timeout: 150000 });
+      if (!state.subView || state.subView.type !== "analysis") return;
+      state.analysis = data;
+      draw(data);
+    } catch (e) {
+      if (!state.subView || state.subView.type !== "analysis") return;
+      view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}<br><button class="chip-btn" id="an-retry" style="margin-top:10px">Повторить</button></div>`;
+      $("an-retry").onclick = () => openAnalysis(true);
+    }
+  }
+
+  function buildMsgNode(m, senderKey, grp) {
+    const el = document.createElement("div");
+    el.dataset.mid = String(m.id || "");
+    if (m.is_system) {
+      el.className = "msg-sys";
+      el.textContent = m.text || "";
+      return el;
+    }
+    el.className = `bubble ${senderKey}${grp}${m.pending ? " pending" : ""}`;
+    if (m.image) {
+      const wrap = document.createElement("div");
+      wrap.className = "img-wrap";
+      const im = document.createElement("img");
+      im.src = m.image;
+      im.dataset.full = m.image;
+      im.loading = "lazy";
+      im.decoding = "async";
+      im.referrerPolicy = "no-referrer";
+      im.onload = () => { im.classList.add("loaded"); wrap.classList.add("loaded"); };
+      im.onclick = () => openLightbox(im.dataset.full);
+      if (im.complete) { im.classList.add("loaded"); wrap.classList.add("loaded"); }
+      wrap.appendChild(im);
+      el.appendChild(wrap);
+    }
+    if (m.text) {
+      const txt = document.createElement("div");
+      txt.className = "bubble-text";
+      txt.textContent = m.text;
+      el.appendChild(txt);
+    }
+    if (m.time) {
+      const meta = document.createElement("div");
+      meta.className = "bubble-meta";
+      meta.textContent = `${m.pending ? "⏳ " : ""}${m.time}`;
+      el.appendChild(meta);
+    }
+    return el;
+  }
+
+  function msgRenderSig(m, senderKey, grp) {
+    return `${m.is_system ? 1 : 0}|${senderKey}|${grp}|${m.pending ? 1 : 0}|${m.image || ""}|${m.text || ""}|${m.time || ""}`;
   }
 
   function renderChatMessages(box, msgs, scrollBottom) {
@@ -559,29 +951,93 @@
       return;
     }
     const prevNearBottom = scrollBottom || (box.scrollHeight - box.scrollTop - box.clientHeight < 100);
+    const existing = new Map();
+    Array.from(box.children).forEach((ch) => {
+      if (ch.dataset && ch.dataset.mid) existing.set(ch.dataset.mid, ch);
+      else ch.remove();
+    });
+
     let lastSenderKey = null;
-    box.innerHTML = msgs.map((m) => {
-      if (m.is_system) {
-        lastSenderKey = "sys";
-        return `<div class="msg-sys">${esc(m.text)}</div>`;
-      }
-      const senderKey = m.from_me ? "me" : "in";
-      const grp = senderKey !== lastSenderKey ? " group-start" : "";
+    const frag = document.createDocumentFragment();
+    msgs.forEach((m, idx) => {
+      const midKey = String(m.id || `idx-${idx}`);
+      const senderKey = m.is_system ? "sys" : (m.from_me ? "me" : "in");
+      const grp = (!m.is_system && senderKey !== lastSenderKey) ? " group-start" : "";
       lastSenderKey = senderKey;
-      const imgHtml = m.image ? `<img src="${esc(m.image)}" data-full="${esc(m.image)}" loading="lazy" />` : "";
-      const txtHtml = m.text ? `<div class="bubble-text">${esc(m.text)}</div>` : "";
-      const timeHtml = m.time ? `<div class="bubble-meta">${esc(m.time)}</div>` : "";
-      return `<div class="bubble ${senderKey}${grp}">${imgHtml}${txtHtml}${timeHtml}</div>`;
-    }).join("");
-    box.querySelectorAll("img[data-full]").forEach((im) => { im.onclick = () => openLightbox(im.dataset.full); });
+      const sig = msgRenderSig(m, senderKey, grp);
+      let node = existing.get(midKey);
+      if (node && node.dataset.rsig === sig) {
+        existing.delete(midKey);
+      } else if (node && !m.is_system && node.dataset.imgSrc === (m.image || "") && (m.image || "")) {
+        // Не пересоздаём <img>, чтобы загруженное фото не мигало — обновляем только pending/meta/text
+        node.className = `bubble ${senderKey}${grp}${m.pending ? " pending" : ""}`;
+        const meta = node.querySelector(".bubble-meta");
+        if (meta && m.time) meta.textContent = `${m.pending ? "⏳ " : ""}${m.time}`;
+        node.dataset.rsig = sig;
+        existing.delete(midKey);
+      } else {
+        if (node) existing.delete(midKey);
+        node = buildMsgNode(m, senderKey, grp);
+        node.dataset.mid = midKey;
+        node.dataset.rsig = sig;
+        node.dataset.imgSrc = m.image || "";
+      }
+      frag.appendChild(node);
+    });
+    existing.forEach((oldNode) => oldNode.remove());
+    box.appendChild(frag);
     if (prevNearBottom) {
       requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
     }
   }
 
+  // Список не изменился — не трогаем DOM: иначе картинки в пузырях мигают на каждом опросе
+  function chatSig(msgs) {
+    return msgs.map((m) => `${m.id}|${m.from_me ? 1 : 0}|${m.is_system ? 1 : 0}|${m.text || ""}|${m.image || ""}|${m.time || ""}|${m.pending ? 1 : 0}`).join("\n");
+  }
+
+  const normTxt = (t) => String(t || "").replace(/\s+/g, " ").trim();
+
+  // То, что показываем в переписке: история FunPay + только что отправленное, которого в ней ещё нет
+  function visibleChatMsgs() {
+    const msgs = state.activeChatMsgs || [];
+    const out = msgs.slice();
+    const now = Date.now();
+    const myTexts = new Set(msgs.filter((m) => m.from_me && m.text).slice(-12).map((m) => normTxt(m.text)));
+    state.justSent = state.justSent.filter((j) => now - j.ts < 25000 && !myTexts.has(normTxt(j.text)));
+    state.justSent.forEach((j) => {
+      out.push({ id: j.id, from_me: true, text: j.text, time: "отправляется…", pending: true });
+    });
+    let changed = false;
+    state.pendingImages.forEach((p) => {
+      if (p.settled) return;
+      if (p.status === "sent" && now - (p.sentAt || 0) > 30000) { p.settled = true; changed = true; return; }
+      if (p.status === "sending" || p.status === "sent") {
+        out.push({ id: p.id, from_me: true, image: p.url, text: "", time: p.status === "sending" ? "отправляется…" : "", pending: true });
+      }
+    });
+    if (changed) drawAttachBar();
+    return out;
+  }
+
+  function lastChatMsgId() {
+    const msgs = state.activeChatMsgs || [];
+    return msgs.length ? Number(msgs[msgs.length - 1].id) || 0 : 0;
+  }
+
+  function renderActive(scrollBottom = false, force = false) {
+    const list = visibleChatMsgs();
+    const sig = chatSig(list);
+    if (!force && sig === state.activeChatSig) return false;
+    state.activeChatSig = sig;
+    renderChatMessages($("msg-list"), list, scrollBottom);
+    return true;
+  }
+
   async function openChat(chatId, chatName = "", chatAvatar = "") {
     haptic("light");
     stopPolling();
+    state.listScroll = view.scrollTop;
     if (!chatAvatar) {
       const hit = (state.chats || []).find((x) => Number(x.id) === Number(chatId));
       if (hit && hit.avatar) chatAvatar = hit.avatar;
@@ -589,7 +1045,13 @@
     state.subView = { type: "chat", chatId, chatName };
     state.activeChatId = chatId;
     state.activeChatName = chatName || `Chat #${chatId}`;
+    state.activeChatAvatar = chatAvatar || "";
+    state.topAvatarSig = `${state.activeChatName}|${state.activeChatAvatar}`;
     state.activeChatMsgs = [];
+    state.activeChatSig = "";
+    state.activeChatNote = null;
+    state.pendingImages = [];
+    state.justSent = [];
 
     view.classList.add("chat-mode");
     setHeader(
@@ -604,8 +1066,9 @@
 
     view.innerHTML = `
       <div id="msg-list" class="msg-list"><div class="center-msg">Загружаю переписку...</div></div>
+      <div id="attach-bar" class="attach-bar hidden"></div>
       <div class="composer">
-        <input id="chat-file" type="file" accept="image/*" class="hidden" />
+        <input id="chat-file" type="file" accept="image/*" multiple class="hidden" />
         <button id="btn-attach" class="icon-btn" title="Отправить фото">${SVG_ICONS.attach}</button>
         <button id="btn-presets" class="icon-btn" title="Шаблоны">${SVG_ICONS.bolt}</button>
         <textarea id="chat-input" rows="1" placeholder="Написать сообщение..."></textarea>
@@ -622,41 +1085,80 @@
 
     const doSend = async () => {
       const txt = inp.value.trim();
-      if (!txt) return;
-      inp.value = "";
-      resizeInp();
-      try {
-        await api(`/api/chats/${chatId}/messages`, { method: "POST", body: { text: txt } });
-        haptic("ok");
-        await refreshActiveChat(true);
-      } catch (e) {
-        inp.value = txt;
+      const hasImages = state.pendingImages.some((p) => p.status === "ready" || p.status === "error");
+      if (!txt && !hasImages) return;
+      if (txt) {
+        inp.value = "";
         resizeInp();
-        haptic("err");
-        toast(`⚠️ ${e.message}`);
+        // Сразу показываем своё сообщение, не ждём ответа сервера
+        const j = { id: `local-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`, text: txt, ts: Date.now() };
+        state.justSent.push(j);
+        renderActive(true, true);
+        try {
+          await api(`/api/chats/${chatId}/messages`, { method: "POST", body: { text: txt }, timeout: 45000 });
+          haptic("ok");
+          await refreshActiveChat(true);
+        } catch (e) {
+          state.justSent = state.justSent.filter((x) => x !== j);
+          inp.value = txt;
+          resizeInp();
+          haptic("err");
+          toast(`⚠️ ${e.message}`);
+        }
+        renderActive(true, true);
       }
+      if (hasImages) await sendPendingImages();
     };
     $("btn-send").onclick = doSend;
     inp.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doSend(); }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        if (inp.value.trim() || state.pendingImages.some((p) => p.status === "ready" || p.status === "error")) doSend();
+      }
     });
     $("btn-attach").onclick = () => $("chat-file").click();
-    $("chat-file").onchange = async (e) => {
-      const f = e.target.files && e.target.files[0];
-      e.target.value = "";
-      if (!f) return;
-      toast("⏳ Загружаю фото...");
-      try {
-        const comp = await compressImageToBase64(f);
-        await api(`/api/chats/${chatId}/image`, { method: "POST", body: { image_base64: comp.base64, filename: comp.filename } });
-        haptic("ok");
-        toast("✅ Фото отправлено");
-        await refreshActiveChat(true);
-      } catch (err) {
-        haptic("err");
-        toast(`⚠️ ${err.message}`);
-      }
+
+    // ---- Фото: предпросмотр → отправка. Файлы можно выбрать, вставить из буфера или перетащить ----
+    const takeFiles = (files) => {
+      const imgs = Array.from(files || []).filter((f) => f && /^image\//.test(f.type));
+      if (!imgs.length) return;
+      if (state.activeChatId !== chatId) return;
+      addPendingImages(imgs.slice(0, 6));
+      haptic("light");
     };
+    $("chat-file").onchange = (e) => {
+      const fs = e.target.files;
+      e.target.value = "";
+      takeFiles(fs);
+    };
+    inp.addEventListener("paste", (e) => {
+      const files = e.clipboardData && e.clipboardData.files;
+      if (files && files.length) {
+        e.preventDefault();
+        takeFiles(files);
+      }
+    });
+    if (!view.dataset.dropBound) {
+      view.dataset.dropBound = "1";
+      const hasFiles = (e) => Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+      view.addEventListener("dragover", (e) => {
+        if (!state.activeChatId || !hasFiles(e)) return;
+        e.preventDefault();
+        view.querySelector(".composer").classList.add("drag-over");
+      });
+      view.addEventListener("dragleave", (e) => {
+        const c = view.querySelector(".composer");
+        if (c) c.classList.remove("drag-over");
+      });
+      view.addEventListener("drop", (e) => {
+        const c = view.querySelector(".composer");
+        if (c) c.classList.remove("drag-over");
+        if (state.activeChatId && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          e.preventDefault();
+          takeFiles(e.dataTransfer.files);
+        }
+      });
+    }
     $("btn-presets").onclick = () => {
       const presets = (state.bootstrap && state.bootstrap.presets) || [];
       if (!presets.length) return toast("Шаблоны не заданы");
@@ -680,39 +1182,189 @@
     const cachedChat = getCached(`chat:${chatId}`);
     if (cachedChat && Array.isArray(cachedChat.messages)) {
       state.activeChatMsgs = cachedChat.messages;
-      renderChatMessages($("msg-list"), state.activeChatMsgs, true);
+      renderActive(true, true);
     }
 
     await refreshActiveChat(true);
-    state.pollTimer = setInterval(() => {
-      if (state.activeChatId === chatId) refreshActiveChat(false, true);
-    }, 4500);
+    // Открытый чат обновляется вживую; ввод сообщения обновлению не мешает
+    startLiveRefresh(() => refreshActiveChat(false, true), LIVE.chat, () => false, () => state.activeChatId === chatId);
+  }
+
+  // ---- Прикреплённые фото: панель предпросмотра над полем ввода ----
+  function addPendingImages(files) {
+    const first = state.pendingImages.length === 0;
+    files.forEach((file) => {
+      state.pendingImages.push({
+        id: `img-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+        file,
+        url: URL.createObjectURL(file),
+        status: "ready",
+        error: "",
+        payload: null,
+      });
+    });
+    drawAttachBar();
+    if (first) toast("Фото прикреплено — проверь превью и нажми «Отправить»", 2600);
+  }
+
+  function removePendingImage(id) {
+    const idx = state.pendingImages.findIndex((p) => p.id === id);
+    if (idx < 0 || state.pendingImages[idx].status === "sending") return;
+    URL.revokeObjectURL(state.pendingImages[idx].url);
+    state.pendingImages.splice(idx, 1);
+    drawAttachBar();
+    renderActive(true, true);
+  }
+
+  function drawAttachBar() {
+    const bar = $("attach-bar");
+    if (!bar) return;
+    const items = state.pendingImages;
+    if (!items.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    const busy = items.some((p) => p.status === "sending");
+    const toSend = items.filter((p) => p.status === "ready" || p.status === "error").length;
+    bar.innerHTML = `
+      <div class="attach-thumbs">${items.map((p) => `
+        <div class="attach-thumb ${p.status}" data-pid="${p.id}" title="${esc(p.status === "error" ? p.error : "Открыть превью")}">
+          <img src="${p.url}" alt="" decoding="async" />
+          ${p.status === "sending" ? `<span class="attach-spin"></span>` : ""}
+          ${p.status === "sent" ? `<span class="attach-ok">✓</span>` : ""}
+          ${p.status === "error" ? `<span class="attach-err">!</span>` : ""}
+          ${p.status !== "sending" ? `<button class="attach-x" data-px="${p.id}" title="Убрать">✕</button>` : ""}
+        </div>`).join("")}</div>
+      <div class="attach-actions">
+        <button class="chip-btn" id="attach-clear">Убрать все</button>
+        <button class="chip-btn primary" id="attach-send" ${busy || !toSend ? "disabled" : ""}>${SVG_ICONS.send}<span>${toSend ? `Отправить (${toSend})` : "Отправлено"}</span></button>
+      </div>`;
+    bar.querySelectorAll(".attach-thumb").forEach((el) => {
+      el.onclick = () => {
+        const p = state.pendingImages.find((x) => x.id === el.dataset.pid);
+        if (!p) return;
+        if (p.status === "error") { sendPendingImages(); return; }
+        openLightbox(p.url);
+      };
+    });
+    bar.querySelectorAll("[data-px]").forEach((b) => { b.onclick = (e) => { e.stopPropagation(); removePendingImage(b.dataset.px); }; });
+    const clear = $("attach-clear");
+    if (clear) clear.onclick = () => { state.pendingImages.slice().forEach((p) => removePendingImage(p.id)); };
+    const send = $("attach-send");
+    if (send) send.onclick = () => sendPendingImages();
+  }
+
+  async function sendPendingImages() {
+    const chatId = state.activeChatId;
+    if (!chatId) return;
+    for (const p of state.pendingImages.slice()) {
+      if (p.status !== "ready" && p.status !== "error") continue;
+      if (state.activeChatId !== chatId) return;
+      p.status = "sending";
+      p.error = "";
+      p.afterId = lastChatMsgId();
+      drawAttachBar();
+      renderActive(true, true);
+      try {
+        await uploadPendingImage(chatId, p);
+        p.status = "sent";
+        p.sentAt = Date.now();
+        haptic("ok");
+        await settleSentImage(chatId, p);
+      } catch (err) {
+        p.status = "error";
+        p.error = err.message;
+        haptic("err");
+        toast(`⚠️ Фото не отправлено: ${err.message}`, 5000);
+      }
+      if (state.activeChatId === chatId) {
+        drawAttachBar();
+        renderActive(true, true);
+      }
+    }
+    setTimeout(clearSentImages, 1500);
+  }
+
+  async function uploadPendingImage(chatId, p) {
+    if (!p.payload) p.payload = await compressImageToBase64(p.file);
+    const post = () => api(`/api/chats/${chatId}/image`, {
+      method: "POST",
+      body: { image_base64: p.payload.base64, filename: p.payload.filename },
+      timeout: 90000,
+    });
+    try {
+      await post();
+    } catch (err) {
+      if (!(err.data && err.data.retry_png) || p.triedPng) throw err;
+      // FunPay не принял JPEG — пересобираем то же фото в PNG и пробуем ещё раз
+      p.triedPng = true;
+      p.payload = await compressImageToBase64(p.file, 1280, 0.9, "png");
+      await post();
+    }
+  }
+
+  // Ждём, пока отправленное фото появится в истории FunPay, — тогда убираем «оптимистичный» пузырь
+  async function settleSentImage(chatId, p) {
+    for (let i = 0; i < 3; i++) {
+      await refreshActiveChat(true);
+      const lastImg = (state.activeChatMsgs || []).filter((m) => m.from_me && m.image).slice(-1)[0];
+      if (lastImg && Number(lastImg.id) > Number(p.afterId || 0)) {
+        p.settled = true;
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 700));
+    }
+    return false;
+  }
+
+  function clearSentImages() {
+    const now = Date.now();
+    let changed = false;
+    state.pendingImages.slice().forEach((p) => {
+      if (p.status === "sent" && (p.settled || now - (p.sentAt || 0) > 8000)) {
+        URL.revokeObjectURL(p.url);
+        state.pendingImages.splice(state.pendingImages.indexOf(p), 1);
+        changed = true;
+      }
+    });
+    if (changed) {
+      drawAttachBar();
+      renderActive(true, true);
+    }
   }
 
   async function refreshActiveChat(scrollBottom = false, silent = false) {
     const cid = state.activeChatId;
     if (!cid) return;
     try {
-      const data = await api(`/api/chats/${cid}/messages`);
+      const data = await api(`/api/chats/${cid}/messages`, { timeout: silent ? 20000 : 45000 });
       if (state.activeChatId !== cid) return;
       state.activeChatName = data.chat_name || state.activeChatName;
-      if (data.avatar && topAvatar) {
-        topAvatar.innerHTML = renderAvatar(state.activeChatName, data.avatar, 36);
+      if (data.avatar) state.activeChatAvatar = data.avatar;
+      const avSig = `${state.activeChatName}|${state.activeChatAvatar || ""}`;
+      if (topAvatar && avSig !== state.topAvatarSig) {
+        state.topAvatarSig = avSig;
+        topAvatar.innerHTML = renderAvatar(state.activeChatName, state.activeChatAvatar || "", 36);
         topAvatar.classList.remove("hidden");
       }
       const subParts = [];
+      if (data.online) subParts.push("🟢 В сети");
+      else if (data.online_status) subParts.push(`⚪ ${data.online_status}`);
+      if (data.tag) subParts.push(`${data.tag_emoji || "🏷"} ${data.tag_label || NOTE_TAG_LABEL[data.tag] || data.tag}`);
       if (data.escalated) subParts.push("SOS • зовёт продавца");
       if (data.ai_paused_sec > 0) subParts.push(`AI на паузе ${Math.ceil(data.ai_paused_sec / 60)} мин`);
       if (data.ai_muted_sec > 0) subParts.push(`AI замьючен`);
       if (data.banned) subParts.push("Забанен");
+      state.activeChatNote = { note: data.note || "", tag: data.tag || "", tag_label: data.tag_label || "" };
       topTitle.textContent = state.activeChatName;
       topSub.textContent = subParts.join(" • ") || "FunPay чат";
 
       const prevCount = state.activeChatMsgs.length;
       state.activeChatMsgs = data.messages || [];
       setCached(`chat:${cid}`, data);
-      const box = $("msg-list");
-      renderChatMessages(box, state.activeChatMsgs, scrollBottom || state.activeChatMsgs.length > prevCount);
+      renderActive(scrollBottom || state.activeChatMsgs.length > prevCount);
     } catch (e) {
       if (!silent && !state.activeChatMsgs.length) toast(`⚠️ ${e.message}`);
     }
@@ -759,12 +1411,19 @@
   function openChatActionsModal(chatId, buyerName) {
     openModal(`Действия — ${buyerName}`, `
       <div style="display:flex;flex-direction:column;gap:8px">
+        <button class="btn secondary" id="btn-chat-note">📝 Заметка / метка по чату</button>
+        <button class="btn secondary" id="btn-chat-refund">💸 Вернуть деньги (последний заказ)</button>
         <button class="btn secondary" data-ai="pause">⏸ Пауза AI в этом чате (30 мин)</button>
         <button class="btn secondary" data-ai="resume">▶️ Включить / сбросить паузу AI</button>
         <button class="btn secondary" data-ai="mute">🔇 Замьютить AI на 1 час</button>
         <button class="btn danger" id="btn-ban-toggle">🚫 Забанить покупателя</button>
         <a class="btn secondary" style="text-align:center;text-decoration:none" target="_blank" href="https://funpay.com/chat/?node=${chatId}">🔗 Открыть на FunPay</a>
       </div>`, (body) => {
+      $("btn-chat-note").onclick = () => {
+        const cur = state.activeChatNote || {};
+        openChatNoteModal(chatId, buyerName, cur);
+      };
+      $("btn-chat-refund").onclick = () => openLastOrderRefundModal(chatId, buyerName);
       body.querySelectorAll("[data-ai]").forEach((b) => {
         b.onclick = async () => {
           try {
@@ -791,7 +1450,7 @@
     setHeader("Заказы", "Продажи и покупки", `<button class="icon-btn" id="ord-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("ord-ref").onclick = () => renderOrdersTab(true);
 
-    view.innerHTML = `
+    setViewHtml(`
       <div class="sticky-tools">
         <div class="pills" style="padding-top:0;margin-bottom:8px">
           <button class="pill ${state.ordersType === "sales" ? "active" : ""}" data-t="sales">💰 Продажи</button>
@@ -806,7 +1465,7 @@
         </div>
       </div>
       <div id="orders-list"><div class="center-msg">Загружаю заказы...</div></div>
-    `;
+    `, true);
     let deb;
     $("ord-q").oninput = (e) => {
       state.ordersQuery = e.target.value;
@@ -820,15 +1479,17 @@
       b.onclick = () => { state.ordersState = b.dataset.s; renderOrdersTab(false); };
     });
     await loadOrders(force);
+    // Новые заказы и смена статусов появляются в списке сами
+    startLiveRefresh(() => loadOrders(false, true), LIVE.orders, typingGuard, onTab("orders"));
   }
 
   function drawOrdersList(box) {
     if (!box) return;
     if (!state.ordersList.length) {
-      box.innerHTML = `<div class="center-msg">Заказов не найдено</div>`;
+      redrawStable(box, "none", `<div class="center-msg">Заказов не найдено</div>`);
       return;
     }
-    box.innerHTML = state.ordersList.map((o) => {
+    const changed = redrawStable(box, JSON.stringify([state.ordersType, state.ordersList]), state.ordersList.map((o) => {
       const stCls = o.state === "paid" ? "pause" : (o.state === "refunded" ? "esc" : "ok");
       const stLbl = o.status_text || (o.state === "paid" ? "Оплачен" : o.state === "refunded" ? "Возврат" : "Закрыт");
       const who = state.ordersType === "sales" ? o.buyer : o.seller;
@@ -841,45 +1502,60 @@
           <div class="small" style="margin:3px 0">${esc(o.description)}</div>
           <div class="small muted">${esc(who)} • ${esc(o.date)}${o.creds_preview ? ` • 🔑 ${esc(o.creds_preview)}` : ""}</div>
         </div>`;
-    }).join("");
+    }).join(""));
+    if (!changed) return;
     box.querySelectorAll("[data-oid]").forEach((el) => {
       el.onclick = () => openOrderDetail(el.dataset.oid);
     });
   }
 
-  async function loadOrders(force = false) {
+  async function loadOrders(force = false, silent = false) {
     const box = $("orders-list");
     if (!box) return;
     const qTrim = state.ordersQuery.trim();
     const cKey = `orders:${state.ordersType}:${state.ordersState}`;
     const cached = !force && !qTrim ? getCached(cKey) : null;
-    if (cached) {
+    if (cached && !silent) {
       state.ordersList = cached.orders || [];
       drawOrdersList(box);
     }
     try {
-      const d = await api(`/api/orders?type=${state.ordersType}&state=${state.ordersState}&q=${encodeURIComponent(state.ordersQuery)}&refresh=${force ? 1 : 0}`);
+      const d = await api(`/api/orders?type=${state.ordersType}&state=${state.ordersState}&q=${encodeURIComponent(state.ordersQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
       if (!qTrim) setCached(cKey, d);
       if (state.tab === "orders" && !state.subView) {
         state.ordersList = d.orders || [];
         drawOrdersList($("orders-list"));
       }
     } catch (e) {
-      if (!cached && $("orders-list")) {
-        $("orders-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!silent && !cached && $("orders-list")) {
+        redrawStable($("orders-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
     }
   }
 
-  async function openOrderDetail(orderId) {
-    haptic("light");
-    stopPolling();
-    state.subView = { type: "order", orderId };
-    view.classList.remove("chat-mode");
-    setHeader(`Заказ #${orderId}`, "Загружаю детали...", "", true);
-    view.innerHTML = `<div class="center-msg">Загружаю заказ #${esc(orderId)}...</div>`;
+  // В карточке заказа черновик ответа на отзыв: не перерисовываем, пока он не сохранён
+  function orderDraftGuard() {
+    if (typingGuard()) return true;
+    const ta = $("rev-reply-txt");
+    return Boolean(ta && ta.value !== (ta.dataset.orig || ""));
+  }
+
+  async function openOrderDetail(orderId, silent = false) {
+    if (!silent) {
+      haptic("light");
+      stopPolling();
+      state.listScroll = view.scrollTop;
+      state.subView = { type: "order", orderId };
+      view.classList.remove("chat-mode");
+      setHeader(`Заказ #${orderId}`, "Загружаю детали...", "", true);
+      view.innerHTML = `<div class="center-msg">Загружаю заказ #${esc(orderId)}...</div>`;
+    }
     try {
-      const o = await api(`/api/orders/${encodeURIComponent(orderId)}`);
+      const o = await api(`/api/orders/${encodeURIComponent(orderId)}`, { timeout: silent ? 25000 : 60000 });
+      const oSig = JSON.stringify(o);
+      // Фоновый опрос ничего не поменял — карточку (и её прокрутку) не трогаем
+      if (silent && state.orderSig === oSig && $("btn-ord-ticket")) return;
+      state.orderSig = oSig;
       setHeader(`Заказ #${o.id}`, `${o.status} • ${o.sum} ${o.currency}`, "", true);
       const credsHtml = (o.credentials || []).map((c) => `
         <div class="cred-box">
@@ -902,7 +1578,7 @@
           </div>
         </div>` : "";
 
-      view.innerHTML = `
+      setViewHtml(`
         <div class="card">
           <div class="card-title">${esc(o.title || "Заказ")}</div>
           <div class="card-row"><span class="muted">Покупатель</span><b>${esc(o.buyer)}</b></div>
@@ -919,11 +1595,21 @@
           <div class="card-title">🔑 Данные аккаунта / автовыдача</div>
           ${credsHtml || `<div class="small muted">${o.raw_delivery ? esc(o.raw_delivery) : "Нет распарсенных данных"}</div>`}
         </div>
+        <div class="card">
+          <div class="card-title">📝 Заметка по заказу ${o.tag ? `<span class="tag ${o.tag === "done" ? "ok" : "pause"}">${esc(o.tag_emoji || "")} ${esc(o.tag_label || "")}</span>` : ""}</div>
+          <div class="small ${o.note ? "" : "muted"}">${o.note ? esc(o.note) : "Заметки нет — добавь, например: «замена выдана 03.12, спор закрыт». ИИ видит её в чате покупателя."}</div>
+          <div class="row-actions" style="margin-top:8px">
+            <button class="chip-btn" id="btn-ord-note">📝 ${o.note || o.tag ? "Изменить заметку" : "Добавить заметку"}</button>
+          </div>
+        </div>
         ${revHtml}
-      `;
+      `);
       view.querySelectorAll("[data-copy]").forEach((b) => { b.onclick = () => copyText(b.dataset.copy, b.dataset.lbl); });
       if ($("btn-ord-chat")) $("btn-ord-chat").onclick = () => openChat(Number(o.chat_id), o.buyer);
       $("btn-ord-ticket").onclick = () => openNewTicketModal(o.id, o.buyer);
+      if ($("btn-ord-note")) {
+        $("btn-ord-note").onclick = () => openNoteModal("orders", o.id, `заказ #${o.id}`, { note: o.note || "", tag: o.tag || "" }, () => openOrderDetail(o.id));
+      }
       if ($("btn-ord-refund")) {
         $("btn-ord-refund").onclick = () => openModal("Подтвердить возврат", `
           <p>Вернуть покупателю <b>${esc(o.buyer)}</b> сумму <b>${o.sum} ${esc(o.currency)}</b> по заказу <b>#${esc(o.id)}</b>?</p>
@@ -959,7 +1645,16 @@
           } catch (e) { toast(`⚠️ ${e.message}`); }
         };
       }
+      if ($("rev-reply-txt")) $("rev-reply-txt").dataset.orig = $("rev-reply-txt").value;
+      // Статус заказа и отзыв появляются сами, пока карточка открыта
+      startLiveRefresh(
+        () => openOrderDetail(orderId, true),
+        LIVE.order,
+        orderDraftGuard,
+        () => Boolean(state.subView) && state.subView.type === "order" && state.subView.orderId === orderId,
+      );
     } catch (e) {
+      if (silent) return;
       view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
     }
   }
@@ -970,7 +1665,7 @@
     $("lot-ref").onclick = () => renderLotsTab(true);
     $("lot-new").onclick = openNewLotPicker;
 
-    view.innerHTML = `
+    setViewHtml(`
       <div class="sticky-tools">
         <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
           <button class="chip-btn success" id="btn-raise-all">⬆️ Поднять все</button>
@@ -985,7 +1680,7 @@
         </div>
       </div>
       <div id="lots-list"><div class="center-msg">Загружаю лоты Black Russia...</div></div>
-    `;
+    `, true);
     $("lot-q").oninput = (e) => { state.lotsQuery = e.target.value; drawLots(); };
     view.querySelectorAll("[data-ls]").forEach((p) => {
       p.onclick = () => { state.lotsState = p.dataset.ls; renderLotsTab(false); };
@@ -1000,15 +1695,22 @@
     };
     $("btn-bulk-price").onclick = openBulkPriceModal;
 
+    await loadLots(force);
+    // Лоты обновляются сами: проданные/удалённые исчезают, количество в шапке актуальное
+    startLiveRefresh(() => loadLots(false, true), LIVE.lots, typingGuard, onTab("lots"));
+  }
+
+  async function loadLots(force = false, silent = false) {
+    if (!$("lots-list")) return;
     const cKey = `lots:br:${state.lotsState}`;
     const cached = !force ? getCached(cKey) : null;
-    if (cached) {
+    if (cached && !silent) {
       state.lotsData = cached;
       topSub.textContent = `Black Russia • ${cached.total} шт.`;
       drawLots();
     }
     try {
-      const fresh = await api(`/api/lots?scope=br&state=${state.lotsState}&refresh=${force ? 1 : 0}`);
+      const fresh = await api(`/api/lots?scope=br&state=${state.lotsState}&refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 60000 });
       setCached(cKey, fresh);
       if (state.tab === "lots" && !state.subView) {
         state.lotsData = fresh;
@@ -1016,8 +1718,8 @@
         drawLots();
       }
     } catch (e) {
-      if (!cached && $("lots-list")) {
-        $("lots-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!silent && !cached && $("lots-list")) {
+        redrawStable($("lots-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
     }
   }
@@ -1031,10 +1733,10 @@
       return !q || l.title.toLowerCase().includes(q) || l.server.toLowerCase().includes(q) || nTitle.toLowerCase().includes(q) || String(l.id).includes(q);
     });
     if (!list.length) {
-      box.innerHTML = `<div class="center-msg">Лотов Black Russia не найдено</div>`;
+      redrawStable(box, `none:${q}`, `<div class="center-msg">Лотов Black Russia не найдено</div>`);
       return;
     }
-    box.innerHTML = list.map((l) => {
+    const changed = redrawStable(box, JSON.stringify([q, [...state.lotsSelected], list.map((l) => [l.id, l.title, l.price, l.buyer_price_str, l.server, l.node_title, l.amount, l.active, l.is_empty])]), list.map((l) => {
       const nTitle = (l.node_title && l.node_title !== "Ваши предложения") ? l.node_title : "Аккаунты Black Russia";
       return `
       <div class="card" style="display:flex;gap:10px;align-items:flex-start">
@@ -1054,7 +1756,8 @@
           </div>
         </div>
       </div>`;
-    }).join("");
+    }).join(""));
+    if (!changed) return;
     box.querySelectorAll("[data-chk]").forEach((cb) => {
       cb.onchange = () => {
         const lid = Number(cb.dataset.chk);
@@ -1067,37 +1770,72 @@
     });
   }
 
-  async function renderBlruQueueView(force = false) {
-    setHeader("Автовыставление • BlRu", "Очередь и настройки 24/7", `<button class="chip-btn" id="blru-sync-info">🔗 ПК</button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
-    $("lot-ref").onclick = () => renderBlruQueueView(true);
-    $("blru-sync-info").onclick = openBlruSyncModal;
+  // 0 = уровень аккаунта не распознан ПК — показываем как «LVL ?», чтобы не путать с реальным нулём
+  function blruLvlLabel(lv) {
+    return Number(lv) === 0 ? "LVL ?" : `${lv} LVL`;
+  }
 
-    const cached = !force ? (state.blruState || getCached("blru:state")) : null;
-    if (cached) {
-      state.blruState = cached;
-      updateBlruBadge(cached);
-      drawBlruQueueShell(cached);
-    } else {
-      view.innerHTML = `<div class="center-msg">Загружаю базу аккаунтов BlRu...</div>`;
+  // Значения полей настроек 24/7 на момент отрисовки: если отличаются — пользователь
+  // прямо сейчас их правит, и живое обновление не должно перерисовывать форму у него под руками
+  const BLRU_CFG_FIELDS = "#blru-enabled, #blru-base-price, #blru-max-slots, [data-lp], #blru-order, #blru-min-bal, #blru-interval, #blru-tpl";
+
+  function blruFormSignature() {
+    return Array.from(view.querySelectorAll(BLRU_CFG_FIELDS))
+      .map((el) => (el.type === "checkbox" ? (el.checked ? "1" : "0") : String(el.value || "")))
+      .join("\u0001");
+  }
+
+  function blruLiveGuard() {
+    return typingGuard() || blruFormSignature() !== state.blruSig;
+  }
+
+  const onBlruTab = () => (state.tab === "blru" || (state.tab === "lots" && state.lotsMode === "blru")) && !state.subView;
+
+  async function renderBlruQueueView(force = false, silent = false) {
+    if (!silent) {
+      setHeader("Автовыставление • BlRu", "Очередь и настройки 24/7", `<button class="chip-btn" id="blru-sync-info">🔗 ПК</button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+      $("lot-ref").onclick = () => renderBlruQueueView(true);
+      $("blru-sync-info").onclick = openBlruSyncModal;
+
+      const cached = !force ? (state.blruState || getCached("blru:state")) : null;
+      if (cached) {
+        state.blruState = cached;
+        updateBlruBadge(cached);
+        drawBlruQueueShell(cached);
+      } else {
+        view.innerHTML = `<div class="center-msg">Загружаю базу аккаунтов BlRu...</div>`;
+      }
     }
     try {
-      const fresh = await api("/api/blru/state");
+      const fresh = await api("/api/blru/state", { timeout: silent ? 15000 : 45000 });
       state.blruState = fresh;
       setCached("blru:state", fresh);
       updateBlruBadge(fresh);
-      if ((state.tab === "blru" || (state.tab === "lots" && state.lotsMode === "blru")) && !state.subView) {
+      if (onBlruTab()) {
         drawBlruQueueShell(fresh);
       }
     } catch (e) {
-      if (!cached) {
+      if (silent) return;
+      if (!state.blruState && !$("blru-list")) {
         view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
       } else {
         toast(`⚠️ ${e.message}`);
       }
     }
+    // Очередь живёт сама: новые аккаунты с ПК, выставленные лоты и ошибки видны сразу
+    startLiveRefresh(() => renderBlruQueueView(false, true), LIVE.blru, blruLiveGuard, onBlruTab);
   }
 
   function drawBlruQueueShell(data) {
+    const hadQFocus = document.activeElement && document.activeElement.id === "blru-q";
+    // Экран целиком выводится из данных: если они не изменились — ничего не перерисовываем
+    // (и не сбиваем прокрутку, несохранённые правки полей и открытый «Ещё настройки»)
+    const shellSig = JSON.stringify([
+      data.accounts, data.counts, data.settings, data.events, data.pending_deletions,
+      state.blruFilter, state.blruLevelFilter, state.blruQuery, state.blruAdvOpen,
+    ]);
+    if (state.shellSig === shellSig && $("blru-list") && view.contains($("blru-list"))) return;
+    state.shellSig = shellSig;
     const st = data.settings || {};
     const cnt = data.counts || {};
     const lvlCounts = cnt.level_counts || {};
@@ -1107,7 +1845,12 @@
     Object.keys(lvlCounts).forEach((k) => { const n = Number(k); if (n > 0) allLevelsSet.add(n); });
     Object.keys(lvlPrices).forEach((k) => { const n = Number(k); if (n > 0) allLevelsSet.add(n); });
     allowedLvls.forEach((n) => { if (n > 0) allLevelsSet.add(n); });
+    // 0 = уровень не распознан ПК: чип нужен, чтобы такие аккаунты можно было включить в фильтр
+    if ((data.accounts || []).some((a) => Number(a.level || 0) === 0)) allLevelsSet.add(0);
     const allLevels = Array.from(allLevelsSet).sort((a, b) => a - b);
+    const readyTotal = cnt.ready || 0;
+    const readyEligible = cnt.eligible_ready ?? readyTotal;
+    const skippedCnt = Math.max(0, readyTotal - readyEligible);
 
     const statusMap = {
       ready: { label: "В очереди", cls: "" },
@@ -1118,11 +1861,12 @@
       error: { label: "Ошибка", cls: "esc" },
     };
 
-    view.innerHTML = `
+    setViewHtml(`
       <div class="sticky-tools no-sticky">
         <input id="blru-q" class="search-input" type="text" placeholder="Поиск по нику, серверу или заказу..." value="${esc(state.blruQuery)}" />
         <div class="pills pills-wrap">
-          <button class="pill ${state.blruFilter === "ready" ? "active" : ""}" data-bf="ready">В очереди (${cnt.ready || 0})</button>
+          <button class="pill ${state.blruFilter === "ready" ? "active" : ""}" data-bf="ready">В очереди (${readyEligible})</button>
+          ${skippedCnt ? `<button class="pill ${state.blruFilter === "skipped" ? "active" : ""}" data-bf="skipped">⏸ Не под фильтр (${skippedCnt})</button>` : ""}
           <button class="pill ${state.blruFilter === "on_sale" ? "active" : ""}" data-bf="on_sale">На продаже (${cnt.on_sale || 0})</button>
           <button class="pill ${state.blruFilter === "sold" ? "active" : ""}" data-bf="sold">Проданы (${cnt.sold || 0})</button>
           <button class="pill ${state.blruFilter === "other" ? "active" : ""}" data-bf="other">Пауза / Ошибки (${(cnt.paused || 0) + (cnt.error || 0) + (cnt.refunded || 0)})</button>
@@ -1133,7 +1877,7 @@
           ${allLevels.map((lv) => {
             const lc = lvlCounts[String(lv)];
             const qCnt = lc ? ` (${lc.ready}/${lc.total})` : "";
-            return `<button class="pill ${String(state.blruLevelFilter) === String(lv) ? "active" : ""}" data-blf="${lv}">${lv} LVL${qCnt}</button>`;
+            return `<button class="pill ${String(state.blruLevelFilter) === String(lv) ? "active" : ""}" data-blf="${lv}">${blruLvlLabel(lv)}${qCnt}</button>`;
           }).join("")}
         </div>
       </div>
@@ -1142,7 +1886,7 @@
         <div class="switch-row" style="padding-top:0">
           <div>
             <b>🤖 Автовыставление 24/7</b>
-            <div class="small muted">Под фильтр сейчас: <b>${cnt.eligible_ready ?? cnt.ready ?? 0}</b> из ${cnt.ready || 0} в очереди</div>
+            <div class="small muted">Под фильтр сейчас: <b>${readyEligible}</b> в очереди${skippedCnt ? ` · <b>${skippedCnt}</b> не ${skippedCnt === 1 ? "проходит" : "проходят"} фильтр` : ""}</div>
           </div>
           <input id="blru-enabled" type="checkbox" ${st.enabled ? "checked" : ""} />
         </div>
@@ -1152,7 +1896,7 @@
           <div style="display:flex;flex-wrap:wrap;gap:6px">
             <button class="lvl-chip ${allowedLvls.length === 0 ? "active" : ""}" data-alvl="all">Все уровни</button>
             ${allLevels.map((lv) => `
-              <button class="lvl-chip ${allowedLvls.includes(lv) ? "active" : ""}" data-alvl="${lv}">${lv} LVL</button>
+              <button class="lvl-chip ${allowedLvls.includes(lv) ? "active" : ""}" data-alvl="${lv}">${blruLvlLabel(lv)}</button>
             `).join("")}
           </div>
         </div>
@@ -1171,7 +1915,7 @@
         <div style="margin-top:10px">
           <div class="small muted" style="font-weight:600">💰 Своя цена для каждого уровня (пусто = базовая ${esc(st.base_price || 30)} ₽):</div>
           <div class="lvl-price-grid">
-            ${allLevels.slice(0, 6).map((lv) => `
+            ${allLevels.filter((lv) => lv > 0).slice(0, 6).map((lv) => `
               <div class="lvl-price-item">
                 <span class="small"><b>${lv} LVL</b></span>
                 <input type="number" inputmode="numeric" min="0" max="99999" data-lp="${lv}" value="${esc(lvlPrices[String(lv)] || "")}" placeholder="${esc(st.base_price || 30)}" />
@@ -1205,7 +1949,7 @@
             </div>
             <div class="field" style="margin-bottom:4px">
               <label>Свой шаблон лота (пусто = стандартный)</label>
-              <textarea id="blru-tpl" style="min-height:70px" placeholder="Оставь пустым для стандартного шаблона">{${""}</textarea>
+              <textarea id="blru-tpl" style="min-height:70px" placeholder="Оставь пустым для стандартного шаблона"></textarea>
             </div>
           </div>
         </details>
@@ -1231,9 +1975,18 @@
             ${(data.events || []).slice(0, 10).map((ev) => `<div><b>${esc((ev.time || "").slice(11, 16))}</b> · ${esc(ev.text)}</div>`).join("")}
           </div>
         </div>` : ""}
-    `;
+    `);
     if ($("blru-tpl")) $("blru-tpl").value = st.lot_template || "";
     if ($("blru-adv")) $("blru-adv").ontoggle = (e) => { state.blruAdvOpen = e.target.open; };
+    // Пустая строка поиска была в фокусе (открыта клавиатура) — возвращаем фокус, чтобы её не закрыло
+    if (hadQFocus) {
+      const qEl = $("blru-q");
+      if (qEl) {
+        qEl.focus();
+        const pos = qEl.value.length;
+        try { qEl.setSelectionRange(pos, pos); } catch (_) {}
+      }
+    }
 
     view.querySelectorAll("[data-bf]").forEach((p) => {
       p.onclick = () => {
@@ -1262,7 +2015,7 @@
         try {
           await api("/api/blru/settings", { method: "POST", body: { allowed_levels: next } });
           haptic("ok");
-          toast(next.length ? `🎯 Уровни: ${next.join(", ")} LVL` : "🎯 Выставляются все уровни");
+          toast(next.length ? `🎯 Уровни: ${next.map(blruLvlLabel).join(", ")}` : "🎯 Выставляются все уровни");
           renderBlruQueueView(true);
         } catch (err) { toast(`⚠️ ${err.message}`); }
       };
@@ -1421,6 +2174,7 @@
     };
 
     drawBlruList(data, statusMap);
+    state.blruSig = blruFormSignature();
   }
 
   function drawBlruList(data, statusMap = null) {
@@ -1438,6 +2192,11 @@
     const list = (data.accounts || []).filter((a) => {
       if (state.blruFilter === "other") {
         if (!["paused", "error", "refunded"].includes(a.status)) return false;
+      } else if (state.blruFilter === "ready") {
+        // В очереди показываем только тех, кого 24/7 реально возьмёт следующим
+        if (a.status !== "ready" || a.eligible === false) return false;
+      } else if (state.blruFilter === "skipped") {
+        if (a.status !== "ready" || a.eligible !== false) return false;
       } else if (state.blruFilter !== "all" && a.status !== state.blruFilter) {
         return false;
       }
@@ -1453,19 +2212,25 @@
       );
     });
     if (!list.length) {
-      box.innerHTML = `<div class="center-msg">Нет аккаунтов в этой категории</div>`;
+      const emptyMsg = state.blruFilter === "ready"
+        ? "Очередь пуста — новые аккаунты с ПК попадут сюда сами и выставятся автоматически"
+        : (state.blruFilter === "skipped" ? "Все аккаунты из очереди проходят фильтр" : "Нет аккаунтов в этой категории");
+      redrawStable(box, `none:${emptyMsg}`, `<div class="center-msg">${emptyMsg}</div>`);
       return;
     }
-    box.innerHTML = list.map((a) => {
-      const stInfo = map[a.status] || { label: a.status, cls: "" };
-      const pTag = a.price_source === "custom" ? "своя цена" : (a.price_source === "level" ? `цена ${a.level} LVL` : "");
-      const skippedNote = a.status === "ready" && a.eligible === false ? `<div class="small" style="color:var(--warn);margin-top:3px">⏸ Не проходит текущий фильтр 24/7</div>` : "";
+    const changed = redrawStable(box, JSON.stringify(list), list.map((a) => {
+      const isOffFilter = a.status === "ready" && a.eligible === false;
+      const stInfo = isOffFilter ? { label: "Вне фильтра", cls: "pause" } : (map[a.status] || { label: a.status, cls: "" });
+      const pTag = a.price_source === "custom" ? "своя цена" : (a.price_source === "level" ? `цена ${blruLvlLabel(a.level)}` : "");
+      const skippedNote = a.status === "ready" && a.eligible === false
+        ? `<div class="small" style="color:var(--warn);margin-top:3px">⏸ Не под фильтр 24/7 (${Number(a.level || 0) === 0 ? "уровень не распознан — включи «LVL ?»" : "уровень или баланс вне фильтра"}). 24/7 его не тронет, выставить можно вручную.</div>`
+        : "";
       return `
         <div class="card">
           <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
             <div>
               <div class="card-title" style="font-size:15px">${esc(a.nickname)} <span class="muted">• ${esc(a.server)}</span></div>
-              <div class="small muted">LVL ${esc(a.level)} • Баланс: ${esc(a.money_str)}${a.property_str && a.property_str !== "0К" ? ` • Имущка: ${esc(a.property_str)}` : ""}</div>
+              <div class="small muted">${Number(a.level || 0) === 0 ? "LVL ? (не распознан)" : `LVL ${esc(a.level)}`} • Баланс: ${esc(a.money_str)}${a.property_str && a.property_str !== "0К" ? ` • Имущка: ${esc(a.property_str)}` : ""}</div>
               ${a.bonuses && a.bonuses !== "без бонусов" ? `<div class="small muted">${esc(a.bonuses)}</div>` : ""}
             </div>
             <div style="text-align:right;white-space:nowrap">
@@ -1487,7 +2252,8 @@
           </div>
         </div>
       `;
-    }).join("");
+    }).join(""));
+    if (!changed) return;
 
     box.querySelectorAll("[data-bp-price]").forEach((b) => {
       b.onclick = () => {
@@ -1824,10 +2590,10 @@
   function drawTicketsList(box) {
     if (!box) return;
     if (!state.tickets.length) {
-      box.innerHTML = `<div class="center-msg">Заявок пока нет</div>`;
+      redrawStable(box, "none", `<div class="center-msg">Заявок пока нет</div>`);
       return;
     }
-    box.innerHTML = state.tickets.map((t) => {
+    const changed = redrawStable(box, JSON.stringify(state.tickets), state.tickets.map((t) => {
       const stCls = /решен|закрыт/i.test(t.status) ? "ok" : /ожидан/i.test(t.status) ? "pause" : "esc";
       return `
         <div class="card" data-tid="${t.id}" style="cursor:pointer">
@@ -1837,7 +2603,8 @@
           </div>
           <div class="small" style="margin-top:3px">${esc(t.subject)}</div>
         </div>`;
-    }).join("");
+    }).join(""));
+    if (!changed) return;
     box.querySelectorAll("[data-tid]").forEach((el) => {
       el.onclick = () => openTicketDetail(Number(el.dataset.tid));
     });
@@ -1847,28 +2614,36 @@
     setHeader("Запросы", "support.funpay.com", `<button class="chip-btn primary" id="t-new">${SVG_ICONS.plus}<span>Заявка</span></button><button class="icon-btn" id="t-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("t-ref").onclick = () => renderTicketsTab(true);
     $("t-new").onclick = () => openNewTicketModal("", "");
-    view.innerHTML = `<div id="tickets-list"><div class="center-msg">Загружаю заявки...</div></div>`;
+    setViewHtml(`<div id="tickets-list"><div class="center-msg">Загружаю заявки...</div></div>`, true);
+    await loadTickets(force);
+    startLiveRefresh(() => loadTickets(false, true), LIVE.tickets, typingGuard, onTab("tickets"));
+  }
+
+  async function loadTickets(force = false, silent = false) {
+    if (!$("tickets-list")) return;
     const cached = !force ? getCached("tickets") : null;
-    if (cached) {
+    if (cached && !silent) {
       state.tickets = cached.tickets || [];
       drawTicketsList($("tickets-list"));
     }
     try {
-      const d = await api(`/api/tickets?refresh=${force ? 1 : 0}`);
+      const d = await api(`/api/tickets?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 60000 });
       setCached("tickets", d);
       if (state.tab === "tickets" && !state.subView) {
         state.tickets = d.tickets || [];
         drawTicketsList($("tickets-list"));
       }
     } catch (e) {
-      if (!cached && $("tickets-list")) {
-        $("tickets-list").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!silent && !cached && $("tickets-list")) {
+        redrawStable($("tickets-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
     }
   }
 
   async function openTicketDetail(ticketId) {
     haptic("light");
+    stopPolling();
+    state.listScroll = view.scrollTop;
     state.subView = { type: "ticket", ticketId };
     setHeader(`Заявка #${ticketId}`, "support.funpay.com", "", true);
     view.innerHTML = `<div class="center-msg">Загружаю переписку тикета #${ticketId}...</div>`;
@@ -1969,7 +2744,7 @@
     $("m-settings").onclick = () => { state.moreSub = "settings"; renderMoreTab(false); };
     $("m-ref").onclick = () => renderMoreTab(true);
 
-    view.innerHTML = `
+    setViewHtml(`
       <div class="sticky-tools">
         <div class="pills pills-wrap" style="padding-top:0">
           <button class="pill ${state.moreSub === "overview" ? "active" : ""}" data-ms="overview">📊 Профиль</button>
@@ -1980,9 +2755,9 @@
         </div>
       </div>
       <div id="more-body"><div class="center-msg">Загружаю...</div></div>
-    `;
+    `, true);
     view.querySelectorAll("[data-ms]").forEach((b) => {
-      b.onclick = () => { state.moreSub = b.dataset.ms; renderMoreTab(false); };
+      b.onclick = () => { haptic("light"); stopPolling(); state.subView = null; state.activeChatId = null; view.scrollTop = 0; state.moreSub = b.dataset.ms; renderMoreTab(false); };
     });
 
     if (state.moreSub === "overview") await drawProfileOverview(force);
@@ -1990,6 +2765,22 @@
     else if (state.moreSub === "reviews") await drawReviews(force);
     else if (state.moreSub === "settings") drawSettings();
     else await drawBotControl();
+
+    // Профиль, финансы и управление ботом обновляются сами, пока экран открыт
+    const sub = state.moreSub;
+    const here = () => onTab("more")() && state.moreSub === sub;
+    if (sub === "overview") startLiveRefresh(() => drawProfileOverview(false, true), LIVE.stats, typingGuard, here);
+    else if (sub === "finance") startLiveRefresh(() => drawFinance(false, true), LIVE.stats, typingGuard, here);
+    else if (sub === "reviews") startLiveRefresh(() => drawReviews(false, true), LIVE.stats, typingGuard, here);
+    else if (sub === "bot") startLiveRefresh(() => drawBotControl(true), LIVE.bot, botControlGuard, here);
+  }
+
+  // Пока идёт тест ответа ИИ (ввели фразу или читают результат) — панель не перерисовываем
+  function botControlGuard() {
+    if (typingGuard()) return true;
+    const q = $("ai-test-in");
+    const out = $("ai-test-out");
+    return Boolean((q && String(q.value || "").trim()) || (out && String(out.textContent || "").trim()));
   }
 
   function renderProfileBox(box, p) {
@@ -2000,7 +2791,7 @@
     const wkSum = wk.revenue ?? wk.sum ?? 0;
     const moSum = mo.revenue ?? mo.sum ?? 0;
     const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
-    box.innerHTML = `
+    redrawStable(box, JSON.stringify(p), `
       <div class="card">
         <div style="display:flex;align-items:center;gap:12px">
           ${renderAvatar(p.username || "FP", p.avatar || "", 52)}
@@ -2027,25 +2818,26 @@
           ? p.top_servers.map((s) => `<div class="card-row"><span>${esc(s.server)}</span><b>${s.count} шт • ${Math.round((s.revenue ?? s.sum) || 0)} ₽</b></div>`).join("")
           : `<div class="small muted">Нет данных</div>`}
       </div>
-    `;
+    `);
   }
 
-  async function drawProfileOverview(force) {
+  async function drawProfileOverview(force, silent = false) {
     const box = $("more-body");
+    if (!box) return;
     const cached = !force ? (state.profile || getCached("profile")) : null;
-    if (cached) {
+    if (cached && !silent) {
       state.profile = cached;
       renderProfileBox(box, cached);
     }
     try {
-      const p = await api(`/api/profile?refresh=${force ? 1 : 0}`);
+      const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 30000 : 60000 });
       state.profile = p;
       setCached("profile", p);
       if (state.tab === "more" && state.moreSub === "overview" && !state.subView) {
         renderProfileBox($("more-body"), p);
       }
     } catch (e) {
-      if (!cached && $("more-body")) $("more-body").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!silent && !cached && $("more-body")) redrawStable($("more-body"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
     }
   }
 
@@ -2069,29 +2861,33 @@
     box.querySelectorAll("[data-foid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.foid); });
   }
 
-  async function drawFinance(force) {
+  async function drawFinance(force, silent = false) {
     const box = $("more-body");
+    if (!box) return;
     const cached = !force ? (state.finance || getCached("finance")) : null;
-    if (cached) {
+    if (cached && !silent) {
       state.finance = cached;
       renderFinanceBox(box, cached);
     }
     try {
-      const f = await api(`/api/finance?refresh=${force ? 1 : 0}`);
+      const f = await api(`/api/finance?refresh=${force ? 1 : 0}`, { timeout: silent ? 30000 : 60000 });
       state.finance = f;
       setCached("finance", f);
       if (state.tab === "more" && state.moreSub === "finance" && !state.subView) {
         renderFinanceBox($("more-body"), f);
       }
     } catch (e) {
-      if (!cached && $("more-body")) $("more-body").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      if (!silent && !cached && $("more-body")) redrawStable($("more-body"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
     }
   }
 
-  async function drawReviews(force) {
+  async function drawReviews(force, silent = false) {
     const box = $("more-body");
+    if (!box) return;
     try {
-      const p = state.profile && !force ? state.profile : await api(`/api/profile?refresh=${force ? 1 : 0}`);
+      const p = silent
+        ? await api("/api/profile?refresh=0", { timeout: 30000 })
+        : (state.profile && !force ? state.profile : await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: 60000 }));
       state.profile = p;
       box.innerHTML = (p.reviews || []).map((r) => `
         <div class="card" ${r.order_id ? `data-roid="${esc(r.order_id)}" style="cursor:pointer"` : ""}>
@@ -2104,15 +2900,23 @@
           ${r.reply ? `<div class="cred-box small"><b>Твой ответ:</b> ${esc(r.reply)}</div>` : ""}
         </div>`).join("") || `<div class="center-msg">Отзывов нет</div>`;
       box.querySelectorAll("[data-roid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.roid); });
-    } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+    } catch (e) {
+      if (!silent) redrawStable(box, `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    }
   }
 
-  async function drawBotControl() {
+  async function drawBotControl(silent = false) {
     const box = $("more-body");
+    if (!box) return;
+    // Читает логи, прокрутив вверх, — возвращаем на то же место после обновления
+    const prevLog = $("log-box");
+    const keepLogTop = silent && prevLog && prevLog.scrollTop + prevLog.clientHeight < prevLog.scrollHeight - 40
+      ? prevLog.scrollTop
+      : null;
     try {
       const [st, logs] = await Promise.all([
-        api("/api/bot/status"),
-        api("/api/bot/logs?lines=100").catch((logErr) => ({ lines: [`⚠️ Не удалось загрузить логи: ${logErr.message}`] })),
+        api("/api/bot/status", { timeout: silent ? 15000 : 45000 }),
+        api("/api/bot/logs?lines=100", { timeout: silent ? 15000 : 45000 }).catch((logErr) => ({ lines: [`⚠️ Не удалось загрузить логи: ${logErr.message}`] })),
       ]);
       const upMin = Math.floor((st.uptime_sec || 0) / 60);
       box.innerHTML = `
@@ -2166,7 +2970,7 @@
           <div class="log-box" id="log-box">${esc((logs.lines || []).join("\n"))}</div>
         </div>
       `;
-      $("log-box").scrollTop = $("log-box").scrollHeight;
+      $("log-box").scrollTop = keepLogTop === null ? $("log-box").scrollHeight : keepLogTop;
       $("sw-ai").onchange = async (e) => {
         try { await api("/api/bot/ai-toggle", { method: "POST", body: { enabled: e.target.checked } }); haptic("ok"); toast(e.target.checked ? "🤖 AI включён" : "AI выключен"); }
         catch (err) { toast(`⚠️ ${err.message}`); }
@@ -2202,7 +3006,9 @@
         };
       });
       $("btn-log-ref").onclick = () => drawBotControl();
-    } catch (e) { box.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`; }
+    } catch (e) {
+      if (!silent) redrawStable(box, `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    }
   }
 
   function drawSettings() {
@@ -2408,9 +3214,21 @@
     } else if (tab === "ticket" && sp.get("ticket_id")) {
       switchTab("tickets");
       openTicketDetail(Number(sp.get("ticket_id")));
+    } else if (tab && ["orders", "lots", "blru", "tickets", "more", "chats"].includes(tab)) {
+      switchTab(tab);
     } else {
       switchTab("chats");
     }
+
+    // Периодически обновляем счётчики и статус аккаунта в фоне без перезагрузки
+    setInterval(() => {
+      if (document.hidden) return;
+      api("/api/blru/state").then((bs) => {
+        state.blruState = bs;
+        setCached("blru:state", bs);
+        updateBlruBadge(bs);
+      }).catch(() => {});
+    }, 25000);
   }
 
   init();

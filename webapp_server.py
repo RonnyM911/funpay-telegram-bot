@@ -17,18 +17,107 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import ssl
+import string
 import time
 import urllib.parse
 from typing import Any
 
 from bs4 import BeautifulSoup
+from requests_toolbelt import MultipartEncoder
 
 log = logging.getLogger("funpay-webapp")
 
 MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB hard cap (protects 256 MB Kerit RAM)
 INIT_DATA_MAX_AGE = 86400         # 24 hours
+
+_CHAT_THANKS_RE = re.compile(
+    r"(спасибо|спс|благодар|thanks|thx|работает|заш[её]л|вс[её]\s*ок|норм|отлично|молод|топ|решено|всё\s+хорошо)",
+    re.I,
+)
+_RU_MONTHS_NUM = {
+    "янв": 1, "фев": 2, "мар": 3, "апр": 4, "мая": 5, "июн": 6, "июл": 7, "авг": 8, "сен": 9, "окт": 10, "ноя": 11, "дек": 12,
+}
+
+
+def _parse_chat_ts(val: str) -> float | None:
+    """Время сообщения из .chat-msg-date FunPay («сегодня, 21:30», «вчера, 21:30», «18 ноября, 21:30»,
+    «04.12.2026, 21:30») в unix timestamp (московское время)."""
+    s = str(val or "").strip().lower()
+    if not s:
+        return None
+    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})[,\s]+(\d{1,2}):(\d{2})", s)
+    if m:
+        dd, mo, yy, hh, mi = map(int, m.groups())
+        base = datetime.datetime(yy, mo, dd, hh, mi, tzinfo=datetime.timezone(datetime.timedelta(hours=3)))
+    else:
+        m = re.match(r"^(сегодня|вчера|\d{1,2}\s+[а-я]+)?[,\s]*(\d{1,2}):(\d{2})", s)
+        if not m:
+            return None
+        hh, mi = int(m.group(2)), int(m.group(3))
+        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
+        day = now.replace(hour=hh, minute=mi, second=0, microsecond=0)
+        word = (m.group(1) or "").strip()
+        if word == "вчера":
+            day -= datetime.timedelta(days=1)
+        elif word and word != "сегодня":
+            dm = re.match(r"^(\d{1,2})\s+([а-я]+)", word)
+            mon = _RU_MONTHS_NUM.get(dm.group(2)[:3]) if dm else None
+            if not mon:
+                return None
+            yy = now.year if mon <= now.month else now.year - 1
+            day = day.replace(year=yy, month=mon, day=int(dm.group(1)))
+        if day > now:
+            day -= datetime.timedelta(days=1)
+        base = day
+    return base.timestamp()
+
+
+def detect_image_type(raw: bytes) -> tuple[str, str]:
+    """(имя файла, content-type) по сигнатуре байтов — не по расширению."""
+    if raw[:3] == b"\xff\xd8\xff":
+        return "photo.jpg", "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "photo.png", "image/png"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "photo.gif", "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "photo.webp", "image/webp"
+    raise ValueError("Файл не похож на изображение (JPEG / PNG / GIF / WEBP)")
+
+
+def upload_chat_image(acc, raw: bytes) -> int:
+    """Загружает картинку на FunPay для отправки в чат и возвращает её id.
+
+    FunPayAPI.upload_image всегда подписывает файл как «funpay_cardinal_image.png» с типом
+    image/png — даже если внутри JPEG. FunPay проверяет настоящий тип файла и отвечал 400.
+    Здесь передаём правдивые имя и тип."""
+    name, ctype = detect_image_type(raw)
+    boundary = "----WebKitFormBoundary" + "".join(random.sample(string.ascii_letters + string.digits, 16))
+    form = MultipartEncoder(fields={"file": (name, raw, ctype), "file_id": "0"}, boundary=boundary)
+    headers = {
+        "accept": "*/*",
+        "x-requested-with": "XMLHttpRequest",
+        "content-type": form.content_type,
+        "referer": "https://funpay.com/chat/",
+    }
+    r = acc.method("post", "file/addChatImage", headers, form)
+    if getattr(r, "status_code", 200) != 200:
+        msg = ""
+        try:
+            msg = str((r.json() or {}).get("msg") or "").strip()
+        except Exception:
+            pass
+        err = RuntimeError(f"FunPay не принял фото (HTTP {r.status_code}){'. ' + msg if msg else ''}")
+        err.funpay_rejected = True  # type: ignore[attr-defined]
+        raise err
+    try:
+        file_id = int(r.json().get("fileId"))
+    except Exception:
+        raise RuntimeError("FunPay не вернул id загруженного фото")
+    return file_id
 
 
 # ---------------------------------------------------------------------------- #
@@ -554,6 +643,8 @@ class MiniAppServer:
         self._support_sess: tuple[float, Any, Any] | None = None
         self._prewarm_task: asyncio.Task | None = None
         self._chat_avatars: dict[int, str] = {}
+        self._chat_uids: dict[int, int] = {}
+        self._chat_online_cache: dict[int, tuple[float, bool, str]] = {}
 
     def _cget(self, key: str, default=None):
         val = self.ctx.get(key, default)
@@ -627,7 +718,7 @@ class MiniAppServer:
             if acc:
                 await self._cached("balance", 60.0, self._load_balance)
                 await asyncio.sleep(1.0)
-                await self._cached("chats_list", 15.0, self._load_chats_raw)
+                await self._cached("chats_list", 6.0, self._load_chats_raw)
         except Exception as e:
             log.debug("MiniApp prewarm skipped: %s", e)
 
@@ -816,8 +907,11 @@ class MiniAppServer:
         except Exception as e:
             err_s = str(e)
             retryable = any(w in err_s.lower() for w in ("ssl", "eof", "timeout", "connection", "502", "503", "429"))
+            payload = {"ok": False, "error": err_s, "retryable": retryable}
+            if getattr(e, "retry_png", False):
+                payload["retry_png"] = True
             log.warning("MiniApp API %s %s error: %s", method, path, err_s)
-            return 502 if retryable else 400, {"ok": False, "error": err_s, "retryable": retryable}
+            return (502 if retryable else 400), payload
 
     def _acc(self):
         fn = self.ctx.get("get_acc")
@@ -833,6 +927,19 @@ class MiniAppServer:
         # 2. Chats
         if method == "GET" and path == "/api/chats":
             return 200, {"ok": True, "data": await self._api_chats(qs.get("q", ""), qs.get("filter", "all"), force)}
+
+        if method == "GET" and path == "/api/chats/analysis":
+            return 200, {"ok": True, "data": await self._api_chats_analysis(force)}
+
+        m = re.match(r"^/api/chats/(\d+)/note$", path)
+        if m and method == "POST":
+            cid = int(m.group(1))
+            name = self.ctx.get("chat_names", {}).get(cid, "")
+            return 200, {"ok": True, "data": self._api_note_set(f"chat:{cid}", {**body, "name": name})}
+
+        m = re.match(r"^/api/orders/([A-Za-z0-9]+)/note$", path)
+        if m and method == "POST":
+            return 200, {"ok": True, "data": self._api_note_set(f"order:{m.group(1).upper()}", body)}
 
         m = re.match(r"^/api/chats/(\d+)/messages$", path)
         if m:
@@ -1035,7 +1142,7 @@ class MiniAppServer:
     # ---- Chats ----
 
     async def _api_chats(self, query: str, flt: str, force: bool) -> dict:
-        raw_chats = await self._cached("chats_list", 15.0, self._load_chats_raw, force=force)
+        raw_chats = await self._cached("chats_list", 6.0, self._load_chats_raw, force=force)
         now = time.time()
         esc_map = self.ctx.get("_ai_escalated", {})
         pause_map = self.ctx.get("_ai_manual_pause_until", {})
@@ -1057,15 +1164,192 @@ class MiniAppServer:
                 unread_total += 1
             if escalated:
                 esc_total += 1
-            row = {**c, "escalated": escalated, "ai_paused": paused, "ai_muted": muted, "banned": banned}
+            note = self._note_payload(f"chat:{cid}")
+            cached_onl = self._chat_online_cache.get(cid)
+            onl_flag = bool(cached_onl[1]) if cached_onl and (now - cached_onl[0] < 180) else False
+            onl_st = str(cached_onl[2] or "") if cached_onl and (now - cached_onl[0] < 180) else ""
+            row = {**c, "escalated": escalated, "ai_paused": paused, "ai_muted": muted, "banned": banned, "online": onl_flag, "online_status": onl_st, **note}
             if flt == "unread" and not row["unread"]:
                 continue
             if flt == "escalated" and not row["escalated"]:
                 continue
-            if q and q not in row["name"].lower() and q not in row["last_text"].lower() and q != str(cid):
+            if flt == "notes" and not (row["note"] or row["tag"]):
+                continue
+            if flt.startswith("tag:") and row["tag"] != flt[4:]:
+                continue
+            if flt == "open" and row["tag"] not in (self.ctx.get("OPEN_NOTE_TAGS") or set()):
+                continue
+            if q and q not in row["name"].lower() and q not in row["last_text"].lower() and q != str(cid) \
+                    and q not in (row["note"] or "").lower():
                 continue
             items.append(row)
         return {"chats": items, "unread_total": unread_total, "escalated_total": esc_total}
+
+    # ---- Заметки и метки продавца ----
+    def _note_payload(self, key: str) -> dict:
+        get_note = self.ctx.get("get_note")
+        rec = get_note(key) if callable(get_note) else None
+        tags = self.ctx.get("NOTE_TAGS") or {}
+        tag = str((rec or {}).get("tag") or "")
+        meta = tags.get(tag) or {}
+        return {"note": str((rec or {}).get("note") or ""), "tag": tag,
+                "tag_label": meta.get("label", ""), "tag_emoji": meta.get("emoji", "")}
+
+    def _api_note_set(self, key: str, body: dict) -> dict:
+        set_note = self.ctx.get("set_note")
+        if not callable(set_note):
+            raise RuntimeError("Заметки недоступны")
+        note = str(body.get("note") or "")
+        tag = str(body.get("tag") or "")
+        if not tag:
+            # метку можно задать и хэштегом в тексте: «ждём видео #видео»
+            parse = self.ctx.get("parse_note_tags")
+            if callable(parse):
+                note, tag = parse(note)
+        set_note(key, str(body.get("name") or ""), note, tag)
+        self._invalidate("chats_list", "chats_analysis")
+        out = self._note_payload(key)
+        out["saved"] = True
+        return out
+
+    def _chat_problem(self, cid: int, name: str, note: dict) -> dict:
+        """Разбирает переписку чата: есть ли нерешённый спор/проблема и на ком ход."""
+        acc = self._acc()
+        my_id = getattr(acc, "id", None)
+        is_complaint = self.ctx.get("is_buyer_complaint")
+        ignored = self.ctx.get("ignored_user_ids") or set()
+        out = {"kind": "ok", "since_min": None, "last_buyer": "", "last_mine": "", "buyer_uid": None}
+        try:
+            if hasattr(acc, "get_chat_history_full"):
+                msgs = acc.get_chat_history_full(cid, name)
+            else:
+                msgs = (acc.get_chats_histories({cid: name}) or {}).get(cid) or []
+        except Exception as e:
+            out["kind"] = "unknown"
+            out["error"] = str(e)[:120]
+            return out
+        seq = []
+        for m in (msgs or []):
+            mtype = getattr(m, "type", None)
+            if mtype is not None and str(getattr(mtype, "name", "")) != "NON_SYSTEM":
+                continue
+            if getattr(m, "author_id", None) in ignored:
+                continue
+            text = (getattr(m, "text", None) or "").strip()
+            img = bool(getattr(m, "image_link", None))
+            if not text and not img:
+                continue
+            seq.append(m)
+        if not seq:
+            return out
+        tail = seq[-20:]
+        mine = [m for m in tail if getattr(m, "author_id", None) == my_id]
+        theirs = [m for m in tail if getattr(m, "author_id", None) != my_id]
+        last_b = theirs[-1] if theirs else None
+        last_m = mine[-1] if mine else None
+        if last_b is not None:
+            out["buyer_uid"] = getattr(last_b, "author_id", None)
+            out["last_buyer"] = "[скриншот]" if getattr(last_b, "image_link", None) else (getattr(last_b, "text", "") or "")[:160]
+        out["last_mine"] = (getattr(last_m, "text", "") or "")[:160] if last_m is not None else ""
+        ref = last_m if last_m is not None and (last_b is None or tail.index(last_m) > tail.index(last_b)) else last_b
+        if ref is not None:
+            html_raw = getattr(ref, "html", None) or getattr(ref, "raw_html", "") or ""
+            mm = re.search(r'class="[^"]*chat-msg-date[^"]*"[^>]*?(?:title="([^"]+)"|>([^<]+)<)', html_raw, re.I)
+            if mm:
+                ts = _parse_chat_ts(mm.group(1) or mm.group(2) or "")
+                if ts is not None:
+                    out["since_min"] = int((time.time() - ts) // 60)
+
+        tag = note.get("tag")
+        if tag == "done":
+            out["kind"] = "done"
+            return out
+        if tag in ("dispute", "refund", "check", "video", "wait"):
+            out["kind"] = "open_note"
+        b_text = (getattr(last_b, "text", "") or "") if last_b is not None else ""
+        b_low = b_text.lower()
+        last_b_complaint = bool(last_b is not None and (
+            getattr(last_b, "image_link", None)
+            or (callable(is_complaint) and is_complaint(b_low) and not _CHAT_THANKS_RE.search(b_low))
+        ))
+        if last_b is not None and tail[-1] is last_b:
+            mine_after = 0
+        else:
+            mine_after = 1 if last_m is not None else 0
+        m_text = (getattr(last_m, "text", "") or "") if last_m is not None else ""
+        m_low = m_text.lower()
+        mine_is_ai = "🤖" in m_text[:6] or "ии-помощник" in m_low[:60]
+        mine_is_escalation = any(
+            k in m_low for k in ("позову продавца", "передал продавцу", "продавец уже получил",
+                                 "продавец уже уведомл", "видео с момента покупки", "уточнит детали")
+        )
+        if last_b_complaint and mine_after == 0:
+            out["kind"] = "buyer_waiting"    # покупатель написал о проблеме / прислал скрин — ответа нет
+        elif last_b_complaint and mine_is_escalation:
+            out["kind"] = "seller_called"    # ИИ позвал продавца, а продавец ещё не ответил сам
+        elif last_b_complaint and not mine_is_ai:
+            out["kind"] = "answered"         # продавец ответил вручную, покупатель молчит
+        return out
+
+    async def _api_chats_analysis(self, force: bool = False) -> dict:
+        """Чаты, где висит нерешённый спор/проблема: метка продавца, последняя реплика покупателя,
+        кто должен ответить, онлайн ли покупатель и сколько у него незакрытых заказов."""
+        acc = self._acc()
+        if not acc:
+            return {"items": [], "scanned": 0}
+        raw_chats = await self._cached("chats_list", 6.0, self._load_chats_raw, force=force)
+        is_banned = self.ctx.get("is_banned", lambda cid: False)
+        orders_cache = self.ctx.get("orders_acc_cache") or {}
+        orders_lock = self.ctx.get("_orders_acc_lock")
+        fetch_online = self.ctx.get("fetch_user_online")
+        try:
+            if orders_lock:
+                with orders_lock:
+                    order_items = list(orders_cache.items())
+            else:
+                order_items = list(orders_cache.items())
+        except Exception:
+            order_items = []
+
+        def _unconfirmed(name: str) -> int:
+            nl = (name or "").strip().lower()
+            return sum(
+                1 for _oid, r in order_items
+                if str((r or {}).get("buyer") or "").strip().lower() == nl
+                and str((r or {}).get("status_name") or "").upper() == "PAID"
+            )
+
+        cands = [(c, self._note_payload(f"chat:{c['id']}")) for c in raw_chats[:30] if not is_banned(c["id"])]
+        sem = asyncio.Semaphore(3)
+
+        async def _one(c, note):
+            async with sem:
+                prob = await asyncio.to_thread(self._chat_problem, c["id"], c["name"], note)
+            return c, note, prob
+
+        results = await asyncio.gather(*[_one(c, n) for c, n in cands], return_exceptions=True)
+        items = []
+        for res in results:
+            if isinstance(res, BaseException):
+                continue
+            c, note, prob = res
+            if prob.get("kind") in ("ok", "done"):
+                continue
+            online, status = (False, "")
+            if callable(fetch_online) and prob.get("buyer_uid"):
+                online, status = await asyncio.to_thread(fetch_online, prob["buyer_uid"])
+            items.append({
+                "id": c["id"], "name": c["name"], "avatar": c.get("avatar", ""), "time": c.get("time", ""),
+                "unread": c.get("unread", False),
+                "tag": note.get("tag", ""), "tag_label": note.get("tag_label", ""), "tag_emoji": note.get("tag_emoji", ""),
+                "note": note.get("note", ""),
+                "problem": prob,
+                "online": bool(online), "status": status,
+                "unconfirmed": _unconfirmed(c["name"]),
+            })
+        rank = {"buyer_waiting": 0, "seller_called": 1, "open_note": 2, "answered": 3, "unknown": 4}
+        items.sort(key=lambda it: (rank.get(it["problem"].get("kind"), 5), it["problem"].get("since_min") if it["problem"].get("since_min") is not None else 10 ** 9))
+        return {"items": items, "scanned": len(cands), "generated_at": time.time()}
 
     @staticmethod
     def _extract_avatar_url(raw_html: str) -> str:
@@ -1161,46 +1445,77 @@ class MiniAppServer:
 
         bot_char = getattr(acc, "_Account__bot_character", "⁤")
         my_id = getattr(acc, "id", None)
+        is_mod = self.ctx.get("_is_funpay_moderation_or_arb")
+        buyer_uid = self._chat_uids.get(chat_id, 0)
         out = []
         for m in (msgs or []):
             mid = int(getattr(m, "id", 0) or 0)
-            if after_id and mid and mid <= after_id:
-                continue
             mtype = getattr(m, "type", None)
             mtype_name = getattr(mtype, "name", "NON_SYSTEM") if mtype is not None else "NON_SYSTEM"
-            is_sys = (mtype_name != "NON_SYSTEM") or (getattr(m, "author_id", None) == 0)
             text = (getattr(m, "text", "") or "").replace(bot_char, "", 1).strip()
-            img = getattr(m, "image_link", None) or ""
             raw_html = getattr(m, "html", None) or getattr(m, "raw_html", "") or ""
+            raw_auth = getattr(m, "author", None) or getattr(m, "author_name", None) or ""
+            aid = getattr(m, "author_id", None)
+            mod_sys = callable(is_mod) and is_mod(text, str(raw_auth), raw_html)
+            is_sys = (mtype_name != "NON_SYSTEM") or (aid == 0) or (mod_sys and aid != my_id)
+            if not is_sys and aid and aid != my_id:
+                try:
+                    if int(aid) > 0:
+                        buyer_uid = int(aid)
+                        self._chat_uids[chat_id] = buyer_uid
+                except (TypeError, ValueError):
+                    pass
+            if not cname and not is_sys and aid != my_id:
+                cand = getattr(m, "chat_name", None) or getattr(m, "author", None)
+                if cand:
+                    cname = str(cand)
+                    chat_names[chat_id] = cname
+            if after_id and mid and mid <= after_id:
+                continue
+            img = getattr(m, "image_link", None) or ""
             tm_m = re.search(r'class="[^"]*chat-msg-date[^"]*"[^>]*>([^<]+)<', raw_html)
+            auth_disp = "FunPay (система)" if (aid == 0 or mod_sys) else (raw_auth or ("Вы" if aid == my_id else (cname or "Покупатель")))
             out.append({
                 "id": mid,
-                "author_id": getattr(m, "author_id", None),
-                "author": getattr(m, "author", None) or getattr(m, "author_name", None) or ("Вы" if getattr(m, "author_id", None) == my_id else (cname or "Покупатель")),
-                "from_me": getattr(m, "author_id", None) == my_id and not is_sys,
+                "author_id": aid,
+                "author": auth_disp,
+                "from_me": aid == my_id and not is_sys,
                 "is_system": is_sys,
                 "type": mtype_name,
                 "text": text,
                 "image": img,
                 "time": tm_m.group(1).strip() if tm_m else "",
             })
-            if not cname and not is_sys and getattr(m, "author_id", None) != my_id:
-                cand = getattr(m, "chat_name", None) or getattr(m, "author", None)
-                if cand:
-                    cname = str(cand)
-                    chat_names[chat_id] = cname
 
         now = time.time()
+        online, online_status = (False, "")
+        cached_onl = self._chat_online_cache.get(chat_id)
+        fetch_online = self.ctx.get("fetch_user_online")
+        if cached_onl and (now - cached_onl[0] < 60):
+            online, online_status = cached_onl[1], cached_onl[2]
+        elif callable(fetch_online) and buyer_uid > 0 and not after_id:
+            try:
+                online, online_status = await asyncio.to_thread(fetch_online, buyer_uid)
+                self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
+            except Exception:
+                if cached_onl:
+                    online, online_status = cached_onl[1], cached_onl[2]
+        elif cached_onl:
+            online, online_status = cached_onl[1], cached_onl[2]
+
         is_banned = self.ctx.get("is_banned", lambda cid: False)
         return {
             "chat_id": chat_id,
             "chat_name": cname or f"Chat #{chat_id}",
             "avatar": self._chat_avatars.get(chat_id, ""),
+            "online": bool(online),
+            "online_status": str(online_status or ""),
             "ai_paused_sec": max(0, int(self.ctx.get("_ai_manual_pause_until", {}).get(chat_id, 0) - now)),
             "ai_muted_sec": max(0, int(self.ctx.get("_ai_muted_until", {}).get(chat_id, 0) - now)),
             "escalated": (now - self.ctx.get("_ai_escalated", {}).get(chat_id, 0)) < float(self.ctx.get("AI_ESCALATION_PAUSE", 1800)),
             "banned": bool(is_banned(chat_id)),
             "messages": out,
+            **self._note_payload(f"chat:{chat_id}"),
         }
 
     async def _api_chat_send(self, chat_id: int, text: str) -> dict:
@@ -1209,7 +1524,7 @@ class MiniAppServer:
             raise ValueError("Пустой текст сообщения")
         resilient_send = self.ctx.get("_send_manual_reply_resilient")
         if callable(resilient_send):
-            await resilient_send(chat_id, text)
+            await resilient_send(chat_id, text, source="Mini App")
         else:
             send_fn = self.ctx.get("send_funpay_message")
             await asyncio.to_thread(send_fn, chat_id, text, False, True)
@@ -1225,14 +1540,24 @@ class MiniAppServer:
         raw = base64.b64decode(b64)
         if len(raw) > 4 * 1024 * 1024:
             raise ValueError("Изображение слишком большое (> 4 МБ)")
+        try:
+            detect_image_type(raw)
+        except ValueError as e:
+            raise ValueError(str(e)) from None
         acc = self._acc()
         cname = self.ctx.get("chat_names", {}).get(chat_id)
         pause_fn = self.ctx.get("_ai_pause_on_manual_reply")
         if callable(pause_fn):
             pause_fn(chat_id, source="Mini App (фото)")
-        buf = io.BytesIO(raw)
-        buf.name = str(body.get("filename") or "photo.jpg")
-        img_id = await asyncio.to_thread(acc.upload_image, buf)
+        try:
+            img_id = await asyncio.to_thread(upload_chat_image, acc, raw)
+        except RuntimeError as e:
+            if getattr(e, "funpay_rejected", False) and raw[:3] == b"\xff\xd8\xff":
+                # FunPay не принял JPEG — просим клиента пересобрать картинку в PNG и повторить
+                err = ValueError(f"{e} Попробую переслать в другом формате.")
+                err.retry_png = True  # type: ignore[attr-defined]
+                raise err from None
+            raise
         await asyncio.to_thread(acc.send_message, chat_id, None, cname, img_id)
         self._invalidate("chats_list")
         return {"sent": True, "image_id": img_id}
@@ -1520,6 +1845,7 @@ class MiniAppServer:
             "credentials": creds,
             "raw_delivery": raw_delivery,
             "review": review_data,
+            **self._note_payload(f"order:{order_id}"),
         }
 
     async def _api_order_refund(self, order_id: str) -> dict:
