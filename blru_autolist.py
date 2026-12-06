@@ -1384,6 +1384,119 @@ class BlruAutoListManager:
             self._save_locked()
             return {"fp_key": key, "status": st}
 
+    def _eligibility_reason_locked(self, rec: dict[str, Any]) -> str:
+        st = rec.get("status") or "ready"
+        if st != "ready":
+            return f"Статус: {st}"
+        if str(rec.get("last_error") or "").strip().lower() == "zero_property":
+            return "Предупреждение FunPay (zero_property)"
+        if re.search(r"[а-яА-ЯёЁ]", str(rec.get("nickname") or "")):
+            return "Кириллица в нике"
+        s = self._data["settings"]
+        allowed = s.get("allowed_levels") or []
+        try:
+            lvl = int(rec.get("level") or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        if allowed and lvl not in allowed:
+            return f"Уровень {lvl if lvl > 0 else '?'} не в списке ({', '.join(str(x) for x in allowed)})"
+        min_bal_k = int(s.get("min_balance_k") or 0)
+        if min_bal_k > 0:
+            try:
+                bal_rub = int(rec.get("balance") or 0)
+            except (TypeError, ValueError):
+                bal_rub = 0
+            if bal_rub < min_bal_k * 1000:
+                return f"Баланс {bal_rub // 1000}К < минимума {min_bal_k}К"
+        return "Проходит все фильтры 24/7"
+
+    def get_account_detail(self, fp_key: str) -> dict[str, Any]:
+        """Возвращает полную карточку аккаунта и предпросмотр лота FunPay."""
+        key = str(fp_key or "").strip().lower()
+        with self._lock:
+            rec = self._data["accounts"].get(key)
+            if not rec:
+                raise KeyError(f"Аккаунт {fp_key} не найден в БД")
+            s = self._data["settings"]
+            stats = extract_account_stats(rec)
+            eff_p, p_src = self._effective_price_and_source_locked(rec)
+            tpl = (s.get("lot_template") or "").strip() or None
+            preview = build_lot_texts(rec, tpl)
+            offer_id = str(rec.get("offer_id") or "")
+            eligible = self._is_eligible_for_autolist_locked(rec)
+            return {
+                "fp_key": rec["fp_key"],
+                "nickname": rec.get("nickname") or "",
+                "password": rec.get("password") or "",
+                "server": rec.get("server") or "",
+                "level": int(rec.get("level") or 0),
+                "balance": int(rec.get("balance") or 0),
+                "money_str": stats["money"],
+                "property": rec.get("property") or "NONE",
+                "property_str": stats["property"],
+                "loot": rec.get("loot") or "NONE",
+                "bonuses": stats["bonuses"],
+                "status": rec.get("status") or "ready",
+                "price_override": rec.get("price_override"),
+                "effective_price": eff_p,
+                "price_source": p_src,
+                "eligible": eligible,
+                "eligibility_reason": self._eligibility_reason_locked(rec),
+                "offer_id": offer_id,
+                "funpay_url": f"https://funpay.com/lots/offer?id={offer_id}" if offer_id else "",
+                "order_id": rec.get("order_id") or "",
+                "buyer": rec.get("buyer") or "",
+                "last_error": rec.get("last_error") or "",
+                "fail_count": int(self._funpay_error_strikes.get(key, 0) or 0),
+                "created_at": rec.get("created_at") or "",
+                "updated_at": rec.get("updated_at") or "",
+                "listed_at": rec.get("listed_at") or "",
+                "sold_at": rec.get("sold_at") or "",
+                "lot_preview": preview,
+                "using_custom_template": bool(tpl),
+            }
+
+    def update_account_fields(self, fp_key: str, fields: dict[str, Any]) -> dict[str, Any]:
+        """Обновляет редактируемые параметры аккаунта из Mini App (пароль, уровень, баланс, имущество, цена)."""
+        key = str(fp_key or "").strip().lower()
+        with self._lock:
+            rec = self._data["accounts"].get(key)
+            if not rec:
+                raise KeyError(f"Аккаунт {fp_key} не найден в БД")
+            if "password" in fields:
+                pw = str(fields.get("password") or "").strip()
+                if not pw:
+                    raise ValueError("Пароль не может быть пустым")
+                rec["password"] = pw
+            if "level" in fields and fields.get("level") not in (None, ""):
+                lvl = int(round(float(str(fields["level"]).replace(",", "."))))
+                if lvl < 0 or lvl > 999:
+                    raise ValueError("Некорректный уровень")
+                rec["level"] = lvl
+            if "balance" in fields and fields.get("balance") not in (None, ""):
+                bal = int(round(float(str(fields["balance"]).replace(" ", "").replace(",", "."))))
+                if bal < 0:
+                    raise ValueError("Баланс не может быть отрицательным")
+                rec["balance"] = bal
+            if "property" in fields:
+                prop = str(fields.get("property") or "").strip() or "NONE"
+                rec["property"] = prop
+            if "loot" in fields:
+                lt = str(fields.get("loot") or "").strip() or "NONE"
+                rec["loot"] = lt
+            if "price_override" in fields:
+                p_raw = fields.get("price_override")
+                if p_raw in (None, "", 0, "0"):
+                    rec["price_override"] = None
+                else:
+                    pv = int(round(float(str(p_raw).replace(",", "."))))
+                    if pv < 1 or pv > 99999:
+                        raise ValueError("Цена должна быть от 1 до 99999 ₽")
+                    rec["price_override"] = pv
+            rec["updated_at"] = _now_str()
+            self._save_locked()
+        return self.get_account_detail(key)
+
     def _mark_account_error(self, key: str, message: str) -> bool:
         """Убирает ready-аккаунт из очереди автовыставления (status=error) с понятной причиной.
 

@@ -218,6 +218,20 @@ class BlruAutoListTests(unittest.TestCase):
             self.assertEqual(c_pr, 200)
             self.assertEqual(d_pr["data"]["effective_price"], 77)
 
+            # 4) Просмотр полной карточки и предпросмотра лота + обновление параметров аккаунта
+            fk = ba.make_account_fp_key("Test_One", "PLATINUM")
+            c_det, d_det = await srv.dispatch("GET", "/api/blru/account", {"fp_key": fk}, tg_hdr, b"")
+            self.assertEqual(c_det, 200, d_det)
+            self.assertEqual(d_det["data"]["password"], "Pw1")
+            self.assertIn("Test One", d_det["data"]["lot_preview"]["secrets"])
+            self.assertTrue(d_det["data"]["lot_preview"]["summary_ru"])
+
+            c_upd, d_upd = await srv.dispatch("POST", "/api/blru/account/update", {}, tg_hdr, json.dumps({"fp_key": fk, "password": "PwNew2", "level": 4, "price_override": 88}).encode())
+            self.assertEqual(c_upd, 200, d_upd)
+            self.assertEqual(d_upd["data"]["password"], "PwNew2")
+            self.assertEqual(d_upd["data"]["level"], 4)
+            self.assertEqual(d_upd["data"]["effective_price"], 88)
+
         asyncio.run(_run())
 
     def test_refund_not_queued_for_relist_and_en_texts_clean(self):

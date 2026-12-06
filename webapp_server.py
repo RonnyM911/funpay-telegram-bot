@@ -1111,6 +1111,13 @@ class MiniAppServer:
         if method == "GET" and path == "/api/blru/state":
             return 200, {"ok": True, "data": await self._api_blru_state()}
 
+        if method == "GET" and path == "/api/blru/account":
+            fp_key = str(qs.get("fp_key", "") or "").strip()
+            return 200, {"ok": True, "data": await self._api_blru_account_detail(fp_key)}
+
+        if method == "POST" and path == "/api/blru/account/update":
+            return 200, {"ok": True, "data": await self._api_blru_account_update(body)}
+
         if method == "POST" and path == "/api/blru/settings":
             return 200, {"ok": True, "data": await self._api_blru_settings(body)}
 
@@ -3183,6 +3190,19 @@ class MiniAppServer:
     async def _api_blru_state(self) -> dict:
         mgr = self._blru_mgr()
         return await asyncio.to_thread(mgr.get_state_for_miniapp)
+
+    async def _api_blru_account_detail(self, fp_key: str) -> dict:
+        mgr = self._blru_mgr()
+        if not fp_key:
+            raise ValueError("Укажите fp_key")
+        return await asyncio.to_thread(mgr.get_account_detail, fp_key)
+
+    async def _api_blru_account_update(self, body: dict) -> dict:
+        mgr = self._blru_mgr()
+        fp_key = str(body.get("fp_key") or "").strip()
+        if not fp_key:
+            raise ValueError("Укажите fp_key")
+        return await asyncio.to_thread(mgr.update_account_fields, fp_key, body)
 
     async def _api_blru_settings(self, body: dict) -> dict:
         mgr = self._blru_mgr()

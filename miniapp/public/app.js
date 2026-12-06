@@ -259,8 +259,36 @@
     dots: `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>`,
     key: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>`,
     plus: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+    trash: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`,
+    eye: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
+    edit: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>`,
+    external: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>`,
     settings: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
   };
+
+  async function withBtnBusy(btn, busyLabel, fn) {
+    if (!btn || btn.disabled) return;
+    const prevHtml = btn.innerHTML;
+    btn.disabled = true;
+    if (busyLabel) btn.textContent = busyLabel;
+    try {
+      return await fn();
+    } finally {
+      if (btn && document.contains(btn)) {
+        btn.disabled = false;
+        btn.innerHTML = prevHtml;
+      }
+    }
+  }
+  function openExternalUrl(url) {
+    if (!url) return;
+    try {
+      if (tg && typeof tg.openLink === "function") tg.openLink(url);
+      else window.open(url, "_blank", "noopener");
+    } catch (_) {
+      window.open(url, "_blank", "noopener");
+    }
+  }
 
   function haptic(kind = "light") {
     try {
@@ -287,23 +315,35 @@
       .replace(/"/g, "&quot;");
   }
 
-  function copyText(txt, label = "Скопировано") {
+  function copyText(txt, label = "Скопировано", btnEl = null) {
     const val = String(txt || "");
     if (!val) return;
+    const markBtn = () => {
+      if (!btnEl || !document.contains(btnEl)) return;
+      const old = btnEl.textContent;
+      btnEl.classList.add("copied");
+      btnEl.textContent = "✓";
+      setTimeout(() => {
+        if (document.contains(btnEl)) {
+          btnEl.classList.remove("copied");
+          btnEl.textContent = old;
+        }
+      }, 1200);
+    };
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(val).then(() => { haptic("ok"); toast(`📋 ${label}`); }).catch(() => fallbackCopy(val, label));
+      navigator.clipboard.writeText(val).then(() => { haptic("ok"); markBtn(); toast(`📋 ${label}`); }).catch(() => fallbackCopy(val, label, markBtn));
     } else {
-      fallbackCopy(val, label);
+      fallbackCopy(val, label, markBtn);
     }
   }
-  function fallbackCopy(val, label) {
+  function fallbackCopy(val, label, onDone = null) {
     const ta = document.createElement("textarea");
     ta.value = val;
     ta.style.position = "fixed";
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand("copy"); haptic("ok"); toast(`📋 ${label}`); } catch (_) {}
+    try { document.execCommand("copy"); haptic("ok"); if (onDone) onDone(); toast(`📋 ${label}`); } catch (_) {}
     ta.remove();
   }
 
@@ -863,7 +903,7 @@
         ${NOTE_TAG_CHIPS.map(([v, lbl]) => `<button class="chip-btn ${v === "done" ? "success" : (v === "dispute" || v === "refund" ? "danger" : "")}" data-nt="${v}">${lbl}</button>`).join("")}
       </div>
       <div class="row-actions" style="margin-top:12px">
-        <button class="chip-btn danger" id="note-del">🗑 Удалить</button>
+        <button class="chip-btn danger" id="note-del">${SVG_ICONS.trash}<span>Удалить</span></button>
         <button class="chip-btn primary" id="note-save" style="flex:1">💾 Сохранить</button>
       </div>
     `, (body) => {
@@ -1942,14 +1982,13 @@
     view.querySelectorAll("[data-ls]").forEach((p) => {
       p.onclick = () => { state.lotsState = p.dataset.ls; renderLotsTab(false); };
     });
-    $("btn-raise-all").onclick = async () => {
-      toast("⏳ Поднимаю лоты...");
+    $("btn-raise-all").onclick = () => withBtnBusy($("btn-raise-all"), "⏳ Поднимаю...", async () => {
       try {
         const r = await api("/api/lots/raise", { method: "POST" });
         haptic("ok");
         toast(`⬆️ Поднято: ${r.raised}, на кулдауне: ${r.on_cooldown} из ${r.total}`);
       } catch (e) { toast(`⚠️ ${e.message}`); }
-    };
+    });
     $("btn-bulk-price").onclick = openBulkPriceModal;
 
     await loadLots(force);
@@ -1996,7 +2035,7 @@
     const changed = redrawStable(box, JSON.stringify([q, [...state.lotsSelected], list.map((l) => [l.id, l.title, l.price, l.buyer_price_str, l.server, l.node_title, l.amount, l.active, l.is_empty])]), list.map((l) => {
       const nTitle = (l.node_title && l.node_title !== "Ваши предложения") ? l.node_title : "Аккаунты Black Russia";
       return `
-      <div class="card" style="display:flex;gap:10px;align-items:flex-start">
+      <div class="card card-clickable" style="display:flex;gap:10px;align-items:flex-start">
         <input type="checkbox" class="lot-check" data-chk="${l.id}" ${state.lotsSelected.has(l.id) ? "checked" : ""} />
         <div style="flex:1;min-width:0;cursor:pointer" data-edit-lot="${l.id}" data-node="${l.node_id}">
           <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
@@ -2011,6 +2050,10 @@
             ${!l.active ? `<span class="tag pause">Выкл</span>` : ""}
             ${l.is_empty ? `<span class="tag esc">0 шт</span>` : ""}
           </div>
+          <div class="row-actions" style="margin-top:8px">
+            <button class="chip-btn primary" type="button" data-edit-lot-btn="${l.id}" data-node="${l.node_id}">${SVG_ICONS.edit}<span>Настроить лот #${l.id}</span></button>
+            <button class="chip-btn" type="button" data-open-fp-lot="${l.id}">${SVG_ICONS.external}<span>FunPay</span></button>
+          </div>
         </div>
       </div>`;
     }).join(""));
@@ -2023,7 +2066,16 @@
       };
     });
     box.querySelectorAll("[data-edit-lot]").forEach((el) => {
-      el.onclick = () => openLotEditor(Number(el.dataset.node), Number(el.dataset.editLot));
+      el.onclick = (e) => {
+        if (e.target.closest("[data-open-fp-lot]")) return;
+        openLotEditor(Number(el.dataset.node), Number(el.dataset.editLot));
+      };
+    });
+    box.querySelectorAll("[data-edit-lot-btn]").forEach((b) => {
+      b.onclick = (e) => { e.stopPropagation(); openLotEditor(Number(b.dataset.node), Number(b.dataset.editLotBtn)); };
+    });
+    box.querySelectorAll("[data-open-fp-lot]").forEach((b) => {
+      b.onclick = (e) => { e.stopPropagation(); openExternalUrl(`https://funpay.com/lots/offer?id=${b.dataset.openFpLot}`); };
     });
   }
 
@@ -2452,15 +2504,14 @@
         toast(`⚠️ ${err.message}`);
       }
     };
-    $("blru-reconcile").onclick = async () => {
-      toast("🔄 Сверяю базу с FunPay...");
+    $("blru-reconcile").onclick = () => withBtnBusy($("blru-reconcile"), "⏳ Сверяю...", async () => {
       try {
         const r = await api("/api/blru/reconcile", { method: "POST", body: { fill: false } });
         haptic("ok");
         toast(`🔄 Активных: ${r.active_lots} • В очереди: ${r.counts?.ready ?? 0}`);
         renderBlruQueueView(true);
       } catch (err) { toast(`⚠️ ${err.message}`); }
-    };
+    });
 
     drawBlruList(data, statusMap);
     state.blruSig = blruFormSignature();
@@ -2515,7 +2566,7 @@
         ? `<div class="small" style="color:var(--warn);margin-top:3px">⏸ Не под фильтр 24/7 (${Number(a.level || 0) === 0 ? "уровень не распознан — включи «LVL ?»" : "уровень или баланс вне фильтра"}). 24/7 его не тронет, выставить можно вручную.</div>`
         : "";
       return `
-        <div class="card">
+        <div class="card card-clickable" data-bp-card="${esc(a.fp_key)}">
           <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
             <div>
               <div class="card-title" style="font-size:15px">${esc(a.nickname)} <span class="muted">• ${esc(a.server)}</span></div>
@@ -2532,58 +2583,250 @@
           ${a.last_error ? `<div class="small" style="color:var(--danger);margin-top:4px">⚠️ ${esc(a.last_error)}</div>` : ""}
           ${a.order_id ? `<div class="small muted" style="margin-top:4px">Заказ #${esc(a.order_id)}${a.buyer ? ` • ${esc(a.buyer)}` : ""}</div>` : ""}
           <div class="row-actions" style="margin-top:8px">
-            <button class="chip-btn" data-bp-price="${esc(a.fp_key)}">💰 Цена</button>
-            ${["ready", "paused", "error"].includes(a.status) ? `<button class="chip-btn success" data-bp-pub="${esc(a.fp_key)}">🚀 Выставить</button>` : ""}
-            ${a.status === "ready" ? `<button class="chip-btn" data-bp-stat="${esc(a.fp_key)}" data-to="paused">⏸ Пауза</button>` : ""}
-            ${["paused", "error"].includes(a.status) ? `<button class="chip-btn" data-bp-stat="${esc(a.fp_key)}" data-to="ready">▶ В очередь</button>` : ""}
-            ${a.status === "on_sale" && a.offer_id ? `<button class="chip-btn" data-bp-lot="${esc(a.offer_id)}">✏️ Лот #${esc(a.offer_id)}</button>` : ""}
-            <button class="chip-btn danger" data-bp-del="${esc(a.fp_key)}">🗑</button>
+            <button class="chip-btn primary" type="button" data-bp-open="${esc(a.fp_key)}" title="Пароль, настройки и предпросмотр лота">${SVG_ICONS.eye}<span>Лот и инфо</span></button>
+            <button class="chip-btn" type="button" data-bp-price="${esc(a.fp_key)}">💰 Цена</button>
+            ${["ready", "paused", "error"].includes(a.status) ? `<button class="chip-btn success" type="button" data-bp-pub="${esc(a.fp_key)}">🚀 Выставить</button>` : ""}
+            ${a.status === "ready" ? `<button class="chip-btn warn" type="button" data-bp-stat="${esc(a.fp_key)}" data-to="paused">⏸ Пауза</button>` : ""}
+            ${["paused", "error"].includes(a.status) ? `<button class="chip-btn" type="button" data-bp-stat="${esc(a.fp_key)}" data-to="ready">▶ В очередь</button>` : ""}
+            ${a.status === "on_sale" && a.offer_id ? `<button class="chip-btn" type="button" data-bp-lot="${esc(a.offer_id)}">${SVG_ICONS.edit}<span>На FunPay #${esc(a.offer_id)}</span></button>` : ""}
+            <button class="chip-btn danger icon-pill" type="button" data-bp-del="${esc(a.fp_key)}" title="Удалить аккаунт из очереди">${SVG_ICONS.trash}</button>
           </div>
         </div>
       `;
     }).join(""));
     if (!changed) return;
 
+    box.querySelectorAll("[data-bp-card]").forEach((card) => {
+      card.onclick = (e) => {
+        if (e.target.closest(".row-actions button")) return;
+        openBlruAccountDetailModal(card.dataset.bpCard);
+      };
+    });
+    box.querySelectorAll("[data-bp-open]").forEach((b) => {
+      b.onclick = (e) => { e.stopPropagation(); openBlruAccountDetailModal(b.dataset.bpOpen); };
+    });
     box.querySelectorAll("[data-bp-price]").forEach((b) => {
-      b.onclick = () => {
+      b.onclick = (e) => {
+        e.stopPropagation();
         const acc = (data.accounts || []).find((x) => x.fp_key === b.dataset.bpPrice);
         if (acc) openBlruAccountPriceModal(acc);
       };
     });
     box.querySelectorAll("[data-bp-pub]").forEach((b) => {
-      b.onclick = async () => {
-        toast("🚀 Выставляю аккаунт на FunPay...");
-        try {
-          const r = await api("/api/blru/publish", { method: "POST", body: { fp_key: b.dataset.bpPub } });
-          if (r.published_count > 0) { haptic("ok"); toast("✅ Лот опубликован!"); }
-          else { toast(`⚠️ ${(r.errors || ["Ошибка"])[0]}`); }
-          renderBlruQueueView(true);
-        } catch (err) { toast(`⚠️ ${err.message}`); }
+      b.onclick = (e) => {
+        e.stopPropagation();
+        withBtnBusy(b, "⏳ Публикую...", async () => {
+          try {
+            const r = await api("/api/blru/publish", { method: "POST", body: { fp_key: b.dataset.bpPub } });
+            if (r.published_count > 0) { haptic("ok"); toast("✅ Лот опубликован!"); }
+            else { toast(`⚠️ ${(r.errors || ["Ошибка"])[0]}`); }
+            renderBlruQueueView(true);
+          } catch (err) { toast(`⚠️ ${err.message}`); }
+        });
       };
     });
     box.querySelectorAll("[data-bp-stat]").forEach((b) => {
-      b.onclick = async () => {
-        try {
-          await api("/api/blru/account/status", { method: "POST", body: { fp_key: b.dataset.bpStat, status: b.dataset.to } });
-          haptic("ok");
-          renderBlruQueueView(true);
-        } catch (err) { toast(`⚠️ ${err.message}`); }
+      b.onclick = (e) => {
+        e.stopPropagation();
+        withBtnBusy(b, "⏳...", async () => {
+          try {
+            await api("/api/blru/account/status", { method: "POST", body: { fp_key: b.dataset.bpStat, status: b.dataset.to } });
+            haptic("ok");
+            renderBlruQueueView(true);
+          } catch (err) { toast(`⚠️ ${err.message}`); }
+        });
       };
     });
     box.querySelectorAll("[data-bp-lot]").forEach((b) => {
-      b.onclick = () => openLotEditor(1442, Number(b.dataset.bpLot));
+      b.onclick = (e) => { e.stopPropagation(); openLotEditor(1442, Number(b.dataset.bpLot)); };
     });
     box.querySelectorAll("[data-bp-del]").forEach((b) => {
-      b.onclick = async () => {
+      b.onclick = (e) => {
+        e.stopPropagation();
         if (!confirm(`Удалить аккаунт ${b.dataset.bpDel} из очереди 24/7 бота?`)) return;
-        try {
-          await api("/api/blru/account/status", { method: "POST", body: { fp_key: b.dataset.bpDel, status: "delete" } });
-          haptic("ok");
-          toast("🗑 Удалено");
-          renderBlruQueueView(true);
-        } catch (err) { toast(`⚠️ ${err.message}`); }
+        withBtnBusy(b, "⏳", async () => {
+          try {
+            await api("/api/blru/account/status", { method: "POST", body: { fp_key: b.dataset.bpDel, status: "delete" } });
+            haptic("ok");
+            toast("🗑 Удалено");
+            renderBlruQueueView(true);
+          } catch (err) { toast(`⚠️ ${err.message}`); }
+        });
       };
     });
+  }
+
+  async function openBlruAccountDetailModal(fpKey) {
+    haptic("light");
+    openModal("👁 Лот и настройки аккаунта", `<div class="center-msg">Загружаю карточку аккаунта...</div>`);
+    try {
+      const a = await api(`/api/blru/account?fp_key=${encodeURIComponent(fpKey)}`);
+      const stLabels = {
+        ready: { label: "В очереди", cls: "" },
+        on_sale: { label: "На продаже", cls: "ok" },
+        sold: { label: "Продан", cls: "esc" },
+        refunded: { label: "Возврат", cls: "pause" },
+        paused: { label: "Пауза", cls: "pause" },
+        error: { label: "Ошибка", cls: "esc" },
+      };
+      const stInfo = stLabels[a.status] || { label: a.status, cls: "" };
+      const buyerApprox = Math.round(Number(a.effective_price || 0) * getObservedBuyerRatio());
+      const pv = a.lot_preview || {};
+      const pTag = a.price_source === "custom" ? "индивидуальная" : (a.price_source === "level" ? `для ${blruLvlLabel(a.level)}` : "базовая");
+      $("modal-head").querySelector("h3").textContent = `${a.nickname} • ${a.server}`;
+
+      $("modal-body").innerHTML = `
+        <div class="row-actions" style="margin-top:0;margin-bottom:8px;align-items:center">
+          <span class="tag ${stInfo.cls}">${esc(stInfo.label)}</span>
+          <span class="tag ${a.eligible ? "ok" : "pause"}">${esc(a.eligibility_reason || (a.eligible ? "Готов 24/7" : "Вне фильтра"))}</span>
+          ${a.offer_id ? `<span class="tag muted-t">Лот #${esc(a.offer_id)}</span>` : ""}
+          ${a.order_id ? `<button class="chip-btn" type="button" id="blru-dt-ord">📦 #${esc(a.order_id)}</button>` : ""}
+        </div>
+
+        ${a.last_error ? `<div class="small" style="color:var(--danger);margin-bottom:8px">⚠️ Ошибка: ${esc(a.last_error)}${a.fail_count ? ` (попыток: ${a.fail_count})` : ""}</div>` : ""}
+
+        <div class="cred-box">
+          <div class="cred-line">
+            <span class="small muted">Цена продавцу</span>
+            <span><b>${esc(a.effective_price)} ₽</b> <span class="small muted">(${esc(pTag)}, покуп. ~${buyerApprox} ₽)</span></span>
+          </div>
+          <div class="cred-line">
+            <span class="small muted">Ник</span>
+            <div style="display:flex;gap:6px;align-items:center">
+              <span class="cred-val">${esc(a.nickname)}</span>
+              <button class="copy-btn" type="button" id="blru-cp-nick">📋</button>
+            </div>
+          </div>
+          <div class="cred-line">
+            <span class="small muted">Пароль</span>
+            <div style="display:flex;gap:6px;align-items:center">
+              <span class="cred-val" id="blru-dt-pw" data-shown="0">••••••••</span>
+              <button class="copy-btn" type="button" id="blru-pw-vis">👁</button>
+              <button class="copy-btn" type="button" id="blru-cp-pw">📋</button>
+            </div>
+          </div>
+          <div class="cred-line"><span class="small muted">Сервер / Уровень</span><span><b>${esc(a.server)}</b> • <b>${blruLvlLabel(a.level)}</b></span></div>
+          <div class="cred-line"><span class="small muted">Баланс / Имущка</span><span><b>${esc(a.money_str)}</b>${a.property_str && a.property_str !== "0К" ? ` • ${esc(a.property_str)}` : ""}</span></div>
+          ${a.loot && a.loot !== "NONE" ? `<div class="cred-line"><span class="small muted">Инвентарь / Лут</span><span class="small">${esc(a.loot)}</span></div>` : ""}
+          <div class="cred-line"><span class="small muted">Бонусы</span><span class="small">${esc(a.bonuses || "—")}</span></div>
+          <div class="cred-line">
+            <span class="small muted">Даты</span>
+            <span class="small muted">доб. ${esc((a.created_at || "—").slice(0, 16))}${a.listed_at ? ` · выст. ${esc(a.listed_at.slice(0, 16))}` : ""}${a.sold_at ? ` · прод. ${esc(a.sold_at.slice(0, 16))}` : ""}</span>
+          </div>
+        </div>
+
+        <div class="card" style="margin:10px 0 0;padding:11px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+            <b style="font-size:13.5px">📋 Предпросмотр лота FunPay</b>
+            <span class="tag muted-t">${a.using_custom_template ? "Свой шаблон" : "Стандарт"}</span>
+          </div>
+          <div class="small muted" style="font-weight:600">Заголовок (${esc((pv.summary_ru || "").length)}/100):</div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:3px">
+            <div style="flex:1;font-weight:600;font-size:13px">${esc(pv.summary_ru || "—")}</div>
+            <button class="copy-btn" type="button" id="blru-cp-sum">📋</button>
+          </div>
+          <div class="small muted" style="font-weight:600;margin-top:8px">Строка автовыдачи (secrets):</div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:3px">
+            <div class="mono" style="flex:1;font-size:12px;word-break:break-all">${esc(pv.secrets || "—")}</div>
+            <button class="copy-btn" type="button" id="blru-cp-sec">📋</button>
+          </div>
+          <details class="adv-box" style="margin-top:8px;padding-top:6px">
+            <summary>📝 Подробное описание лота (RU)</summary>
+            <div style="display:flex;justify-content:flex-end;margin-top:6px"><button class="copy-btn" type="button" id="blru-cp-desc">📋 Копировать описание</button></div>
+            <pre class="preview-pre">${esc(pv.desc_ru || "—")}</pre>
+          </details>
+        </div>
+
+        <details class="adv-box" style="margin-top:10px">
+          <summary>✏️ Изменить данные / цену аккаунта</summary>
+          <div style="margin-top:8px">
+            <div class="field"><label>Пароль</label><input id="blru-ed-pw" type="text" value="${esc(a.password)}" /></div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+              <div class="field"><label>LVL</label><input id="blru-ed-lvl" type="number" min="0" max="999" value="${esc(a.level)}" /></div>
+              <div class="field"><label>Баланс (₽)</label><input id="blru-ed-bal" type="number" min="0" value="${esc(a.balance)}" /></div>
+              <div class="field"><label>Своя цена (₽)</label><input id="blru-ed-pr" type="number" min="0" placeholder="авто" value="${esc(a.price_override || "")}" /></div>
+            </div>
+            <div class="field"><label>Имущество (property)</label><input id="blru-ed-prop" type="text" value="${esc(a.property || "NONE")}" /></div>
+            <button class="btn" id="blru-ed-save" type="button">💾 Сохранить параметры</button>
+          </div>
+        </details>
+
+        <div class="row-actions" style="margin-top:12px">
+          <button class="chip-btn" type="button" id="blru-dt-price">💰 Цена</button>
+          ${["ready", "paused", "error"].includes(a.status) ? `<button class="chip-btn success" type="button" id="blru-dt-pub">🚀 Выставить</button>` : ""}
+          ${a.status === "on_sale" && a.offer_id ? `<button class="chip-btn primary" type="button" id="blru-dt-fpedit">${SVG_ICONS.edit}<span>Редактор FunPay</span></button>` : ""}
+          ${a.funpay_url ? `<button class="chip-btn" type="button" id="blru-dt-fpurl">${SVG_ICONS.external}<span>На FunPay</span></button>` : ""}
+          ${a.status === "ready" ? `<button class="chip-btn warn" type="button" id="blru-dt-pause">⏸ Пауза</button>` : ""}
+          ${["paused", "error"].includes(a.status) ? `<button class="chip-btn" type="button" id="blru-dt-ready">▶ В очередь</button>` : ""}
+          <button class="chip-btn danger" type="button" id="blru-dt-del">${SVG_ICONS.trash}<span>Удалить</span></button>
+        </div>
+      `;
+
+      $("blru-cp-nick").onclick = (e) => copyText(a.nickname, "Ник скопирован", e.currentTarget);
+      $("blru-cp-pw").onclick = (e) => copyText(a.password, "Пароль скопирован", e.currentTarget);
+      $("blru-cp-sum").onclick = (e) => copyText(pv.summary_ru || "", "Заголовок скопирован", e.currentTarget);
+      $("blru-cp-sec").onclick = (e) => copyText(pv.secrets || "", "Строка автовыдачи скопирована", e.currentTarget);
+      $("blru-cp-desc").onclick = (e) => copyText(pv.desc_ru || "", "Описание скопировано", e.currentTarget);
+      $("blru-pw-vis").onclick = () => {
+        const pwEl = $("blru-dt-pw");
+        if (!pwEl) return;
+        const next = pwEl.dataset.shown !== "1";
+        pwEl.dataset.shown = next ? "1" : "0";
+        pwEl.textContent = next ? (a.password || "—") : "••••••••";
+      };
+      if ($("blru-dt-ord")) $("blru-dt-ord").onclick = () => { closeModal(); openOrderDetail(a.order_id); };
+      if ($("blru-dt-fpurl")) $("blru-dt-fpurl").onclick = () => openExternalUrl(a.funpay_url);
+      if ($("blru-dt-fpedit")) $("blru-dt-fpedit").onclick = () => openLotEditor(1442, Number(a.offer_id));
+      $("blru-dt-price").onclick = () => openBlruAccountPriceModal(a);
+
+      $("blru-ed-save").onclick = () => withBtnBusy($("blru-ed-save"), "⏳ Сохраняю...", async () => {
+        try {
+          await api("/api/blru/account/update", {
+            method: "POST",
+            body: {
+              fp_key: a.fp_key,
+              password: $("blru-ed-pw").value,
+              level: $("blru-ed-lvl").value,
+              balance: $("blru-ed-bal").value,
+              property: $("blru-ed-prop").value,
+              price_override: $("blru-ed-pr").value,
+            },
+          });
+          haptic("ok");
+          toast("✅ Данные аккаунта обновлены");
+          openBlruAccountDetailModal(a.fp_key);
+          renderBlruQueueView(true);
+        } catch (err) { toast(`⚠️ ${err.message}`); }
+      });
+
+      if ($("blru-dt-pub")) {
+        $("blru-dt-pub").onclick = () => withBtnBusy($("blru-dt-pub"), "⏳ Публикую...", async () => {
+          try {
+            const r = await api("/api/blru/publish", { method: "POST", body: { fp_key: a.fp_key } });
+            if (r.published_count > 0) { haptic("ok"); toast("✅ Лот опубликован!"); closeModal(); }
+            else { toast(`⚠️ ${(r.errors || ["Ошибка"])[0]}`); }
+            renderBlruQueueView(true);
+          } catch (err) { toast(`⚠️ ${err.message}`); }
+        });
+      }
+      const changeStatus = (btn, toStatus) => withBtnBusy(btn, "⏳...", async () => {
+        try {
+          await api("/api/blru/account/status", { method: "POST", body: { fp_key: a.fp_key, status: toStatus } });
+          haptic("ok");
+          if (toStatus === "delete") { toast("🗑 Удалено"); closeModal(); }
+          else openBlruAccountDetailModal(a.fp_key);
+          renderBlruQueueView(true);
+        } catch (err) { toast(`⚠️ ${err.message}`); }
+      });
+      if ($("blru-dt-pause")) $("blru-dt-pause").onclick = (e) => changeStatus(e.currentTarget, "paused");
+      if ($("blru-dt-ready")) $("blru-dt-ready").onclick = (e) => changeStatus(e.currentTarget, "ready");
+      $("blru-dt-del").onclick = (e) => {
+        if (!confirm(`Удалить аккаунт ${a.nickname} из очереди 24/7 бота?`)) return;
+        changeStatus(e.currentTarget, "delete");
+      };
+    } catch (e) {
+      $("modal-body").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+    }
   }
 
   function openBlruAccountPriceModal(acc) {
@@ -2778,6 +3021,14 @@
       const secLines = (f.secrets || "").split(/\r?\n/).filter((x) => x.trim()).length;
 
       $("modal-body").innerHTML = `
+        <div class="row-actions" style="margin-top:0;margin-bottom:10px;justify-content:space-between;align-items:center">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span class="tag ${f.active ? "ok" : "pause"}">${f.active ? "Активен" : "Выключен"}</span>
+            <span class="tag muted-t">${f.auto_delivery ? "Автовыдача" : "Ручная выдача"}</span>
+            ${offerId ? `<span class="tag muted-t">#${offerId}</span>` : ""}
+          </div>
+          ${offerId ? `<button class="chip-btn" type="button" id="lf-open-fp">${SVG_ICONS.external}<span>На FunPay</span></button>` : ""}
+        </div>
         <div class="field"><label>Краткое описание (RU)</label><input id="lf-sum-ru" type="text" value="${esc(f.summary_ru)}" /></div>
         <div class="field"><label>Подробное описание (RU)</label><textarea id="lf-desc-ru">${esc(f.desc_ru)}</textarea></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
@@ -2793,10 +3044,11 @@
         </div>
         ${extraHtml}
         <div style="display:flex;gap:8px;margin-top:12px">
-          <button class="btn" id="lf-save">💾 Сохранить</button>
-          ${offerId ? `<button class="btn danger" id="lf-del" style="width:auto;padding:12px 16px">🗑</button>` : ""}
+          <button class="btn" id="lf-save" style="flex:1">💾 Сохранить</button>
+          ${offerId ? `<button class="btn danger" id="lf-del" style="width:auto;padding:10px 14px" title="Удалить лот">${SVG_ICONS.trash}</button>` : ""}
         </div>
       `;
+      if ($("lf-open-fp")) $("lf-open-fp").onclick = () => openExternalUrl(`https://funpay.com/lots/offer?id=${offerId}`);
       $("lf-secrets").oninput = () => {
         $("sec-cnt").textContent = String($("lf-secrets").value.split(/\r?\n/).filter((x) => x.trim()).length);
       };
