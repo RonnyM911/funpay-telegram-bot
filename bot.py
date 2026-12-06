@@ -2266,6 +2266,7 @@ async def blru_autolist_loop():
                             f"🆕 Выставлен: <b>{esc(item.get('nickname') or '')}</b> [{esc(item.get('server') or '')}]\n"
                             f"💰 Цена: <b>{esc(item.get('price'))} ₽</b> · Лот <code>#{esc(item.get('offer_id') or '?')}</code>",
                             buttons=blru_btns,
+                            silent=True,
                         )
                     except Exception:
                         pass
@@ -4133,9 +4134,9 @@ async def _tg_already_sent(text: str, window: int = 120) -> bool:
 _recent_sent_texts: dict[str, float] = {}
 
 
-async def notify(text: str, buttons: list | None = None):
+async def notify(text: str, buttons: list | None = None, silent: bool = False):
     """Шлёт уведомление владельцу; до 3 попыток с паузами.
-    При проблемах с разметкой/длиной — повторяет без HTML."""
+    При проблемах с разметкой/длиной — повторяет без HTML. silent=True — без звука и пуш-уведомления."""
     if tg is None:
         log.warning("Telegram не подключён — уведомление пропущено: %.60s", _norm(text))
         return
@@ -4157,7 +4158,7 @@ async def notify(text: str, buttons: list | None = None):
     _recent_sent_texts[flat_n] = now_n
     for attempt in range(3):
         try:
-            return await tg.send_message(TG_USER_ID, text, buttons=buttons, link_preview=False)
+            return await tg.send_message(TG_USER_ID, text, buttons=buttons, link_preview=False, silent=silent)
         except Exception as e:
             msg = str(e)
             if "Could not find the input entity" in msg:
@@ -4171,7 +4172,7 @@ async def notify(text: str, buttons: list | None = None):
                 # аварийная отправка без разметки
                 try:
                     return await tg.send_message(TG_USER_ID, strip_html(text)[:4000],
-                                                 buttons=buttons, link_preview=False)
+                                                 buttons=buttons, link_preview=False, silent=silent)
                 except Exception:
                     pass
             log.error("Уведомление не ушло (попытка %d/3): %s", attempt + 1, e)
@@ -7061,6 +7062,22 @@ async def on_ban_button(event):
         except Exception:
             pass
         if not hits:
+            # Ищем недавние оплаченные заказы (автовыдача могла снять unread до запуска/клика)
+            missed_orders = []
+            try:
+                missed_orders = await asyncio.to_thread(_collect_missed_paid_orders_sync, 1800.0)
+            except Exception as e:
+                log.debug("Не удалось проверить пропущенные заказы в offline:msgs: %s", e)
+            if missed_orders:
+                for mo in missed_orders:
+                    oid_s = str(getattr(mo, "id", "") or "")
+                    if oid_s:
+                        _seen_new_orders[oid_s] = time.time()
+                    asyncio.create_task(_bg_cache_order(oid_s, mo))
+                    _schedule_after_payment_hint(mo)
+                    await _notify_new_order_event(mo)
+                await event.answer(f"Показано заказов: {len(missed_orders)}")
+                return
             await event.answer("Непрочитанных сообщений нет")
             await event.respond("📭 Непрочитанных сообщений от покупателей нет.")
             return
@@ -9776,6 +9793,33 @@ async def stats_refresh_loop():
         await asyncio.sleep(240.0)
 
 
+def _collect_missed_paid_orders_sync(max_age_sec: float = 1200.0) -> list:
+    """Возвращает свежие оплаченные заказы (за время рестарта/простоя), которые ещё не попали в orders_acc_cache."""
+    acc_obj = globals().get("acc")
+    if acc_obj is None or not hasattr(acc_obj, "get_sells"):
+        return []
+    try:
+        _, orders = acc_obj.get_sells(state="paid")
+    except Exception as e:
+        log.warning("Не удалось проверить свежие оплаченные заказы: %s", e)
+        return []
+    now = time.time()
+    missed = []
+    for o in orders or []:
+        oid_s = str(getattr(o, "id", "") or "")
+        if not oid_s:
+            continue
+        with _orders_acc_lock:
+            known = oid_s in orders_acc_cache
+        if known or oid_s in _seen_new_orders:
+            continue
+        paid_ts = _order_paid_ts(o)
+        if paid_ts is None or (now - paid_ts) > max_age_sec:
+            continue
+        missed.append(o)
+    return missed
+
+
 def _filter_real_offline_hits(raw_hits: list) -> list:
     """Оставляет для кнопки «Сообщения за время простоя» только чаты, где реально нужно внимание (не свои ответы и не бан/бот)."""
     real = []
@@ -9981,6 +10025,19 @@ async def main():
                     "Меню товаров — /start",
                     buttons=[btn_row] if btn_row else Button.clear(),
                 )
+                try:
+                    missed_orders = await asyncio.to_thread(_collect_missed_paid_orders_sync, 1200.0)
+                    for mo in missed_orders:
+                        oid_s = str(getattr(mo, "id", "") or "")
+                        if oid_s:
+                            _seen_new_orders[oid_s] = time.time()
+                        asyncio.create_task(_bg_cache_order(oid_s, mo))
+                        _schedule_after_payment_hint(mo)
+                        await _notify_new_order_event(mo)
+                    if missed_orders:
+                        _schedule_blru_reconcile(delay_sec=5.0)
+                except Exception:
+                    log.exception("Не удалось дослать заказы за время рестарта")
             elif hits:
                 await notify(
                     f"🔄 Telegram переподключён. Непрочитанных чатов: <b>{len(offline_hits)}</b>.",
