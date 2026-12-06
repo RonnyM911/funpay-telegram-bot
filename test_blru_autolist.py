@@ -353,14 +353,14 @@ class BlruAutoListTests(unittest.TestCase):
         return acc
 
     def test_lot_number_never_sends_bare_zero(self):
-        # FunPay на PHP считает "0" пустым полем (empty("0") === true) и отвечает «Заполните это поле.»
-        self.assertEqual(ba.lot_number(0), "0.0")
-        self.assertEqual(ba.lot_number(None), "0.0")
-        self.assertEqual(ba.lot_number(-3), "0.0")
-        self.assertEqual(ba.lot_number("abc"), "0.0")
+        # FunPay на PHP отклоняет и "0", и "0.0" с «Заполните это поле.» — минимум "1"
+        self.assertEqual(ba.lot_number(0), "1")
+        self.assertEqual(ba.lot_number(None), "1")
+        self.assertEqual(ba.lot_number(-3), "1")
+        self.assertEqual(ba.lot_number("abc"), "1")
         self.assertEqual(ba.lot_number(105), "105")
         self.assertEqual(ba.lot_number(105.0), "105")
-        self.assertEqual(ba.lot_number(0.5), "0.0")      # меньше тысячи — тот же ноль
+        self.assertEqual(ba.lot_number(0.5), "1")        # меньше тысячи — минимум 1
         self.assertEqual(ba.lot_number(1.25), "1")       # дробные тысячи — целое, как и раньше
         self.assertEqual(ba.lot_number("43"), "43")
 
@@ -426,7 +426,7 @@ class BlruAutoListTests(unittest.TestCase):
         res = self.mgr.reconcile_and_fill(acc, max_publish=1)
         self.assertEqual(len(res["published"]), 1, res)
         p = self.saves[0]
-        self.assertEqual(p["fields[property]"], "0.0")  # имущество отсутствует — не голый ноль
+        self.assertEqual(p["fields[property]"], "1")    # имущество отсутствует — минимум 1 для FunPay
         self.assertEqual(p["fields[level]"], "2")
         self.assertEqual(p["fields[currency]"], "43")
 
@@ -434,7 +434,7 @@ class BlruAutoListTests(unittest.TestCase):
         res2 = self.mgr.reconcile_and_fill(acc, max_publish=1)
         self.assertEqual(len(res2["published"]), 1, res2)
         p2 = self.saves[1]
-        self.assertEqual(p2["fields[level]"], "0.0")    # уровень не распознан — не голый ноль
+        self.assertEqual(p2["fields[level]"], "1")      # уровень не распознан — минимум 1 для FunPay
         self.assertEqual(p2["fields[property]"], "1052")
 
     def _cycle(self, acc):
@@ -605,6 +605,13 @@ class BlruAutoListTests(unittest.TestCase):
         st = self.mgr.get_state_for_miniapp()
         self.assertEqual(st["sync"]["funpay_total_lots"], 2)
         self.assertEqual(st["sync"]["last_autolist_status"], "slots_full")
+
+        # Аккаунты с устаревшей ошибкой «Заполните это поле.» автоматически возвращаются в очередь
+        self.mgr._mark_account_error("wait one@platinum", "FunPay: Стоимость имущества (к) — Заполните это поле.")
+        mgr_reloaded = ba.BlruAutoListManager(self.db_path, env_sync_token="sync-secret-123")
+        reloaded_rec = {a["fp_key"]: a for a in mgr_reloaded.get_state_for_miniapp()["accounts"]}["wait one@platinum"]
+        self.assertEqual(reloaded_rec["status"], "ready")
+        self.assertEqual(reloaded_rec["last_error"], "")
 
 
 if __name__ == "__main__":
