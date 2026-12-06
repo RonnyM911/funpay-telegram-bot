@@ -45,6 +45,8 @@
     activeChatSig: "",
     activeChatNote: null,
     analysis: null,
+    analysisFilter: "all",
+    analysisScroll: 0,
     pendingImages: [], // прикреплённые фото текущего чата: { id, file, url, status, ... }
     justSent: [],      // свои тексты, отправленные только что (пока их нет в истории FunPay)
     ordersType: "sales",
@@ -79,15 +81,15 @@
   // Как часто (мс) открытый экран сам подтягивает свежие данные — без перезагрузки страницы.
   // Интервалы не меньше серверного кэша соответствующего запроса, чтобы не дёргать FunPay зря.
   const LIVE = {
-    chat: 4500,     // открытый чат — почти вживую
-    chats: 8000,    // список чатов (сервер кэширует его на 8 с)
-    blru: 5000,     // очередь автовыставления — локальная база, дёшево
-    orders: 12000,
-    order: 15000,
+    chat: 3000,     // открытый чат — почти вживую
+    chats: 5000,    // список чатов (сервер кэширует на 4 с + сбрасывает по событиям)
+    blru: 4000,     // очередь автовыставления — локальная база, дёшево
+    orders: 8000,
+    order: 12000,
     lots: 60000,
     tickets: 45000,
     stats: 60000,
-    bot: 15000,
+    bot: 12000,
   };
 
   function updateBlruBadge(data) {
@@ -441,10 +443,12 @@
     if (!defer) view.scrollTop = top;
   }
 
-  // Пользователь печатает в поле на этом экране — перерисовка собьёт ввод
+  // Пользователь печатает в поле формы на этом экране — перерисовка собьёт ввод.
+  // Поле поиска (.search-input) живёт в .sticky-tools вне #chats-list/#orders-list — ему обновление списка не мешает.
   function typingGuard() {
     const ae = document.activeElement;
     if (!ae || !view.contains(ae)) return false;
+    if (ae.classList && ae.classList.contains("search-input")) return false;
     if (ae.tagName === "TEXTAREA" || ae.tagName === "SELECT") return true;
     return (ae.tagName === "INPUT") && !["checkbox", "radio", "button"].includes(ae.type) && String(ae.value || "").trim() !== "";
   }
@@ -471,9 +475,12 @@
   const onTab = (tab) => () => state.tab === tab && !state.subView;
 
   // Вернулись в приложение — сразу подтягиваем свежее, не ждём таймер
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.liveRun) state.liveRun();
-  });
+  const triggerLiveNow = () => { if (!document.hidden && state.liveRun) state.liveRun(); };
+  document.addEventListener("visibilitychange", triggerLiveNow);
+  window.addEventListener("focus", triggerLiveNow);
+  if (tg && typeof tg.onEvent === "function") {
+    try { tg.onEvent("activated", triggerLiveNow); } catch (_) {}
+  }
 
   function setHeader(title, sub = "", actionsHtml = "", showBack = false, avatarHtml = "") {
     topTitle.textContent = title;
@@ -498,10 +505,16 @@
 
   function goBack() {
     haptic("light");
+    const ret = state.subView && state.subView.returnTo;
     stopPolling();
     state.subView = null;
     state.activeChatId = null;
     view.classList.remove("chat-mode");
+    if (ret && ret.type === "analysis") {
+      state.restoreScroll = state.analysisScroll || 0;
+      openAnalysis(false);
+      return;
+    }
     state.restoreScroll = state.listScroll; // список ждёт там, где его оставили
     renderTab(state.tab, false);
   }
@@ -582,10 +595,11 @@
   }
 
   async function renderChatsTab(force = false) {
-    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="chip-btn" id="act-analysis" title="Найти нерешённые споры">🔎 Анализ</button><button class="icon-btn" id="act-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="act-refresh" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    const anCnt = state.analysis && Array.isArray(state.analysis.items) && state.analysis.items.length ? ` (${state.analysis.items.length})` : "";
+    setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="chip-btn" id="act-analysis" title="Найти нерешённые споры">🔎 Анализ${anCnt}</button><button class="icon-btn" id="act-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="act-refresh" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("act-settings").onclick = openSettingsPage;
     $("act-refresh").onclick = () => renderChatsTab(true);
-    $("act-analysis").onclick = () => openAnalysis(true);
+    $("act-analysis").onclick = () => openAnalysis(false);
 
     const f = state.chatFilter;
     setViewHtml(`
@@ -799,8 +813,9 @@
   const ANALYSIS_KIND_LABEL = {
     buyer_waiting: { cls: "esc", label: "🔴 Покупатель ждёт ответа" },
     seller_called: { cls: "esc", label: "🆘 ИИ позвал тебя — ответь сам" },
+    arbitration: { cls: "esc", label: "⚖️ Арбитраж / запрос подтверждения" },
     open_note: { cls: "pause", label: "🏷 Открытая метка" },
-    answered: { cls: "pause", label: "🟡 Ты ответил — покупатель молчит" },
+    answered: { cls: "pause", label: "🟡 Отвечено — контроль" },
     unknown: { cls: "muted-t", label: "❓ Не удалось прочитать чат" },
   };
 
@@ -842,20 +857,62 @@
   async function openAnalysis(force = false) {
     haptic("light");
     stopPolling();
-    state.listScroll = view.scrollTop;
+    if (!state.subView || state.subView.type !== "analysis") {
+      state.listScroll = view.scrollTop;
+    }
     state.subView = { type: "analysis" };
     state.activeChatId = null;
     view.classList.remove("chat-mode");
 
     const draw = (data) => {
-      const items = data.items || [];
-      setHeader("🔎 Анализ чатов", items.length ? `Нужно внимание: ${items.length} · проверено ${data.scanned || "?"}` : `Всё чисто · проверено ${data.scanned || "?"} чатов`, `<button class="icon-btn" id="an-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
-      if (!items.length) {
-        view.innerHTML = `<div class="center-msg">✅ Нерешённых споров нет среди последних ${esc(data.scanned || "?")} чатов.<br><span class="small muted">Сюда попадают чаты, где покупатель написал о проблеме или прислал скрин и ждёт ответа, где ИИ позвал тебя, и чаты с открытыми метками.</span></div>`;
+      const allItems = data.items || [];
+      const flt = state.analysisFilter || "all";
+      const matchF = (it) => {
+        const k = (it.problem || {}).kind;
+        if (flt === "waiting") return k === "buyer_waiting";
+        if (flt === "arb") return k === "seller_called" || k === "arbitration";
+        if (flt === "notes") return k === "open_note" || Boolean(it.tag || it.note);
+        if (flt === "answered") return k === "answered";
+        return true;
+      };
+      const items = allItems.filter(matchF);
+      const ageMin = data.generated_at ? Math.max(0, Math.floor((Date.now() - Number(data.generated_at) * 1000) / 60000)) : 0;
+      const ageLbl = ageMin < 1 ? "только что" : `${ageMin} мин назад`;
+      setHeader(
+        "🔎 Анализ чатов",
+        allItems.length ? `Проблемных: ${allItems.length} · проверено ${data.scanned || "?"} · ${ageLbl}` : `Всё чисто · проверено ${data.scanned || "?"} · ${ageLbl}`,
+        `<button class="icon-btn" id="an-ref" title="Пересканировать">${SVG_ICONS.refresh}</button>`,
+        true
+      );
+      const cntW = allItems.filter((x) => (x.problem || {}).kind === "buyer_waiting").length;
+      const cntA = allItems.filter((x) => ["seller_called", "arbitration"].includes((x.problem || {}).kind)).length;
+      const cntN = allItems.filter((x) => (x.problem || {}).kind === "open_note" || x.tag || x.note).length;
+      const cntAns = allItems.filter((x) => (x.problem || {}).kind === "answered").length;
+      const pillsHtml = `
+        <div class="sticky-tools">
+          <div class="pills pills-scroll" style="padding-top:0">
+            <button class="pill ${flt === "all" ? "active" : ""}" data-af="all">Все (${allItems.length})</button>
+            <button class="pill ${flt === "waiting" ? "active" : ""}" data-af="waiting">🔴 Ждут (${cntW})</button>
+            <button class="pill ${flt === "arb" ? "active" : ""}" data-af="arb">⚖️ Зовут/арб (${cntA})</button>
+            <button class="pill ${flt === "notes" ? "active" : ""}" data-af="notes">🏷 Метки (${cntN})</button>
+            <button class="pill ${flt === "answered" ? "active" : ""}" data-af="answered">🟡 Отвечено (${cntAns})</button>
+          </div>
+        </div>`;
+      if (!allItems.length) {
+        view.innerHTML = pillsHtml + `<div class="center-msg">✅ Нерешённых споров нет среди ${esc(data.scanned || "?")} чатов.<br><span class="small muted">Проверяются жалобы, скриншоты, неотвеченные вопросы, эскалации ИИ, запросы подтверждения FunPay и открытые метки.</span></div>`;
+      } else if (!items.length) {
+        view.innerHTML = pillsHtml + `<div class="center-msg">В этом фильтре пусто. Нажми «Все (${allItems.length})».</div>`;
       } else {
-        view.innerHTML = `<div class="small muted" style="padding:4px 2px 8px">Сверху — те, где покупатель ждёт твоего ответа. Нажми «✅ Решено», когда разобрался.</div>` + items.map(analysisCard).join("");
+        view.innerHTML = pillsHtml + `<div class="list">` + items.map(analysisCard).join("") + `</div>`;
+        if (state.restoreScroll !== null) {
+          view.scrollTop = state.restoreScroll;
+          state.restoreScroll = null;
+        }
         view.querySelectorAll("[data-an-chat]").forEach((b) => {
-          b.onclick = () => openChat(Number(b.dataset.anChat), b.dataset.anName, b.dataset.anAv || "");
+          b.onclick = () => {
+            state.analysisScroll = view.scrollTop;
+            openChat(Number(b.dataset.anChat), b.dataset.anName, b.dataset.anAv || "", { type: "analysis" });
+          };
         });
         view.querySelectorAll("[data-an-note]").forEach((b) => {
           b.onclick = () => {
@@ -872,25 +929,34 @@
               await api(`/api/chats/${it.id}/note`, { method: "POST", body: { note: it.note || "", tag: "done" } });
               haptic("ok");
               toast(`✅ ${it.name}: помечено решённым`);
-              state.analysis = null;
-              openAnalysis(false);
+              if (state.analysis && Array.isArray(state.analysis.items)) {
+                state.analysis.items = state.analysis.items.filter((x) => Number(x.id) !== Number(it.id));
+              }
+              draw(state.analysis || { items: [], scanned: data.scanned, generated_at: data.generated_at });
             } catch (err) { b.disabled = false; toast(`⚠️ ${err.message}`); }
           };
         });
       }
+      view.querySelectorAll("[data-af]").forEach((p) => {
+        p.onclick = () => {
+          haptic("light");
+          state.analysisFilter = p.dataset.af;
+          draw(data);
+        };
+      });
       const ref = $("an-ref");
       if (ref) ref.onclick = () => openAnalysis(true);
     };
 
-    const fresh = state.analysis && Date.now() - Number(state.analysis.generated_at || 0) * 1000 < 90000;
+    const fresh = state.analysis && Date.now() - Number(state.analysis.generated_at || 0) * 1000 < 300000;
     if (!force && fresh) {
       draw(state.analysis);
       return;
     }
-    setHeader("🔎 Анализ чатов", "Смотрю последние чаты…", "", true);
-    view.innerHTML = `<div class="center-msg">🔎 Анализирую переписку, метки и статусы покупателей…</div>`;
+    setHeader("🔎 Анализ чатов", "Сканирую чаты и споры…", "", true);
+    view.innerHTML = `<div class="center-msg">🔎 Проверяю последние чаты, арбитраж, заметки и статусы покупателей…</div>`;
     try {
-      const data = await api("/api/chats/analysis?refresh=0", { timeout: 150000 });
+      const data = await api(`/api/chats/analysis?refresh=${force ? 1 : 0}`, { timeout: 150000 });
       if (!state.subView || state.subView.type !== "analysis") return;
       state.analysis = data;
       draw(data);
@@ -901,12 +967,56 @@
     }
   }
 
+  function classifySysMsg(m) {
+    const raw = String(m.text || "").trim();
+    const low = raw.toLowerCase();
+    const mOrd = raw.match(/#([A-Z0-9]{5,12})/i);
+    const oid = mOrd ? `#${mOrd[1].toUpperCase()}` : "";
+    if (/запрос на подтверждение|передан на рассмотрение|ответственный сотрудник/i.test(raw)) {
+      return {
+        card: true, tone: "warn", title: `⏳ Арбитраж / подтверждение заказа ${oid}`.trim(),
+        summary: "Заказ передан на рассмотрение FunPay: сотрудник подключится за 3–5 суток, либо покупатель подтвердит сам.",
+        full: raw,
+      };
+    }
+    if (/вернул деньги|возврат|часть средств по заказу/i.test(low)) {
+      return { card: true, tone: "err", title: `💸 Возврат средств ${oid}`.trim(), summary: raw, full: "" };
+    }
+    if (/подтвердил успешное выполнение заказа/i.test(low)) {
+      return { card: true, tone: "ok", title: `✅ Заказ подтверждён ${oid}`.trim(), summary: raw, full: "" };
+    }
+    if (/оплатил заказ/i.test(low)) {
+      return { card: true, tone: "info", title: `💳 Оплата заказа ${oid}`.trim(), summary: raw, full: "" };
+    }
+    if (/отзыв к заказу|ответил на отзыв/i.test(low)) {
+      return { card: true, tone: "ok", title: `⭐ Отзыв по заказу ${oid}`.trim(), summary: raw, full: "" };
+    }
+    if (/discord|дискорд|нарушением правил|жалоб|заблокир|поддержк/i.test(low)) {
+      return { card: true, tone: "warn", title: "🛡 Системное предупреждение FunPay", summary: raw, full: "" };
+    }
+    if (raw.length >= 85 || raw.includes("\n")) {
+      return { card: true, tone: "info", title: "ℹ️ Сообщение FunPay", summary: raw, full: "" };
+    }
+    return { card: false, text: raw };
+  }
+
   function buildMsgNode(m, senderKey, grp) {
     const el = document.createElement("div");
     el.dataset.mid = String(m.id || "");
     if (m.is_system) {
-      el.className = "msg-sys";
-      el.textContent = m.text || "";
+      const meta = classifySysMsg(m);
+      if (!meta.card) {
+        el.className = "msg-sys";
+        el.textContent = meta.text;
+        return el;
+      }
+      el.className = `msg-sys-card ${meta.tone || "info"}`;
+      const showMore = meta.full && meta.full !== meta.summary;
+      el.innerHTML = `
+        <div class="sys-head"><span>${esc(meta.title)}</span>${m.time ? `<span class="sys-time">${esc(m.time)}</span>` : ""}</div>
+        <div class="sys-summary">${esc(meta.summary)}</div>
+        ${showMore ? `<details class="sys-more"><summary>Полный текст FunPay ▾</summary><div class="sys-full">${esc(meta.full)}</div></details>` : ""}
+      `;
       return el;
     }
     el.className = `bubble ${senderKey}${grp}${m.pending ? " pending" : ""}`;
@@ -1034,7 +1144,7 @@
     return true;
   }
 
-  async function openChat(chatId, chatName = "", chatAvatar = "") {
+  async function openChat(chatId, chatName = "", chatAvatar = "", returnTo = null) {
     haptic("light");
     stopPolling();
     state.listScroll = view.scrollTop;
@@ -1042,7 +1152,7 @@
       const hit = (state.chats || []).find((x) => Number(x.id) === Number(chatId));
       if (hit && hit.avatar) chatAvatar = hit.avatar;
     }
-    state.subView = { type: "chat", chatId, chatName };
+    state.subView = { type: "chat", chatId, chatName, returnTo };
     state.activeChatId = chatId;
     state.activeChatName = chatName || `Chat #${chatId}`;
     state.activeChatAvatar = chatAvatar || "";
@@ -1185,9 +1295,9 @@
       renderActive(true, true);
     }
 
-    await refreshActiveChat(true);
-    // Открытый чат обновляется вживую; ввод сообщения обновлению не мешает
+    // Открытый чат обновляется вживую каждые 3 сек; таймер запускаем сразу, не блокируясь первым запросом
     startLiveRefresh(() => refreshActiveChat(false, true), LIVE.chat, () => false, () => state.activeChatId === chatId);
+    await refreshActiveChat(true);
   }
 
   // ---- Прикреплённые фото: панель предпросмотра над полем ввода ----
@@ -1362,9 +1472,11 @@
       topSub.textContent = subParts.join(" • ") || "FunPay чат";
 
       const prevCount = state.activeChatMsgs.length;
+      const prevLastId = lastChatMsgId();
       state.activeChatMsgs = data.messages || [];
       setCached(`chat:${cid}`, data);
-      renderActive(scrollBottom || state.activeChatMsgs.length > prevCount);
+      const hasNewMsg = lastChatMsgId() > prevLastId || state.activeChatMsgs.length > prevCount;
+      renderActive(scrollBottom || hasNewMsg);
     } catch (e) {
       if (!silent && !state.activeChatMsgs.length) toast(`⚠️ ${e.message}`);
     }
@@ -3252,7 +3364,7 @@
       switchTab("chats");
     }
 
-    // Периодически обновляем счётчики и статус аккаунта в фоне без перезагрузки
+    // Периодически обновляем счётчики чатов и BlRu в фоне без перезагрузки
     setInterval(() => {
       if (document.hidden) return;
       api("/api/blru/state").then((bs) => {
@@ -3260,7 +3372,18 @@
         setCached("blru:state", bs);
         updateBlruBadge(bs);
       }).catch(() => {});
-    }, 25000);
+      if (state.tab !== "chats" || state.subView) {
+        api("/api/chats?filter=all&q=&refresh=0", { timeout: 15000 }).then((cd) => {
+          const b = $("badge-chats");
+          if (b && cd) {
+            if (cd.unread_total > 0) {
+              b.textContent = cd.unread_total > 99 ? "99+" : String(cd.unread_total);
+              b.classList.remove("hidden");
+            } else b.classList.add("hidden");
+          }
+        }).catch(() => {});
+      }
+    }, 20000);
   }
 
   init();
