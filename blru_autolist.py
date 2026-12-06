@@ -616,17 +616,18 @@ _ACCOUNT_DATA_FIELDS = {"fields[level]", "fields[currency]", "fields[property]",
 
 
 def lot_number(value_k: Any) -> str:
-    """Строка для обязательного числового поля лота (значение в тысячах), как раньше целое.
+    """Строка для обязательного числового поля лота (значение в тысячах), >= 1.
 
-    FunPay валидирует поля через empty(), а в PHP empty("0") === true — голый ноль
-    приходит как «Заполните это поле.». Поэтому ноль уходит как "0.0" (не пустая строка),
-    остальные значения — целыми, как и до исправления."""
+    FunPay на PHP проверяет float-значение (empty((float)$val) / <= 0), поэтому
+    как "0", так и "0.0" отклоняются ошибкой «Заполните это поле.». На живом FunPay
+    в разделе 1442 минимальное валидное значение — "1" (при этом в тексте лота
+    честно остаётся 0К)."""
     try:
         v = float(value_k)
     except (TypeError, ValueError):
         v = 0.0
     if v < 1:
-        return "0.0"
+        return "1"
     return str(int(v))
 
 
@@ -846,6 +847,12 @@ class BlruAutoListManager:
             settings["min_balance_k"] = 0
 
         accounts = raw.get("accounts") if isinstance(raw.get("accounts"), dict) else {}
+        recovered_zero_err = False
+        for rec in accounts.values():
+            if isinstance(rec, dict) and rec.get("status") == "error" and "заполните это поле" in str(rec.get("last_error") or "").lower():
+                rec["status"] = "ready"
+                rec["last_error"] = ""
+                recovered_zero_err = True
         pending = raw.get("pending_deletions") if isinstance(raw.get("pending_deletions"), list) else []
         events = raw.get("events") if isinstance(raw.get("events"), list) else []
         token = self._env_sync_token or str(raw.get("sync_token") or "").strip() or _secrets.token_urlsafe(24)
@@ -864,7 +871,7 @@ class BlruAutoListManager:
             "last_autolist_status": str(raw.get("last_autolist_status") or ""),
             "last_autolist_error": str(raw.get("last_autolist_error") or ""),
         }
-        if not raw.get("sync_token") and not self._env_sync_token:
+        if recovered_zero_err or (not raw.get("sync_token") and not self._env_sync_token):
             self._save_locked(merged)
         return merged
 
