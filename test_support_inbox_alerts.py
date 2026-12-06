@@ -1112,6 +1112,19 @@ class TestMiniAppFixes(unittest.TestCase):
                 finally:
                     bot._ai_schedule = orig_sched
                     bot.LLM_ENABLED = orig_llm_en
+
+                # 13) Прокси вложений тикетов отклоняет сторонние домены и отдаёт data_url только для support.funpay.com/attachment*
+                async def _check_att():
+                    srv2 = ws.MiniAppServer({})
+                    with self.assertRaises(ValueError):
+                        await srv2._api_ticket_attachment("https://evil.example/attachment/1")
+                    async def _fake_get(u):
+                        return SimpleNamespace(status_code=200, content=b"PNG", headers={"Content-Type": "image/png"}), None, None
+                    srv2._support_get = _fake_get
+                    res_att = await srv2._api_ticket_attachment("/attachment/123")
+                    self.assertEqual(res_att["mime"], "image/png")
+                    self.assertTrue(res_att["data_url"].startswith("data:image/png;base64,"))
+                asyncio.run(_check_att())
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc

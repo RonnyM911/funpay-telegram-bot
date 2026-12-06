@@ -2839,21 +2839,76 @@
   }
 
   // ==================== TAB 4: SUPPORT TICKETS ====================
+  function ticketStatusBucket(status) {
+    const s = String(status || "").toLowerCase().replace(/ё/g, "е");
+    if (/решен|закрыт/.test(s)) return "done";
+    if (/ожидан/.test(s)) return "wait";
+    return "open";
+  }
+
   function drawTicketsList(box) {
     if (!box) return;
-    if (!state.tickets.length) {
+    const all = state.tickets || [];
+    const flt = state.ticketsFilter || "all";
+    const q = (state.ticketsQuery || "").trim().toLowerCase().replace(/^#/, "");
+
+    const cntAll = all.length;
+    const cntOpen = all.filter((t) => ticketStatusBucket(t.status) === "open").length;
+    const cntWait = all.filter((t) => ticketStatusBucket(t.status) === "wait").length;
+    const cntDone = all.filter((t) => ticketStatusBucket(t.status) === "done").length;
+
+    const pillsBox = $("tickets-pills");
+    if (pillsBox) {
+      const specs = [
+        ["all", `Все (${cntAll})`],
+        ["open", `🔔 Открытые (${cntOpen})`],
+        ["wait", `⏳ В ожидании (${cntWait})`],
+        ["done", `✅ Решённые (${cntDone})`],
+      ];
+      pillsBox.innerHTML = specs.map(([k, lbl]) =>
+        `<button class="pill ${flt === k ? "active" : ""}" data-tf="${k}">${lbl}</button>`
+      ).join("");
+      pillsBox.querySelectorAll("[data-tf]").forEach((b) => {
+        b.onclick = () => {
+          haptic("light");
+          const next = b.dataset.tf;
+          state.ticketsFilter = (next !== "all" && state.ticketsFilter === next) ? "all" : next;
+          drawTicketsList(box);
+        };
+      });
+    }
+
+    const filtered = all.filter((t) => {
+      if (flt !== "all" && ticketStatusBucket(t.status) !== flt) return false;
+      if (q) {
+        const hay = `${t.id} ${t.subject || ""} ${t.status || ""} ${t.updated || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!all.length) {
       redrawStable(box, "none", `<div class="center-msg">Заявок пока нет</div>`);
       return;
     }
-    const changed = redrawStable(box, JSON.stringify(state.tickets), state.tickets.map((t) => {
-      const stCls = /решен|закрыт/i.test(t.status) ? "ok" : /ожидан/i.test(t.status) ? "pause" : "esc";
+    if (!filtered.length) {
+      redrawStable(box, `empty:${flt}:${q}`, `<div class="center-msg">В этом фильтре заявок нет<br><span class="small muted">Нажми «Все (${all.length})» или очисти поиск.</span></div>`);
+      return;
+    }
+    const sig = JSON.stringify([flt, q, filtered]);
+    const changed = redrawStable(box, sig, filtered.map((t) => {
+      const bkt = ticketStatusBucket(t.status);
+      const stCls = bkt === "done" ? "ok" : bkt === "wait" ? "pause" : "esc";
       return `
-        <div class="card" data-tid="${t.id}" style="cursor:pointer">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <div class="card-title">#${t.id} <span class="tag ${stCls}">${esc(t.status)}</span></div>
-            <div class="small muted">${esc(t.updated)}</div>
+        <div class="card ticket-card st-${bkt}" data-tid="${t.id}">
+          <div class="ticket-top">
+            <div class="ticket-id-wrap">
+              <span class="card-title mono">#${t.id}</span>
+              <span class="tag ${stCls}">${esc(t.status)}</span>
+            </div>
+            <div class="ticket-date">${esc(t.updated || "")}</div>
           </div>
-          <div class="small" style="margin-top:3px">${esc(t.subject)}</div>
+          <div class="ticket-subj">${esc(t.subject)}</div>
         </div>`;
     }).join(""));
     if (!changed) return;
@@ -2866,7 +2921,35 @@
     setHeader("Запросы", "support.funpay.com", `<button class="chip-btn primary" id="t-new">${SVG_ICONS.plus}<span>Заявка</span></button><button class="icon-btn" id="t-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("t-ref").onclick = () => renderTicketsTab(true);
     $("t-new").onclick = () => openNewTicketModal("", "");
-    setViewHtml(`<div id="tickets-list"><div class="center-msg">Загружаю заявки...</div></div>`, true);
+    if (!state.ticketsFilter) state.ticketsFilter = "all";
+    if (typeof state.ticketsQuery !== "string") state.ticketsQuery = "";
+    setViewHtml(`
+      <div class="sticky-tools">
+        <div class="search-wrap">
+          <input id="t-q" class="search-input" type="text" placeholder="Поиск: #номер тикета или тема..." value="${esc(state.ticketsQuery)}" />
+          <button id="t-q-clear" class="search-clear ${state.ticketsQuery ? "" : "hidden"}" type="button" title="Очистить">✕</button>
+        </div>
+        <div id="tickets-pills" class="pills pills-wrap"></div>
+      </div>
+      <div id="tickets-list" class="list"><div class="center-msg">Загружаю заявки...</div></div>
+    `, true);
+    const tInput = $("t-q");
+    const tClear = $("t-q-clear");
+    tInput.oninput = (e) => {
+      state.ticketsQuery = e.target.value;
+      if (tClear) tClear.classList.toggle("hidden", !state.ticketsQuery);
+      drawTicketsList($("tickets-list"));
+    };
+    if (tClear) {
+      tClear.onclick = () => {
+        haptic("light");
+        state.ticketsQuery = "";
+        tInput.value = "";
+        tClear.classList.add("hidden");
+        drawTicketsList($("tickets-list"));
+        tInput.focus();
+      };
+    }
     await loadTickets(force);
     startLiveRefresh(() => loadTickets(false, true), LIVE.tickets, typingGuard, onTab("tickets"));
   }
@@ -2892,24 +2975,65 @@
     }
   }
 
+  async function viewTicketAttachment(attUrl) {
+    try {
+      toast("Загружаю вложение...");
+      const r = await api(`/api/tickets/attachment?url=${encodeURIComponent(attUrl)}`, { timeout: 25000 });
+      if (r && r.data_url && String(r.mime || "").startsWith("image/")) {
+        showLightbox(r.data_url);
+        return;
+      }
+      window.open(attUrl, "_blank", "noopener");
+    } catch (e) {
+      toast(`⚠️ ${e.message}`);
+    }
+  }
+
   async function openTicketDetail(ticketId) {
     haptic("light");
     stopPolling();
     state.listScroll = view.scrollTop;
     state.subView = { type: "ticket", ticketId };
-    setHeader(`Заявка #${ticketId}`, "support.funpay.com", "", true);
+    setHeader(`Заявка #${ticketId}`, "support.funpay.com", `<button class="icon-btn" id="td-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
+    $("td-ref").onclick = () => openTicketDetail(ticketId);
     view.innerHTML = `<div class="center-msg">Загружаю переписку тикета #${ticketId}...</div>`;
     try {
       const t = await api(`/api/tickets/${ticketId}`);
-      setHeader(`Заявка #${t.id}`, t.status || "Поддержка", "", true);
-      const msgsHtml = (t.comments || []).map((c) => `
-        <div class="card">
-          <div class="small muted" style="font-weight:600;margin-bottom:4px">${esc(c.author)}</div>
-          <div style="white-space:pre-wrap">${esc(c.text)}</div>
-          ${(c.attachments || []).length ? `<div class="row-actions">${c.attachments.map((u, i) => `<a class="chip-btn" href="${esc(u)}" target="_blank">📎 Вложение ${i + 1}</a>`).join("")}</div>` : ""}
-        </div>`).join("");
+      const stBkt = ticketStatusBucket(t.status);
+      const stCls = stBkt === "done" ? "ok" : stBkt === "wait" ? "pause" : "esc";
+      setHeader(`Заявка #${t.id}`, t.status || "Поддержка", `<button class="icon-btn" id="td-ref2" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
+      $("td-ref2").onclick = () => openTicketDetail(ticketId);
+      const myName = (state.bootstrap?.username || "").toLowerCase();
+      const msgsHtml = (t.comments || []).map((c) => {
+        const aLow = String(c.author || "").toLowerCase();
+        const isMe = myName && aLow.includes(myName);
+        const roleBadge = isMe
+          ? `<span class="tag ok">👤 Вы</span>`
+          : `<span class="tag pause">🛡 Поддержка</span>`;
+        return `
+          <div class="card comment-card ${isMe ? "is-me" : "is-support"}">
+            <div class="comment-head">
+              <div class="small muted" style="font-weight:600">${esc(c.author || "—")}</div>
+              ${roleBadge}
+            </div>
+            <div class="comment-body">${esc(c.text)}</div>
+            ${(c.attachments || []).length ? `<div class="row-actions">${c.attachments.map((u, i) => `<button class="chip-btn" type="button" data-att="${esc(u)}">🖼 Вложение ${i + 1}</button>`).join("")}</div>` : ""}
+          </div>`;
+      }).join("");
+      const orderBtnsHtml = (t.orders || []).length
+        ? `<div class="row-actions">${t.orders.map((o) => `<button class="chip-btn" type="button" data-toid="${esc(o)}">📦 #${esc(o)}</button>`).join("")}</div>`
+        : "";
+      const quickTemplates = [
+        ["⏳ Не подтверждает", "Здравствуйте! Покупатель так и не вышел на связь и не подтвердил заказ, прошу закрыть заказ в нашу пользу."],
+        ["📎 Добавил детали", "Здравствуйте! Прикрепляю дополнительные скриншоты и пояснения по заказу."],
+        ["✅ Вопрос решён", "Здравствуйте! Вопрос с покупателем уже решён, заявку можно закрывать. Спасибо!"],
+      ];
       const replyForm = t.can_reply ? `
         <div class="card">
+          <div class="small muted" style="margin-bottom:6px;font-weight:600">Быстрые ответы</div>
+          <div class="pills pills-wrap" style="padding-top:0;margin-bottom:8px">
+            ${quickTemplates.map(([lbl], idx) => `<button class="pill" type="button" data-tq="${idx}">${lbl}</button>`).join("")}
+          </div>
           <div class="field"><label>Ответить в поддержку</label><textarea id="tr-msg" placeholder="Текст ответа..."></textarea></div>
           <input id="tr-file" type="file" accept="image/*" multiple class="hidden" />
           <div id="tr-files-lbl" class="small muted" style="margin-bottom:8px"></div>
@@ -2919,10 +3043,34 @@
           </div>
         </div>` : `<div class="center-msg">Тикет закрыт для ответов</div>`;
       view.innerHTML = `
-        <div class="card"><div class="card-title">${esc(t.title)}</div>${(t.orders || []).length ? `<div class="small muted">Заказы: ${t.orders.map((o) => `#${esc(o)}`).join(", ")}</div>` : ""}</div>
-        ${msgsHtml}
-        ${replyForm}
+        <div class="list">
+          <div class="card ticket-card st-${stBkt}">
+            <div class="ticket-top">
+              <div class="card-title" style="overflow-wrap:anywhere">${esc(t.title)}</div>
+              ${t.status ? `<span class="tag ${stCls}">${esc(t.status)}</span>` : ""}
+            </div>
+            ${orderBtnsHtml}
+          </div>
+          ${msgsHtml}
+          ${replyForm}
+        </div>
       `;
+      view.querySelectorAll("[data-att]").forEach((b) => {
+        b.onclick = () => viewTicketAttachment(b.dataset.att);
+      });
+      view.querySelectorAll("[data-toid]").forEach((b) => {
+        b.onclick = () => openOrderDetail(b.dataset.toid, { type: "ticket", ticketId });
+      });
+      view.querySelectorAll("[data-tq]").forEach((b) => {
+        b.onclick = () => {
+          const idx = Number(b.dataset.tq);
+          const ta = $("tr-msg");
+          if (ta && quickTemplates[idx]) {
+            ta.value = quickTemplates[idx][1];
+            ta.focus();
+          }
+        };
+      });
       let queuedAtts = [];
       if ($("tr-add-file")) {
         $("tr-add-file").onclick = () => $("tr-file").click();

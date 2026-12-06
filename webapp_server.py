@@ -762,8 +762,13 @@ class MiniAppServer:
 
     async def _support_get(self, url: str):
         s, isolate = await self._get_support_sess(False)
-        isolate("support.funpay.com")
-        r = await asyncio.to_thread(s.get, url, timeout=15)
+        try:
+            isolate("support.funpay.com")
+            r = await asyncio.to_thread(s.get, url, timeout=15)
+        except Exception:
+            s, isolate = await self._get_support_sess(True)
+            isolate("support.funpay.com")
+            r = await asyncio.to_thread(s.get, url, timeout=15)
         if r.status_code in (401, 403) or "funpay.com/account/login" in str(getattr(r, "url", "")):
             s, isolate = await self._get_support_sess(True)
             isolate("support.funpay.com")
@@ -1060,6 +1065,9 @@ class MiniAppServer:
 
         if method == "POST" and path == "/api/tickets":
             return 200, {"ok": True, "data": await self._api_ticket_create(body)}
+
+        if method == "GET" and path == "/api/tickets/attachment":
+            return 200, {"ok": True, "data": await self._api_ticket_attachment(qs.get("url", ""))}
 
         m = re.match(r"^/api/tickets/(\d+)$", path)
         if m and method == "GET":
@@ -2499,13 +2507,31 @@ class MiniAppServer:
     async def _api_tickets_list(self, force: bool) -> dict:
         async def _load():
             r, _, _ = await self._support_get("https://support.funpay.com/tickets")
-            return parse_tickets_list_html(r.content.decode("utf-8", "replace"))
+            return await asyncio.to_thread(parse_tickets_list_html, r.content.decode("utf-8", "replace"))
         tickets = await self._cached_swr("tickets_list", 60.0, 600.0, _load, force=force)
         return {"tickets": tickets}
 
     async def _api_ticket_detail(self, ticket_id: int) -> dict:
         r, _, _ = await self._support_get(f"https://support.funpay.com/tickets/{ticket_id}")
-        return parse_ticket_detail_html(ticket_id, r.content.decode("utf-8", "replace"))
+        return await asyncio.to_thread(parse_ticket_detail_html, ticket_id, r.content.decode("utf-8", "replace"))
+
+    async def _api_ticket_attachment(self, url: str) -> dict:
+        """Безопасный прокси вложений тикетов support.funpay.com для показа скринов в Mini App."""
+        raw_url = str(url or "").strip()
+        if raw_url.startswith("/"):
+            raw_url = "https://support.funpay.com" + raw_url
+        sp = urllib.parse.urlsplit(raw_url)
+        if sp.scheme != "https" or sp.netloc.lower() != "support.funpay.com" or not sp.path.startswith("/attachment"):
+            raise ValueError("Недопустимый URL вложения поддержки")
+        r, _, _ = await self._support_get(raw_url)
+        if r.status_code != 200:
+            raise RuntimeError(f"Не удалось загрузить вложение (HTTP {r.status_code})")
+        raw = r.content or b""
+        if len(raw) > 5 * 1024 * 1024:
+            raise ValueError("Файл вложения слишком большой (> 5 МБ)")
+        mime = str((r.headers or {}).get("Content-Type") or "image/jpeg").split(";", 1)[0].strip()
+        b64 = base64.b64encode(raw).decode("ascii")
+        return {"mime": mime, "data_url": f"data:{mime};base64,{b64}"}
 
     async def _upload_support_attachments(self, s, isolate, page_html: str, attachments: list[dict]) -> list[str]:
         """Загружает вложения на https://support.funpay.com/attachment/upload и возвращает ID."""

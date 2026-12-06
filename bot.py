@@ -1383,9 +1383,18 @@ def _support_session() -> tuple[_requests.Session, callable]:
     for _ in range(4):
         sp = urlsplit(url)
         isolate(sp.netloc)
-        r = s.get(url, timeout=15, allow_redirects=False)
-        loc = r.headers.get("location", "")
-        if r.status_code in (301, 302, 303, 307, 308) and loc:
+        r = None
+        for tls_try in range(2):
+            try:
+                r = s.get(url, timeout=15, allow_redirects=False)
+                break
+            except (_requests.exceptions.SSLError, _requests.exceptions.ConnectionError, _requests.exceptions.Timeout):
+                if tls_try == 0:
+                    time.sleep(0.6)
+                    continue
+                raise
+        loc = r.headers.get("location", "") if r is not None else ""
+        if r is not None and r.status_code in (301, 302, 303, 307, 308) and loc:
             url = loc if loc.startswith("http") else f"{sp.scheme}://{sp.netloc}{loc}"
             continue
         break
