@@ -953,10 +953,31 @@
       draw(state.analysis);
       return;
     }
-    setHeader("🔎 Анализ чатов", "Сканирую чаты и споры…", "", true);
-    view.innerHTML = `<div class="center-msg">🔎 Проверяю последние чаты, арбитраж, заметки и статусы покупателей…</div>`;
+    setHeader("🔎 Анализ чатов", "Запускаю проверку…", "", true);
+    view.innerHTML = `<div id="an-prog" class="center-msg">🔎 Проверяю последние чаты, арбитраж, заметки и статусы покупателей…</div>`;
     try {
-      const data = await api(`/api/chats/analysis?refresh=${force ? 1 : 0}`, { timeout: 150000 });
+      let data = await api(`/api/chats/analysis?refresh=${force ? 1 : 0}&async=1`, { timeout: 30000 });
+      if (data && data.async && data.job_id) {
+        const jid = data.job_id;
+        for (;;) {
+          if (!state.subView || state.subView.type !== "analysis") return;
+          await new Promise((r) => setTimeout(r, 900));
+          if (!state.subView || state.subView.type !== "analysis") return;
+          const j = await api(`/api/jobs/${jid}`, { timeout: 20000 });
+          const pEl = $("an-prog");
+          if (pEl && j.total) {
+            pEl.textContent = `🔎 Проверяю чаты: ${j.done || 0} / ${j.total}...`;
+            setHeader("🔎 Анализ чатов", `Проверено ${j.done || 0} из ${j.total}…`, "", true);
+          }
+          if (j.status === "done") {
+            data = j.result || { items: [], scanned: j.total || 0, generated_at: Date.now() / 1000 };
+            break;
+          }
+          if (j.status === "error") {
+            throw new Error(j.error || "Ошибка анализа чатов");
+          }
+        }
+      }
       if (!state.subView || state.subView.type !== "analysis") return;
       state.analysis = data;
       draw(data);
