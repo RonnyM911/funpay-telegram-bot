@@ -533,9 +533,13 @@
     };
   });
 
-  function switchTab(tab) {
+  function selectTabOnly(tab) {
     state.tab = tab;
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  }
+
+  function switchTab(tab) {
+    selectTabOnly(tab);
     renderTab(tab, false);
   }
 
@@ -1169,10 +1173,15 @@
     haptic("light");
     stopPolling();
     state.listScroll = view.scrollTop;
-    if (!chatAvatar) {
-      const hit = (state.chats || []).find((x) => Number(x.id) === Number(chatId));
-      if (hit && hit.avatar) chatAvatar = hit.avatar;
+    let cachedHit = (state.chats || []).find((x) => Number(x.id) === Number(chatId));
+    if (!cachedHit) {
+      const cachedList = getCached("chats:all");
+      if (cachedList && Array.isArray(cachedList.chats)) {
+        cachedHit = cachedList.chats.find((x) => Number(x.id) === Number(chatId));
+      }
     }
+    if (!chatName && cachedHit && cachedHit.name) chatName = cachedHit.name;
+    if (!chatAvatar && cachedHit && cachedHit.avatar) chatAvatar = cachedHit.avatar;
     state.subView = { type: "chat", chatId, chatName, returnTo };
     state.activeChatId = chatId;
     state.activeChatName = chatName || `Chat #${chatId}`;
@@ -3343,6 +3352,69 @@
     else renderMoreTab(force);
   }
 
+  function resolveDeepLink() {
+    const sp = new URLSearchParams(window.location.search || "");
+    const rawHash = (window.location.hash || "").replace(/^#/, "");
+    const hp = new URLSearchParams(rawHash.includes("=") ? rawHash : "");
+    const path = (window.location.pathname || "").replace(/\/+$/, "");
+
+    let tab = sp.get("tab") || hp.get("tab") || "";
+    let chatId = sp.get("chat_id") || hp.get("chat_id") || "";
+    let chatName = sp.get("name") || hp.get("name") || "";
+    let orderId = sp.get("order_id") || hp.get("order_id") || "";
+    let ticketId = sp.get("ticket_id") || hp.get("ticket_id") || "";
+
+    // Путь вида /open/chat/123, /open/order/ABC, /open/ticket/99, /open/blru
+    let m;
+    if ((m = path.match(/^\/(?:open\/)?chat\/(\d+)$/i))) {
+      tab = "chat"; chatId = chatId || m[1];
+    } else if ((m = path.match(/^\/(?:open\/)?order\/([A-Za-z0-9]+)$/i))) {
+      tab = "order"; orderId = orderId || m[1];
+    } else if ((m = path.match(/^\/(?:open\/)?ticket\/(\d+)$/i))) {
+      tab = "ticket"; ticketId = ticketId || m[1];
+    } else if ((m = path.match(/^\/open\/(orders|lots|blru|tickets|more|chats)$/i))) {
+      tab = tab || m[1].toLowerCase();
+    }
+
+    // Fallback: start_param из Telegram Mini App (?tgWebAppStartParam / initDataUnsafe.start_param)
+    const startParam = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param)
+      || sp.get("tgWebAppStartParam") || hp.get("tgWebAppStartParam") || "";
+    if (!tab && startParam) {
+      if ((m = startParam.match(/^chat[_:](\d+)$/i))) { tab = "chat"; chatId = m[1]; }
+      else if ((m = startParam.match(/^order[_:]([A-Za-z0-9]+)$/i))) { tab = "order"; orderId = m[1]; }
+      else if ((m = startParam.match(/^ticket[_:](\d+)$/i))) { tab = "ticket"; ticketId = m[1]; }
+      else if (["orders", "lots", "blru", "tickets", "more", "chats"].includes(startParam.toLowerCase())) {
+        tab = startParam.toLowerCase();
+      }
+    }
+    return { tab, chatId, chatName, orderId, ticketId };
+  }
+
+  function applyDeepLink(fallbackHome = false) {
+    const dl = resolveDeepLink();
+    if (dl.tab === "chat" && dl.chatId) {
+      selectTabOnly("chats");
+      openChat(Number(dl.chatId), dl.chatName || "");
+      return true;
+    }
+    if (dl.tab === "order" && dl.orderId) {
+      selectTabOnly("orders");
+      openOrderDetail(dl.orderId);
+      return true;
+    }
+    if (dl.tab === "ticket" && dl.ticketId) {
+      selectTabOnly("tickets");
+      openTicketDetail(Number(dl.ticketId));
+      return true;
+    }
+    if (dl.tab && ["orders", "lots", "blru", "tickets", "more", "chats"].includes(dl.tab)) {
+      switchTab(dl.tab);
+      return true;
+    }
+    if (fallbackHome) switchTab("chats");
+    return false;
+  }
+
   // ==================== BOOT & DEEP LINKS ====================
   async function init() {
     const cachedBoot = getCached("bootstrap");
@@ -3368,22 +3440,8 @@
       updateBlruBadge(bs);
     }).catch(() => {});
 
-    const sp = new URLSearchParams(window.location.search);
-    const tab = sp.get("tab");
-    if (tab === "chat" && sp.get("chat_id")) {
-      switchTab("chats");
-      openChat(Number(sp.get("chat_id")), sp.get("name") || "");
-    } else if (tab === "order" && sp.get("order_id")) {
-      switchTab("orders");
-      openOrderDetail(sp.get("order_id"));
-    } else if (tab === "ticket" && sp.get("ticket_id")) {
-      switchTab("tickets");
-      openTicketDetail(Number(sp.get("ticket_id")));
-    } else if (tab && ["orders", "lots", "blru", "tickets", "more", "chats"].includes(tab)) {
-      switchTab(tab);
-    } else {
-      switchTab("chats");
-    }
+    applyDeepLink(true);
+    window.addEventListener("hashchange", () => { applyDeepLink(false); });
 
     // Периодически обновляем счётчики чатов и BlRu в фоне без перезагрузки
     setInterval(() => {
