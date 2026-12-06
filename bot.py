@@ -577,7 +577,7 @@ def fetch_user_online(uid) -> tuple[bool, str]:
         )
         html = r.content.decode("utf-8", "replace")
         online = bool(re.search(r'class="media media-user[^"]*\bonline\b', html))
-        m = re.search(r'<span class="media-user-status">(.*?)</span>', html, re.S)
+        m = re.search(r'<(?:span|div)\s+class="[^"]*media-user-status[^"]*"[^>]*>(.*?)</(?:span|div)>', html, re.S)
         if m:
             status = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip()
     except Exception as e:
@@ -7090,12 +7090,17 @@ def _collect_disputes_and_notes_sync(target_query: str = "") -> dict:
     except Exception:
         chats = []
     by_cid = {}
-    for c in chats[:30]:
+    for c in chats[:55]:
         cid = int(getattr(c, "id", 0) or 0)
         if not cid or is_banned(cid) or is_ignored_bot_user(getattr(c, "name", "") or ""):
             continue
         remember_chat(cid, getattr(c, "name", "") or "")
         by_cid[cid] = getattr(c, "name", "") or f"Чат {cid}"
+
+    now_esc = time.time()
+    for cid, ts_esc in list(_ai_escalated.items()):
+        if now_esc - ts_esc < AI_ESCALATION_PAUSE and cid and not is_banned(cid):
+            by_cid.setdefault(cid, chat_names.get(cid) or f"Чат {cid}")
 
     # Сначала проверяем открытые заметки/метки (#спор, #возврат, #видео, #жду, #проверить)
     with _notes_lock:
@@ -7144,7 +7149,19 @@ def _collect_disputes_and_notes_sync(target_query: str = "") -> dict:
             if cid:
                 candidates = [(cid, buyer)]
     else:
-        candidates = candidates[:25]
+        candidates = candidates[:50]
+
+    _EXTRA_PROB_RE = re.compile(
+        r"не\s+заходит|не\s+входит|не\s+работает|неверн\w*|неправильн\w*|не\s+подход\w*|"
+        r"ошибк\w*|привяз\w*|почт\w*|пуст\w*|заблокир\w*|бан\b|бане\b|арбитраж|поддержк\w*|"
+        r"жалоб\w*|возврат\w*|возрат\w*|замен\w*|манибек|обман\w*|скам|кинул|другой\s+серв",
+        re.I,
+    )
+    _SYS_ARB_RE = re.compile(
+        r"запрос\s+на\s+подтверждение|передан\s+на\s+рассмотрение|сотрудник\s+(?:поддержки|присоединится)|"
+        r"повторно\s+открыт|открыл\s+спор|жалоб\w*|арбитраж",
+        re.I,
+    )
 
     for cid, cname in candidates:
         if cid in seen_cids:
@@ -7167,7 +7184,16 @@ def _collect_disputes_and_notes_sync(target_query: str = "") -> dict:
             if getattr(m, "type", enums.MessageTypes.NON_SYSTEM) is enums.MessageTypes.NON_SYSTEM
             and ((getattr(m, "text", None) or "").strip() or getattr(m, "image_link", None))
         ]
-        tail = seq[-15:]
+        # Системный арбитраж/спор (запрос на подтверждение, жалоба, возврат)
+        has_open_arb = False
+        for m in (msgs or [])[-12:]:
+            mt = getattr(m, "text", None) or ""
+            if getattr(m, "type", enums.MessageTypes.NON_SYSTEM) is not enums.MessageTypes.NON_SYSTEM or getattr(m, "author_id", None) == 0:
+                if _SYS_ARB_RE.search(mt):
+                    has_open_arb = True
+                elif re.search(r"подтвердил\s+успешное\s+выполнение|вернул\s+деньги", mt, re.I):
+                    has_open_arb = False
+        tail = seq[-20:]
         my_id = getattr(acc, "id", None)
         theirs = [m for m in tail if getattr(m, "author_id", None) != my_id]
         mine = [m for m in tail if getattr(m, "author_id", None) == my_id]
@@ -7175,13 +7201,25 @@ def _collect_disputes_and_notes_sync(target_query: str = "") -> dict:
         last_m = mine[-1] if mine else None
         b_txt = ("[скриншот] " + str(getattr(last_b, "text", "") or "")).strip() if (last_b and getattr(last_b, "image_link", None)) else str(getattr(last_b, "text", "") or "")
         m_txt = str(getattr(last_m, "text", "") or "")
-        is_comp = bool(last_b is not None and (getattr(last_b, "image_link", None) or (_is_buyer_complaint(b_txt.lower()) and not re.search(r"^(?:спс|спасибо|ок|хорошо|понял|вс[её]\s+норм)", b_txt.strip(), re.I))))
+        # Смотрим несколько последних реплик покупателя (на случай «не входит» + «???» следом)
+        comp_idx = -1
+        for i, m in enumerate(tail):
+            if getattr(m, "author_id", None) == my_id:
+                continue
+            tx = (getattr(m, "text", "") or "").strip()
+            tl = tx.lower()
+            if getattr(m, "image_link", None) or ((_is_buyer_complaint(tl) or _EXTRA_PROB_RE.search(tl)) and not _REMINDER_THANKS_RE.search(tl)):
+                comp_idx = i
+            elif comp_idx >= 0 and _REMINDER_THANKS_RE.search(tl) and "?" not in tx:
+                comp_idx = -1
         buyer_last_overall = bool(tail and last_b is not None and tail[-1] is last_b)
+        b_unanswered_q = bool(buyer_last_overall and last_b is not None and not _REMINDER_THANKS_RE.search(b_txt) and ("?" in b_txt or re.search(r"\b(?:ау+|алло|вы\s+тут|долго|игнор|помоги)\b", b_txt, re.I)))
+        is_comp = (comp_idx >= 0) or b_unanswered_q
         has_open_note = tag in OPEN_NOTE_TAGS or bool(note_txt and tag != "done")
-        if not q_low and not has_open_note and not is_comp and not (time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE):
+        if not q_low and not has_open_note and not is_comp and not has_open_arb and not (time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE):
             continue
         # Не показываем давний решённый спор без открытой метки, если последним отвечали давно и покупатель не ждёт
-        if not q_low and not has_open_note and not buyer_last_overall and not (time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE):
+        if not q_low and not has_open_note and not buyer_last_overall and not has_open_arb and not (time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE):
             continue
         online_str = ""
         buyer_uid = getattr(last_b, "author_id", None) if last_b else None
@@ -7189,7 +7227,7 @@ def _collect_disputes_and_notes_sync(target_query: str = "") -> dict:
             onl, st_txt = fetch_user_online(buyer_uid)
             online_str = "🟢 онлайн" if onl else (f"⚪ {st_txt}" if st_txt else "")
         oids = _chat_order_ids(cid)
-        prio = 0 if (is_comp and buyer_last_overall) else (1 if (has_open_note or time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE) else 2)
+        prio = 0 if (is_comp and buyer_last_overall) else (1 if (has_open_note or has_open_arb or time.time() - _ai_escalated.get(cid, 0) < AI_ESCALATION_PAUSE) else 2)
         open_items.append({
             "kind": "buyer_waiting" if (is_comp and buyer_last_overall) else ("open_note" if has_open_note else "dispute"),
             "chat_id": cid,
@@ -8926,6 +8964,8 @@ async def handle_event(event):
             log.info("Пропущено старое сообщение id=%s в чате %s (история до старта)", mid, m.chat_id)
             return
         mtype = effective_type(m.text, getattr(m, "type", enums.MessageTypes.NON_SYSTEM))
+        if _webapp_server is not None:
+            _webapp_server._invalidate("chats_list")
 
         # Запоминаем текст, чтобы страховочный обходчик не прислал дубль
         sweep_seen[m.chat_id] = _norm(m.text)
@@ -9077,6 +9117,8 @@ async def handle_event(event):
         _invalidate_stats_cache(keep_raw=True)
         _schedule_stats_refresh(4.0)
         _invalidate_find_cache(lots=True, sells=True)
+        if _webapp_server is not None:
+            _webapp_server._invalidate("chats_list", "chats_analysis", "balance", "orders")
         asyncio.create_task(_bg_cache_order(str(o.id), o))
         _schedule_after_payment_hint(o)
         await _notify_new_order_event(o)
@@ -9341,6 +9383,7 @@ async def main():
                 "set_chat_ban": lambda cid, b, nm="": ban_user(cid, nm) if b else unban_user(cid),
                 "get_note": get_note,
                 "set_note": set_note,
+                "list_notes": lambda: {k: dict(v) for k, v in chat_notes.items()},
                 "NOTE_TAGS": NOTE_TAGS,
                 "OPEN_NOTE_TAGS": OPEN_NOTE_TAGS,
                 "is_buyer_complaint": _is_buyer_complaint,
