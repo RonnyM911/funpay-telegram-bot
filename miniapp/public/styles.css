@@ -235,22 +235,36 @@ html, body {
 }
 .search-input::placeholder { color: var(--hint); }
 .search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.search-wrap { position: relative; display: flex; align-items: center; }
+.search-wrap .search-input { padding-right: 34px; }
+.search-clear {
+  position: absolute; right: 7px; width: 22px; height: 22px; border-radius: 999px; border: 0;
+  background: rgba(148,179,214,0.18); color: var(--hint); font-size: 12px; line-height: 1;
+  cursor: pointer; display: flex; align-items: center; justify-content: center;
+  transition: background .14s ease, color .14s ease;
+}
+.search-clear:hover { background: rgba(148,179,214,0.3); color: var(--text); }
+.search-clear.hidden { display: none; }
 .pills {
   display: flex; gap: 6px; overflow-x: auto; padding-top: 8px; padding-bottom: 2px;
-  touch-action: pan-x; scrollbar-width: thin; scrollbar-color: rgba(148,179,214,0.28) transparent;
+  touch-action: pan-x; scrollbar-width: none;
 }
 .pills.pills-wrap {
-  flex-wrap: wrap; overflow-x: visible; scrollbar-width: none; padding-bottom: 0;
+  flex-wrap: wrap; overflow-x: visible; gap: 5px; padding-top: 7px; padding-bottom: 0;
 }
-.pills::-webkit-scrollbar { height: 4px; }
-.pills::-webkit-scrollbar-thumb { background: rgba(148,179,214,0.28); border-radius: 999px; }
-.pills.pills-wrap::-webkit-scrollbar { display: none; }
+.pills::-webkit-scrollbar { display: none; }
 .pill {
-  padding: 5px 11px; border-radius: 999px; font-size: 12.5px; font-weight: 500; white-space: nowrap;
+  padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 500; white-space: nowrap;
   background: var(--bg); color: var(--hint); border: 1px solid var(--border); cursor: pointer;
   transition: all .15s ease; flex-shrink: 0;
 }
+.pill:hover { border-color: var(--border-strong); color: var(--text); }
 .pill.active { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
+.tag-tray {
+  margin-top: 7px; padding: 6px; border-radius: 12px;
+  background: var(--bg); border: 1px solid var(--border);
+}
+.tag-tray.hidden { display: none; }
 
 /* Avatars */
 .avatar-wrap {

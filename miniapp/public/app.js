@@ -606,28 +606,106 @@
     $("act-analysis").onclick = () => openAnalysis(false);
 
     const f = state.chatFilter;
+    const isTagF = f.startsWith("tag:");
+    let tagsOpen = isTagF;
+    try {
+      if (!tagsOpen) tagsOpen = localStorage.getItem("fp_miniapp_chat_tags_open") === "1";
+    } catch {}
+    const activeTagLabel = isTagF ? (NOTE_TAG_LABEL[f.slice(4)] || f.slice(4)) : "";
+    const tagToggleText = () => {
+      const arrow = tagsOpen ? "▴" : "▾";
+      return activeTagLabel ? `${activeTagLabel} ${arrow}` : `🏷 Метки ${arrow}`;
+    };
     setViewHtml(`
       <div class="sticky-tools">
-        <input id="chat-q" class="search-input" type="text" placeholder="Поиск чата, текста или заметки..." value="${esc(state.chatQuery)}" />
-        <div class="pills">
+        <div class="search-wrap">
+          <input id="chat-q" class="search-input" type="text" placeholder="Поиск чата, текста или заметки..." value="${esc(state.chatQuery)}" />
+          <button id="chat-q-clear" class="search-clear ${state.chatQuery ? "" : "hidden"}" type="button" title="Очистить поиск">✕</button>
+        </div>
+        <div class="pills pills-wrap">
           <button class="pill ${f === "all" ? "active" : ""}" data-f="all">Все</button>
           <button class="pill ${f === "unread" ? "active" : ""}" data-f="unread">Непрочитанные</button>
-          <button class="pill ${f === "escalated" ? "active" : ""}" data-f="escalated">🆘 Зовут тебя</button>
+          <button class="pill ${f === "escalated" ? "active" : ""}" data-f="escalated">🆘 Зовут</button>
           <button class="pill ${f === "notes" ? "active" : ""}" data-f="notes">📝 Заметки</button>
           <button class="pill ${f === "open" ? "active" : ""}" data-f="open">⏳ Открытые</button>
+          <button id="chat-tags-btn" class="pill ${isTagF ? "active" : ""}" type="button">${esc(tagToggleText())}</button>
         </div>
-        <div class="pills pills-scroll" style="padding-top:0">
-          ${NOTE_TAG_CHIPS.map(([v, lbl]) => `<button class="pill ${f === `tag:${v}` ? "active" : ""}" data-f="tag:${v}">${lbl}</button>`).join("")}
+        <div id="chat-tag-tray" class="tag-tray ${tagsOpen ? "" : "hidden"}">
+          <div class="pills pills-wrap" style="padding-top:0">
+            ${NOTE_TAG_CHIPS.map(([v, lbl]) => `<button class="pill ${f === `tag:${v}` ? "active" : ""}" data-f="tag:${v}">${lbl}</button>`).join("")}
+            ${isTagF ? `<button class="pill" data-f="all" title="Сбросить фильтр метки">✕ Все</button>` : ""}
+          </div>
         </div>
       </div>
       <div id="chats-list" class="list"><div class="center-msg">Загружаю чаты...</div></div>
     `, true);
-    $("chat-q").oninput = (e) => { state.chatQuery = e.target.value; drawChatsList(); };
+    const qInput = $("chat-q");
+    const qClear = $("chat-q-clear");
+    qInput.oninput = (e) => {
+      state.chatQuery = e.target.value;
+      if (qClear) qClear.classList.toggle("hidden", !state.chatQuery);
+      drawChatsList();
+    };
+    if (qClear) {
+      qClear.onclick = () => {
+        haptic("light");
+        state.chatQuery = "";
+        qInput.value = "";
+        qClear.classList.add("hidden");
+        drawChatsList();
+        qInput.focus();
+      };
+    }
+    const syncChatFilterPills = () => {
+      const curF = state.chatFilter;
+      const curIsTag = curF.startsWith("tag:");
+      const lbl = curIsTag ? (NOTE_TAG_LABEL[curF.slice(4)] || curF.slice(4)) : "";
+      view.querySelectorAll(".pill[data-f]").forEach((x) => {
+        const isResetAll = x.dataset.f === "all" && x.closest("#chat-tag-tray");
+        x.classList.toggle("active", !isResetAll && x.dataset.f === curF);
+      });
+      const tBtn = $("chat-tags-btn");
+      if (tBtn) {
+        tBtn.classList.toggle("active", curIsTag);
+        tBtn.textContent = `${lbl || "🏷 Метки"} ${tagsOpen ? "▴" : "▾"}`;
+      }
+      const trayPills = view.querySelector("#chat-tag-tray .pills");
+      if (trayPills) {
+        const oldReset = trayPills.querySelector("[data-f='all']");
+        if (curIsTag && !oldReset) {
+          const rb = document.createElement("button");
+          rb.className = "pill";
+          rb.dataset.f = "all";
+          rb.textContent = "✕ Сбросить";
+          rb.onclick = () => {
+            haptic("light");
+            state.chatFilter = "all";
+            syncChatFilterPills();
+            loadChats(false);
+          };
+          trayPills.appendChild(rb);
+        } else if (!curIsTag && oldReset) {
+          oldReset.remove();
+        }
+      }
+    };
+    const tagsBtn = $("chat-tags-btn");
+    const tagTray = $("chat-tag-tray");
+    if (tagsBtn && tagTray) {
+      tagsBtn.onclick = () => {
+        haptic("light");
+        tagsOpen = !tagsOpen;
+        tagTray.classList.toggle("hidden", !tagsOpen);
+        try { localStorage.setItem("fp_miniapp_chat_tags_open", tagsOpen ? "1" : "0"); } catch {}
+        syncChatFilterPills();
+      };
+    }
     view.querySelectorAll(".pill[data-f]").forEach((p) => {
       p.onclick = () => {
         haptic("light");
-        state.chatFilter = p.dataset.f;
-        view.querySelectorAll(".pill[data-f]").forEach((x) => x.classList.toggle("active", x.dataset.f === state.chatFilter));
+        const nextF = p.dataset.f;
+        state.chatFilter = (nextF !== "all" && state.chatFilter === nextF) ? "all" : nextF;
+        syncChatFilterPills();
         loadChats(false);
       };
     });
@@ -894,7 +972,7 @@
       const cntAns = allItems.filter((x) => (x.problem || {}).kind === "answered").length;
       const pillsHtml = `
         <div class="sticky-tools">
-          <div class="pills pills-scroll" style="padding-top:0">
+          <div class="pills pills-wrap" style="padding-top:0">
             <button class="pill ${flt === "all" ? "active" : ""}" data-af="all">Все (${allItems.length})</button>
             <button class="pill ${flt === "waiting" ? "active" : ""}" data-af="waiting">🔴 Ждут (${cntW})</button>
             <button class="pill ${flt === "arb" ? "active" : ""}" data-af="arb">⚖️ Зовут/арб (${cntA})</button>
@@ -1599,7 +1677,7 @@
           <button class="pill ${state.ordersType === "purchases" ? "active" : ""}" data-t="purchases">🛍 Покупки</button>
         </div>
         <input id="ord-q" class="search-input" type="text" placeholder="Поиск: #номер, ник, пароль, сервер, покупатель..." value="${esc(state.ordersQuery)}" />
-        <div class="pills">
+        <div class="pills pills-wrap">
           <button class="pill ${state.ordersState === "" ? "active" : ""}" data-s="">Все</button>
           <button class="pill ${state.ordersState === "paid" ? "active" : ""}" data-s="paid">Оплачен</button>
           <button class="pill ${state.ordersState === "closed" ? "active" : ""}" data-s="closed">Закрыт</button>
