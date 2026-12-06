@@ -1041,9 +1041,9 @@
       let data = await api(`/api/chats/analysis?refresh=${force ? 1 : 0}&async=1`, { timeout: 30000 });
       if (data && data.async && data.job_id) {
         const jid = data.job_id;
-        for (;;) {
+        for (let step = 0; ; step++) {
           if (!state.subView || state.subView.type !== "analysis") return;
-          await new Promise((r) => setTimeout(r, 900));
+          await new Promise((r) => setTimeout(r, step === 0 ? 180 : 550));
           if (!state.subView || state.subView.type !== "analysis") return;
           const j = await api(`/api/jobs/${jid}`, { timeout: 20000 });
           const pEl = $("an-prog");

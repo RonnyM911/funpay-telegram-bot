@@ -645,6 +645,7 @@ class MiniAppServer:
         self._chat_avatars: dict[int, str] = {}
         self._chat_uids: dict[int, int] = {}
         self._chat_online_cache: dict[int, tuple[float, bool, str]] = {}
+        self._chat_problem_cache: dict[int, tuple[float, tuple, dict]] = {}
 
     def _cget(self, key: str, default=None):
         val = self.ctx.get(key, default)
@@ -1244,6 +1245,8 @@ class MiniAppServer:
             if callable(parse):
                 note, tag = parse(note)
         set_note(key, str(body.get("name") or ""), note, tag)
+        if str(key).startswith("chat:") and str(key)[5:].isdigit():
+            self._chat_problem_cache.pop(int(str(key)[5:]), None)
         self._invalidate("chats_list", "chats_analysis")
         out = self._note_payload(key)
         out["saved"] = True
@@ -1430,7 +1433,9 @@ class MiniAppServer:
             acc = self._acc()
             if not acc:
                 return {"items": [], "scanned": 0, "generated_at": time.time()}
-            raw_chats = await self._cached("chats_list", 4.0, self._load_chats_raw, force=force)
+            if force:
+                self._chat_problem_cache.clear()
+            raw_chats = await self._cached_swr("chats_list", 10.0, 300.0, self._load_chats_raw, force=force)
             is_banned = self.ctx.get("is_banned", lambda cid: False)
             orders_cache = self.ctx.get("orders_acc_cache") or {}
             orders_lock = self.ctx.get("_orders_acc_lock")
@@ -1485,12 +1490,24 @@ class MiniAppServer:
             cands = [(c, self._note_payload(f"chat:{c['id']}")) for c in by_id.values()]
             if job is not None:
                 job["total"] = len(cands)
-            sem = asyncio.Semaphore(2)
+            sem = asyncio.Semaphore(3)
 
             async def _one(c, note):
                 try:
+                    cid = int(c["id"])
+                    sig = (
+                        str(c.get("last_text") or ""),
+                        bool(c.get("unread")),
+                        str(note.get("tag") or ""),
+                        str(note.get("note") or ""),
+                    )
+                    if not force:
+                        cached_p = self._chat_problem_cache.get(cid)
+                        if cached_p is not None and (time.time() - cached_p[0]) < 300.0 and cached_p[1] == sig:
+                            return c, note, dict(cached_p[2])
                     async with sem:
-                        prob = await asyncio.to_thread(self._chat_problem, c["id"], c["name"], note, c)
+                        prob = await asyncio.to_thread(self._chat_problem, cid, c["name"], note, c)
+                    self._chat_problem_cache[cid] = (time.time(), sig, dict(prob))
                     return c, note, prob
                 finally:
                     if job is not None:
@@ -1776,6 +1793,7 @@ class MiniAppServer:
             send_fn = self.ctx.get("send_funpay_message")
             await asyncio.to_thread(send_fn, chat_id, text, False, True)
         self._invalidate("chats_list")
+        self._chat_problem_cache.pop(chat_id, None)
         return {"sent": True}
 
     async def _api_chat_send_image(self, chat_id: int, body: dict) -> dict:

@@ -1125,6 +1125,29 @@ class TestMiniAppFixes(unittest.TestCase):
                     self.assertEqual(res_att["mime"], "image/png")
                     self.assertTrue(res_att["data_url"].startswith("data:image/png;base64,"))
                 asyncio.run(_check_att())
+
+                # 14) Повторный анализ чатов переиспользует _chat_problem_cache для неизменённых чатов и пересчитывает изменённые
+                async def _check_pcache():
+                    scan_calls = []
+                    chat_list_state = [{"id": 501, "name": "Buyer1", "avatar": "", "time": "10:00", "unread": False, "last_text": "спс"}]
+                    fake_acc = SimpleNamespace(
+                        id=1,
+                        get_chat_history_full=lambda cid, nm="": scan_calls.append((cid, chat_list_state[0]["last_text"])) or [],
+                    )
+                    srv3 = ws.MiniAppServer({"acc": fake_acc, "get_acc": lambda: fake_acc, "is_banned": lambda cid: False})
+                    srv3._cache["chats_list"] = (1e18, list(chat_list_state))
+                    await srv3._api_chats_analysis(force=False, async_mode=False)
+                    self.assertEqual(len(scan_calls), 1)
+                    srv3._cache.pop("chats_analysis", None)
+                    srv3._cache["chats_list"] = (1e18, list(chat_list_state))
+                    await srv3._api_chats_analysis(force=False, async_mode=False)
+                    self.assertEqual(len(scan_calls), 1)  # неизменённый чат взят из _chat_problem_cache
+                    chat_list_state[0]["last_text"] = "акк в бане?"
+                    srv3._cache.pop("chats_analysis", None)
+                    srv3._cache["chats_list"] = (1e18, list(chat_list_state))
+                    await srv3._api_chats_analysis(force=False, async_mode=False)
+                    self.assertEqual(len(scan_calls), 2)
+                asyncio.run(_check_pcache())
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc

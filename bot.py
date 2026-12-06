@@ -758,7 +758,12 @@ def patch_account_method(acc: Account):
         is_chat = ("runner/" in link) or ("/chat" in link)
         lock = _chat_lock if is_chat else _bg_lock
         ts_box = _last_chat_ts if is_chat else _last_bg_ts
-        interval = MIN_REQUEST_INTERVAL if "runner/" in link else MIN_GET_INTERVAL
+        if "runner/" in link:
+            req_val = payload.get("request") if isinstance(payload, dict) else None
+            is_readonly_node = (req_val is False) or (isinstance(req_val, str) and req_val.strip().lower() == "false")
+            interval = 0.32 if is_readonly_node else MIN_REQUEST_INTERVAL
+        else:
+            interval = MIN_GET_INTERVAL
 
         last_exc = None
         for attempt in range(5):
@@ -9594,6 +9599,9 @@ async def handle_event(event):
         mtype = effective_type(m.text, getattr(m, "type", enums.MessageTypes.NON_SYSTEM))
         if _webapp_server is not None:
             _webapp_server._invalidate("chats_list")
+            pcache = getattr(_webapp_server, "_chat_problem_cache", None)
+            if isinstance(pcache, dict):
+                pcache.pop(m.chat_id, None)
 
         # Запоминаем текст, чтобы страховочный обходчик не прислал дубль
         sweep_seen[m.chat_id] = _norm(m.text)
@@ -10127,7 +10135,7 @@ async def main():
             if not _find_warmup_started:
                 _find_warmup_started = True
                 # Отложенный инкрементальный прогрев: даём Runner спокойно собрать baseline заказов
-                asyncio.create_task(_bg_warmup_find(delay=20.0, force_refresh=False))
+                asyncio.create_task(_bg_warmup_find(delay=50.0, force_refresh=False))
 
             existing_hit_ids = {h.id for h in offline_hits}
             for h in hits:
