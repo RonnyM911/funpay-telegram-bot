@@ -1307,10 +1307,16 @@ class MiniAppServer:
         last_b = theirs[-1] if theirs else None
         last_m = mine[-1] if mine else None
         if last_b is not None:
-            b_uid = getattr(last_b, "author_id", None)
-            if b_uid and int(b_uid) > 0:
-                out["buyer_uid"] = int(b_uid)
-                self._chat_uids[cid] = int(b_uid)
+            other_uids = {int(getattr(m, "author_id", 0) or 0) for m in theirs if getattr(m, "author_id", None) and int(getattr(m, "author_id", 0) or 0) > 0}
+            if len(other_uids) == 1:
+                b_uid = next(iter(other_uids))
+                out["buyer_uid"] = b_uid
+                self._chat_uids[cid] = b_uid
+            elif len(other_uids) > 1 and not out.get("buyer_uid"):
+                # В чате писал ещё и модератор/арбитр FunPay — точный UID покупателя берём из .chat-header
+                hdr_uid, _onl, _st, _av = self._fetch_chat_header_info(cid)
+                if hdr_uid > 0:
+                    out["buyer_uid"] = hdr_uid
             out["last_buyer"] = "[скриншот]" if getattr(last_b, "image_link", None) else (getattr(last_b, "text", "") or "")[:160]
         elif last_sys_text:
             out["last_buyer"] = last_sys_text
@@ -1623,6 +1629,7 @@ class MiniAppServer:
         my_id = getattr(acc, "id", None)
         is_mod = self.ctx.get("_is_funpay_moderation_or_arb")
         buyer_uid = self._chat_uids.get(chat_id, 0)
+        other_msg_uids: set[int] = set()
         out = []
         for m in (msgs or []):
             mid = int(getattr(m, "id", 0) or 0)
@@ -1637,8 +1644,7 @@ class MiniAppServer:
             if not is_sys and aid and aid != my_id:
                 try:
                     if int(aid) > 0:
-                        buyer_uid = int(aid)
-                        self._chat_uids[chat_id] = buyer_uid
+                        other_msg_uids.add(int(aid))
                 except (TypeError, ValueError):
                     pass
             if not cname and not is_sys and aid != my_id:
@@ -1663,34 +1669,42 @@ class MiniAppServer:
                 "time": tm_m.group(1).strip() if tm_m else "",
             })
 
+        if len(other_msg_uids) == 1 and buyer_uid <= 0:
+            buyer_uid = next(iter(other_msg_uids))
+            self._chat_uids[chat_id] = buyer_uid
+        elif len(other_msg_uids) > 1 and chat_id not in self._chat_uids:
+            # В чате больше одного собеседника (покупатель + поддержка FunPay) — уточняем UID из .chat-header
+            buyer_uid = 0
+
         now = time.time()
         online, online_status = (False, "")
         cached_onl = self._chat_online_cache.get(chat_id)
         fetch_online = self.ctx.get("fetch_user_online")
-        if cached_onl and (now - cached_onl[0] < 45):
+        if cached_onl and (now - cached_onl[0] < 45) and (cached_onl[2] or cached_onl[1]):
             online, online_status = cached_onl[1], cached_onl[2]
         elif buyer_uid > 0 and callable(fetch_online):
             try:
                 online, online_status = await asyncio.to_thread(fetch_online, buyer_uid)
-                self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
+                if online or online_status:
+                    self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
             except Exception:
                 if cached_onl:
                     online, online_status = cached_onl[1], cached_onl[2]
-        elif buyer_uid <= 0:
+        if (buyer_uid <= 0) or (not online and not online_status):
             try:
-                buid, online, online_status, _av = await asyncio.to_thread(self._fetch_chat_header_info, chat_id)
+                buid, online_h, st_h, _av = await asyncio.to_thread(self._fetch_chat_header_info, chat_id)
                 if buid > 0:
                     buyer_uid = buid
-                    if not online and callable(fetch_online):
+                    if not online_h and callable(fetch_online):
                         online2, st2 = await asyncio.to_thread(fetch_online, buid)
                         if st2:
-                            online, online_status = online2, st2
-                self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
+                            online_h, st_h = online2, st2
+                if online_h or st_h:
+                    online, online_status = online_h, st_h
+                    self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
             except Exception:
                 if cached_onl:
                     online, online_status = cached_onl[1], cached_onl[2]
-        elif cached_onl:
-            online, online_status = cached_onl[1], cached_onl[2]
 
         is_banned = self.ctx.get("is_banned", lambda cid: False)
         return {
