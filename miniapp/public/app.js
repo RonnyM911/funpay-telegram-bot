@@ -229,6 +229,18 @@
       localStorage.setItem(CACHE_PREFIX + key, JSON.stringify(val));
     } catch (_) {}
   }
+  function invalidateCachePrefix(prefix) {
+    for (const k of Array.from(memCache.keys())) {
+      if (k.startsWith(prefix)) memCache.delete(k);
+    }
+    try {
+      const fullPref = CACHE_PREFIX + prefix;
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(fullPref)) localStorage.removeItem(k);
+      }
+    } catch (_) {}
+  }
 
   const $ = (id) => document.getElementById(id);
   const view = $("view");
@@ -728,18 +740,41 @@
   }
 
   async function loadChats(force = false, silent = false) {
+    const reqFilter = state.chatFilter;
     const qTrim = state.chatQuery.trim();
-    const cKey = `chats:${state.chatFilter}`;
+    const cKey = `chats:${reqFilter}`;
     const cached = !force && !qTrim ? getCached(cKey) : null;
     if (cached && !silent) {
       applyChatsPayload(cached);
+    } else if (!silent) {
+      // Мгновенное переключение фильтра поверх уже загруженного chats:all без показа чужих чатов от предыдущего фильтра
+      const allSnap = getCached("chats:all");
+      const openSet = new Set(["check", "video", "wait", "dispute", "refund"]);
+      if (allSnap && Array.isArray(allSnap.chats) && reqFilter !== "all") {
+        const filtered = allSnap.chats.filter((c) => {
+          if (reqFilter === "unread") return Boolean(c.unread);
+          if (reqFilter === "escalated") return Boolean(c.escalated);
+          if (reqFilter === "notes") return Boolean(c.note || c.tag);
+          if (reqFilter.startsWith("tag:")) return c.tag === reqFilter.slice(4);
+          if (reqFilter === "open") {
+            if (c.tag === "done") return false;
+            return openSet.has(c.tag) || Boolean(c.note) || Boolean(c.escalated) || Number(c.unconfirmed || 0) > 0;
+          }
+          return true;
+        });
+        applyChatsPayload({ ...allSnap, chats: filtered });
+      } else if ($("chats-list") && reqFilter !== "all") {
+        redrawStable($("chats-list"), `loading:${reqFilter}`, `<div class="center-msg">Загружаю чаты…</div>`);
+      }
     }
     try {
-      const data = await api(`/api/chats?filter=${encodeURIComponent(state.chatFilter)}&q=${encodeURIComponent(state.chatQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
+      const data = await api(`/api/chats?filter=${encodeURIComponent(reqFilter)}&q=${encodeURIComponent(state.chatQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
       if (!qTrim) setCached(cKey, data);
-      if (state.tab === "chats" && !state.subView) applyChatsPayload(data);
+      if (state.tab === "chats" && !state.subView && state.chatFilter === reqFilter) {
+        applyChatsPayload(data);
+      }
     } catch (e) {
-      if (!silent && !cached && $("chats-list")) {
+      if (!silent && !cached && state.chatFilter === reqFilter && $("chats-list")) {
         redrawStable($("chats-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
     }
@@ -752,13 +787,14 @@
     // сервер ищет и по тексту заметки — здесь фильтруем так же, иначе такая строка «теряла» чат
     const list = state.chats.filter((c) => !q || c.name.toLowerCase().includes(q) || (c.last_text || "").toLowerCase().includes(q) || (c.note || "").toLowerCase().includes(q));
     if (!list.length) {
-      redrawStable(box, `none:${q}`, `<div class="center-msg">Чатов не найдено</div>`);
+      redrawStable(box, `none:${state.chatFilter}:${q}`, `<div class="center-msg">Чатов не найдено</div>`);
       return;
     }
-    const sig = JSON.stringify([q, list.map((c) => [c.id, c.name, c.avatar, c.last_text, c.unread, c.time, c.tag, c.tag_label, c.tag_emoji, c.note, c.escalated, c.ai_paused, c.ai_muted, c.banned, c.online, c.online_status])]);
+    const sig = JSON.stringify([q, state.chatFilter, list.map((c) => [c.id, c.name, c.avatar, c.last_text, c.unread, c.time, c.tag, c.tag_label, c.tag_emoji, c.note, c.escalated, c.ai_paused, c.ai_muted, c.banned, c.online, c.online_status, c.unconfirmed])]);
     const changed = redrawStable(box, sig, list.map((c) => {
       const badges = [
         noteBadgesHtml(c),
+        Number(c.unconfirmed || 0) > 0 ? `<span class="tag pause">⏳ ${Number(c.unconfirmed)} зак.</span>` : "",
         c.online ? `<span class="tag ok">онлайн</span>` : "",
         c.escalated ? `<span class="tag esc">SOS</span>` : "",
         c.ai_paused ? `<span class="tag pause">пауза AI</span>` : "",
@@ -838,6 +874,7 @@
       const save = async (noteText, noteTag) => {
         try {
           await api(`/api/${kind}/${id}/note`, { method: "POST", body: { note: noteText, tag: noteTag } });
+          if (kind === "chats") invalidateCachePrefix("chats:");
           haptic("ok");
           toast("📝 Заметка сохранена — ИИ будет её учитывать");
           closeModal();

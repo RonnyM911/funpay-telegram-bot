@@ -1265,6 +1265,50 @@ class TestMiniAppFixes(unittest.TestCase):
                     self.assertEqual(r2["stats"]["today"]["sold"], 3)
                     self.assertIn("profile", srv_p._cache)
                 asyncio.run(_check_profile_cache())
+
+                # 17) Фильтры чатов _api_chats: unread, escalated (включая по тексту после рестарта), notes, open (метки/заметки/PAID/исключая done), tag:* и чаты вне топ-50
+                async def _check_chat_filters():
+                    notes_db = {
+                        "chat:801": {"name": "OpenNoteOnly", "note": "проверить завтра", "tag": ""},
+                        "chat:802": {"name": "TagDispute", "note": "", "tag": "dispute"},
+                        "chat:803": {"name": "TagDone", "note": "ок", "tag": "done"},
+                        "chat:899": {"name": "OldArchivedNote", "note": "старый спор", "tag": "check"},
+                    }
+                    srv_f = ws.MiniAppServer({
+                        "acc": SimpleNamespace(id=1),
+                        "get_acc": lambda: SimpleNamespace(id=1),
+                        "_ai_escalated": {},
+                        "OPEN_NOTE_TAGS": {"check", "video", "wait", "dispute", "refund"},
+                        "NOTE_TAGS": {"dispute": {"label": "Спор", "emoji": "🔴"}, "done": {"label": "Решено", "emoji": "🟢"}, "check": {"label": "Проверить", "emoji": "🔍"}},
+                        "get_note": lambda k: notes_db.get(k),
+                        "list_notes": lambda: dict(notes_db),
+                        "orders_acc_cache": {
+                            "OID900": {"buyer": "PaidBuyer", "status_name": "PAID"},
+                            "OID901": {"buyer": "TagDone", "status_name": "PAID"},
+                        },
+                        "is_banned": lambda cid: False,
+                    })
+                    srv_f._cache["chats_list"] = (1e18, [
+                        {"id": 801, "name": "OpenNoteOnly", "avatar": "", "last_text": "спс", "unread": False, "time": "10:00"},
+                        {"id": 802, "name": "TagDispute", "avatar": "", "last_text": "привет", "unread": True, "time": "10:01"},
+                        {"id": 803, "name": "TagDone", "avatar": "", "last_text": "позову продавца", "unread": False, "time": "10:02"},
+                        {"id": 804, "name": "PaidBuyer", "avatar": "", "last_text": "выдал", "unread": False, "time": "10:03"},
+                        {"id": 805, "name": "EscTextBuyer", "avatar": "", "last_text": "Сейчас позову продавца!", "unread": False, "time": "10:04"},
+                    ])
+                    ids_of = lambda flt: [c["id"] for c in (srv_f._last_res["chats"])]
+                    srv_f._last_res = await srv_f._api_chats("", "all", False)
+                    self.assertIn(899, ids_of("all"))  # чат из заметок вне топ-50 подхватывается
+                    srv_f._last_res = await srv_f._api_chats("", "unread", False)
+                    self.assertEqual(ids_of("unread"), [802])
+                    srv_f._last_res = await srv_f._api_chats("", "escalated", False)
+                    self.assertEqual(ids_of("escalated"), [805])  # 803 с #done исключён
+                    srv_f._last_res = await srv_f._api_chats("", "notes", False)
+                    self.assertEqual(set(ids_of("notes")), {801, 802, 803, 899})
+                    srv_f._last_res = await srv_f._api_chats("", "open", False)
+                    self.assertEqual(set(ids_of("open")), {801, 802, 804, 805, 899})  # 803 (#done) не в открытых, 804 (PAID) в открытых
+                    srv_f._last_res = await srv_f._api_chats("", "tag:dispute", False)
+                    self.assertEqual(ids_of("tag:dispute"), [802])
+                asyncio.run(_check_chat_filters())
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc

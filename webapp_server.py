@@ -1182,6 +1182,11 @@ class MiniAppServer:
 
     # ---- Chats ----
 
+    _ESC_LAST_RE = re.compile(
+        r"позову\s+продавца|передал\s+продавцу|продавец\s+уже\s+(?:получил|уведомл)|уточнит\s+детали",
+        re.I,
+    )
+
     async def _api_chats(self, query: str, flt: str, force: bool) -> dict:
         raw_chats = await self._cached("chats_list", 4.0, self._load_chats_raw, force=force)
         now = time.time()
@@ -1190,26 +1195,92 @@ class MiniAppServer:
         mute_map = self.ctx.get("_ai_muted_until", {})
         is_banned = self.ctx.get("is_banned", lambda cid: False)
         esc_win = float(self.ctx.get("AI_ESCALATION_PAUSE", 1800))
+        open_tags = self.ctx.get("OPEN_NOTE_TAGS") or {"check", "video", "wait", "dispute", "refund"}
+        orders_cache = self.ctx.get("orders_acc_cache") or {}
+        orders_lock = self.ctx.get("_orders_acc_lock")
+
+        unconfirmed_by_buyer: dict[str, int] = {}
+        try:
+            if orders_lock:
+                with orders_lock:
+                    o_items = list(orders_cache.values())
+            else:
+                o_items = list(orders_cache.values())
+            for r in o_items:
+                if isinstance(r, dict) and str(r.get("status_name") or "").upper() == "PAID":
+                    b_l = str(r.get("buyer") or "").strip().lower()
+                    if b_l:
+                        unconfirmed_by_buyer[b_l] = unconfirmed_by_buyer.get(b_l, 0) + 1
+        except Exception:
+            pass
+
+        # Объединяем свежие чаты из /chat/ с заметками/эскалациями, ушедшими глубже топ-50
+        chat_rows = list(raw_chats)
+        seen_cids = {int(c["id"]) for c in chat_rows if c.get("id")}
+        list_notes = self.ctx.get("list_notes")
+        if callable(list_notes):
+            try:
+                for n_key, n_rec in list_notes().items():
+                    if not str(n_key).startswith("chat:") or not isinstance(n_rec, dict):
+                        continue
+                    cid_s = str(n_key)[5:]
+                    if not cid_s.isdigit():
+                        continue
+                    cid = int(cid_s)
+                    if cid not in seen_cids and (n_rec.get("tag") or n_rec.get("note")):
+                        seen_cids.add(cid)
+                        chat_rows.append({
+                            "id": cid,
+                            "name": n_rec.get("name") or (self.ctx.get("chat_names") or {}).get(cid) or f"Chat #{cid}",
+                            "avatar": self._chat_avatars.get(cid, ""),
+                            "last_text": "",
+                            "unread": False,
+                            "time": "",
+                        })
+            except Exception:
+                pass
+        for cid, ts_esc in list(esc_map.items()):
+            if (now - ts_esc) < esc_win and cid and int(cid) not in seen_cids:
+                cid_i = int(cid)
+                seen_cids.add(cid_i)
+                chat_rows.append({
+                    "id": cid_i,
+                    "name": (self.ctx.get("chat_names") or {}).get(cid_i) or f"Chat #{cid_i}",
+                    "avatar": self._chat_avatars.get(cid_i, ""),
+                    "last_text": "",
+                    "unread": False,
+                    "time": "",
+                })
 
         q = (query or "").strip().lower()
         items = []
         unread_total = 0
         esc_total = 0
-        for c in raw_chats:
-            cid = c["id"]
-            escalated = (now - esc_map.get(cid, 0)) < esc_win
+        for c in chat_rows:
+            cid = int(c["id"])
+            note = self._note_payload(f"chat:{cid}")
+            tag_val = note.get("tag") or ""
+            prob_cached = self._chat_problem_cache.get(cid)
+            prob_kind = str((prob_cached[2] or {}).get("kind") or "") if prob_cached and (now - prob_cached[0]) < 600.0 else ""
+            esc_by_map = (now - esc_map.get(cid, 0)) < esc_win
+            esc_by_text = bool(c.get("last_text")) and bool(self._ESC_LAST_RE.search(str(c.get("last_text") or "")))
+            escalated = (esc_by_map or esc_by_text) and tag_val != "done" and prob_kind not in ("ok", "done")
             paused = now < pause_map.get(cid, 0)
             muted = now < mute_map.get(cid, 0)
             banned = bool(is_banned(cid))
+            unconf = unconfirmed_by_buyer.get(str(c.get("name") or "").strip().lower(), 0)
             if c.get("unread"):
                 unread_total += 1
             if escalated:
                 esc_total += 1
-            note = self._note_payload(f"chat:{cid}")
             cached_onl = self._chat_online_cache.get(cid)
             onl_flag = bool(cached_onl[1]) if cached_onl and (now - cached_onl[0] < 180) else False
             onl_st = str(cached_onl[2] or "") if cached_onl and (now - cached_onl[0] < 180) else ""
-            row = {**c, "escalated": escalated, "ai_paused": paused, "ai_muted": muted, "banned": banned, "online": onl_flag, "online_status": onl_st, **note}
+            row = {
+                **c, "escalated": escalated, "ai_paused": paused, "ai_muted": muted,
+                "banned": banned, "online": onl_flag, "online_status": onl_st,
+                "unconfirmed": unconf, **note,
+            }
             if flt == "unread" and not row["unread"]:
                 continue
             if flt == "escalated" and not row["escalated"]:
@@ -1218,9 +1289,19 @@ class MiniAppServer:
                 continue
             if flt.startswith("tag:") and row["tag"] != flt[4:]:
                 continue
-            if flt == "open" and row["tag"] not in (self.ctx.get("OPEN_NOTE_TAGS") or set()):
-                continue
-            if q and q not in row["name"].lower() and q not in row["last_text"].lower() and q != str(cid) \
+            if flt == "open":
+                if tag_val == "done":
+                    continue
+                is_open_row = (
+                    tag_val in open_tags
+                    or bool(row["note"])
+                    or row["escalated"]
+                    or unconf > 0
+                    or prob_kind in ("buyer_waiting", "seller_called", "arbitration", "open_note")
+                )
+                if not is_open_row:
+                    continue
+            if q and q not in row["name"].lower() and q not in str(row.get("last_text") or "").lower() and q != str(cid) \
                     and q not in (row["note"] or "").lower():
                 continue
             items.append(row)
