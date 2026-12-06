@@ -2707,9 +2707,9 @@
             </div>
           </div>
           <div class="cred-line"><span class="small muted">Сервер / Уровень</span><span><b>${esc(a.server)}</b> • <b>${blruLvlLabel(a.level)}</b></span></div>
-          <div class="cred-line"><span class="small muted">Баланс / Имущка</span><span><b>${esc(a.money_str)}</b>${a.property_str && a.property_str !== "0К" ? ` • ${esc(a.property_str)}` : ""}</span></div>
-          ${a.loot && a.loot !== "NONE" ? `<div class="cred-line"><span class="small muted">Инвентарь / Лут</span><span class="small">${esc(a.loot)}</span></div>` : ""}
-          <div class="cred-line"><span class="small muted">Бонусы</span><span class="small">${esc(a.bonuses || "—")}</span></div>
+          <div class="cred-line"><span class="small muted">Баланс</span><b>${esc(a.money_str)}</b></div>
+          <div class="cred-line"><span class="small muted">Имущество</span><span><b>${esc(a.property_str && a.property_str !== "0К" ? a.property_str : "Нет")}</b>${a.property && a.property !== "NONE" && !String(a.property_str || "").includes(a.property) ? ` <span class="small muted">(${esc(a.property)})</span>` : ""}</span></div>
+          <div class="cred-line"><span class="small muted">Добыча / бонусы</span><span class="small">${esc(a.bonuses || "—")}</span></div>
           <div class="cred-line">
             <span class="small muted">Даты</span>
             <span class="small muted">доб. ${esc((a.created_at || "—").slice(0, 16))}${a.listed_at ? ` · выст. ${esc(a.listed_at.slice(0, 16))}` : ""}${a.sold_at ? ` · прод. ${esc(a.sold_at.slice(0, 16))}` : ""}</span>
