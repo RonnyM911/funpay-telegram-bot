@@ -828,6 +828,74 @@ class TestMiniAppFixes(unittest.TestCase):
             bot._ai_muted_until.pop(cid, None)
             bot._ai_mute_meta.pop(cid, None)
 
+    def test_header_online_without_buyer_msgs_and_improved_chat_analysis(self):
+        import asyncio
+
+        # 1) Покупатель ни разу не писал в чат (только системки и ответы продавца, как axper001) —
+        #    онлайн-статус и uid всё равно вытаскиваются из .chat-header со страницы /chat/?node=...
+        m_sys_arb = SimpleNamespace(
+            id=1, author_id=0, author=None, chat_name="axper001",
+            text="Здравствуйте! От продавца поступил запрос на подтверждение заказа. В течение 3-5 суток ответственный сотрудник присоединится.",
+            image_link="", html="", type=bot.enums.MessageTypes.ORDER_REOPENED,
+        )
+        m_me = SimpleNamespace(id=2, author_id=777, author="Salomen3000", chat_name="axper001", text="Привет", image_link="", html="", type=bot.enums.MessageTypes.NON_SYSTEM)
+
+        chat_html_ax = (
+            '<div class="chat-header"><div class="media media-user online">'
+            '<div class="media-left"><a href="https://funpay.com/users/17845811/"><img src="https://sfunpay.com/s/avatar/ax.jpg"/></a></div>'
+            '<div class="media-body"><div class="media-user-name"><a href="https://funpay.com/users/17845811/">axper001</a></div>'
+            '<div class="media-user-status">Онлайн</div></div></div><div class="chat-header-controls"></div></div>'
+        )
+        # 2) Чат со скрытым спором: жалоба + "???" следом
+        m_bad1 = SimpleNamespace(id=10, author_id=888, author="BugBuyer", chat_name="BugBuyer", text="не заходит на аккаунт", image_link="", html="", type=bot.enums.MessageTypes.NON_SYSTEM)
+        m_bad2 = SimpleNamespace(id=11, author_id=888, author="BugBuyer", chat_name="BugBuyer", text="???", image_link="", html="", type=bot.enums.MessageTypes.NON_SYSTEM)
+
+        histories = {
+            501: [m_sys_arb, m_me],
+            502: [m_bad1, m_bad2],
+        }
+        calls = {"analysis_hist": 0}
+
+        def _fake_hist(cid, nm):
+            calls["analysis_hist"] += 1
+            return histories.get(cid, [])
+
+        def _fake_method(meth, ep, *args, **kwargs):
+            if ep == "chat/?node=501":
+                return SimpleNamespace(content=chat_html_ax.encode("utf-8"))
+            raise AssertionError(ep)
+
+        fake_chats = [
+            SimpleNamespace(id=501, name="axper001", last_message_text="Запрос", unread=False, html=""),
+            SimpleNamespace(id=502, name="BugBuyer", last_message_text="???", unread=True, html=""),
+        ]
+        acc = SimpleNamespace(id=777, request_chats=lambda: fake_chats, get_chat_history_full=_fake_hist, method=_fake_method)
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: acc,
+            "chat_names": {501: "axper001", 502: "BugBuyer"},
+            "fetch_user_online": lambda uid: (True, "Онлайн") if uid == 17845811 else (False, "Был 5 минут назад"),
+            "is_buyer_complaint": bot._is_buyer_complaint,
+            "_is_funpay_moderation_or_arb": bot._is_funpay_moderation_or_arb,
+        })
+
+        # axper001 без сообщений покупателя получает онлайн-статус через .chat-header
+        cm = asyncio.run(srv._api_chat_messages(501))
+        self.assertTrue(cm["online"])
+        self.assertEqual(cm["online_status"], "Онлайн")
+        self.assertEqual(srv._chat_uids.get(501), 17845811)
+
+        # Анализ ловит и "не заходит"+"???" (buyer_waiting), и системный арбитраж (arbitration)
+        an1 = asyncio.run(srv._api_chats_analysis(force=True))
+        by_id = {it["id"]: it for it in an1["items"]}
+        self.assertEqual(by_id[502]["problem"]["kind"], "buyer_waiting")
+        self.assertEqual(by_id[501]["problem"]["kind"], "arbitration")
+        hist_after_first = calls["analysis_hist"]
+
+        # Повторный запрос без force берёт результат из кэша (мгновенный возврат назад)
+        an2 = asyncio.run(srv._api_chats_analysis(force=False))
+        self.assertEqual(calls["analysis_hist"], hist_after_first)
+        self.assertEqual(len(an2["items"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
