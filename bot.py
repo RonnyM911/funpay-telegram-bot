@@ -6648,17 +6648,20 @@ async def on_note_button(event):
             return
         key = f"order:{oid}"
         if data.startswith(b"onote:"):
-            await event.answer()
             pending_note.pop("chat_id", None)
             pending_note["order_id"] = oid
             rec = get_note(key) or {}
             cur = f"\n\nТекущая заметка: {esc(short(rec.get('note') or '—', 300))}" if rec.get("note") else ""
-            await event.respond(
-                f"📝 Напиши заметку по заказу <b>#{esc(oid)}</b> — она не уйдёт покупателю, её видит ИИ и бот при команде «проверить»."
-                f"\nМетку можно добавить хэштегом: <code>#спор</code> <code>#возврат</code> <code>#видео</code> <code>#жду</code> <code>#проверить</code> <code>#готово</code>."
-                f"{cur}\n/cancel — отмена.",
-                buttons=[[Button.inline("❌ Отмена", b"qrc")]],
-                parse_mode="html",
+            await asyncio.gather(
+                event.answer(),
+                event.respond(
+                    f"📝 Напиши заметку по заказу <b>#{esc(oid)}</b> — она не уйдёт покупателю, её видит ИИ и бот при команде «проверить»."
+                    f"\nМетку можно добавить хэштегом: <code>#спор</code> <code>#возврат</code> <code>#видео</code> <code>#жду</code> <code>#проверить</code> <code>#готово</code>."
+                    f"{cur}\n/cancel — отмена.",
+                    buttons=[[Button.inline("❌ Отмена", b"qrc")]],
+                    parse_mode="html",
+                ),
+                return_exceptions=True,
             )
             return
         if data.startswith(b"ont:"):
@@ -6691,17 +6694,20 @@ async def on_note_button(event):
     name = chat_names.get(chat_id, "")
     key = f"chat:{chat_id}"
     if data.startswith(b"note:"):
-        await event.answer()
         pending_note.pop("order_id", None)
         pending_note["chat_id"] = chat_id
         rec = get_note(key) or {}
         cur = f"\n\nТекущая заметка: {esc(short(rec.get('note') or '—', 300))}" if rec.get("note") else ""
-        await event.respond(
-            f"📝 Напиши заметку по чату <i>{esc(name or chat_id)}</i> — она не уйдёт покупателю, её видит только ИИ и ты."
-            f"\nМожно добавить метку хэштегом: <code>#спор</code> <code>#возврат</code> <code>#видео</code> <code>#жду</code> <code>#проверить</code> <code>#готово</code>."
-            f"{cur}\n/cancel — отмена.",
-            buttons=[[Button.inline("❌ Отмена", b"qrc")]],
-            parse_mode="html",
+        await asyncio.gather(
+            event.answer(),
+            event.respond(
+                f"📝 Напиши заметку по чату <i>{esc(name or chat_id)}</i> — она не уйдёт покупателю, её видит только ИИ и ты."
+                f"\nМожно добавить метку хэштегом: <code>#спор</code> <code>#возврат</code> <code>#видео</code> <code>#жду</code> <code>#проверить</code> <code>#готово</code>."
+                f"{cur}\n/cancel — отмена.",
+                buttons=[[Button.inline("❌ Отмена", b"qrc")]],
+                parse_mode="html",
+            ),
+            return_exceptions=True,
         )
         return
     if data.startswith(b"nt:"):
@@ -6744,7 +6750,6 @@ async def on_refund_button(event):
         await event.answer()
         return
     if data.startswith(b"rfm:"):
-        await event.answer()
         with _orders_acc_lock:
             rec = dict(orders_acc_cache.get(oid) or {})
         buyer = rec.get("buyer") or "?"
@@ -6757,10 +6762,14 @@ async def on_refund_button(event):
         if price:
             lines.append(f"💰 Сумма: <b>{esc(str(price))}</b>")
         lines.append("\n⚠️ Возврат нельзя отменить. Убедись, что спор действительно требует возврата.")
-        await event.respond("\n".join(lines), buttons=[
-            [Button.inline("✅ Да, вернуть деньги", f"rfy:{oid}".encode())],
-            [Button.inline("❌ Отмена", b"qrc")],
-        ], parse_mode="html")
+        await asyncio.gather(
+            event.answer(),
+            event.respond("\n".join(lines), buttons=[
+                [Button.inline("✅ Да, вернуть деньги", f"rfy:{oid}".encode())],
+                [Button.inline("❌ Отмена", b"qrc")],
+            ], parse_mode="html"),
+            return_exceptions=True,
+        )
         return
     await event.answer("Оформляю возврат…")
     try:
@@ -6835,13 +6844,13 @@ async def on_reply_button(event):
             return
 
         if data == b"qrc":
-            await event.answer()
             pending_note.pop("chat_id", None)  # отмена и ввода заметки (у неё та же кнопка)
             pending_note.pop("order_id", None)
-            try:
-                await event.edit("❌ Отменено.")
-            except Exception:
-                pass
+            await asyncio.gather(
+                event.answer(),
+                event.edit("❌ Отменено."),
+                return_exceptions=True,
+            )
             return
 
         m = re.match(rb"(qrs|qr|own|reply):(\d+)(?::(\d+))?", data)
@@ -6853,7 +6862,6 @@ async def on_reply_button(event):
         cname = esc(chat_names.get(chat_id, chat_id))
 
         if action == "reply":
-            await event.answer()
             rows = [[Button.inline("✍️ Своё сообщение", f"own:{chat_id}".encode())]]
             row = []
             for i, (label, _) in enumerate(PRESET_REPLIES):
@@ -6864,34 +6872,47 @@ async def on_reply_button(event):
             if row:
                 rows.append(row)
             rows.append([Button.inline("❌ Отмена", b"qrc")])
-            await event.respond(
-                f"💬 Ответ в чат FunPay <i>{cname}</i> — выбери готовый или напиши свой:",
-                buttons=rows)
+            await asyncio.gather(
+                event.answer(),
+                event.respond(
+                    f"💬 Ответ в чат FunPay <i>{cname}</i> — выбери готовый или напиши свой:",
+                    buttons=rows,
+                ),
+                return_exceptions=True,
+            )
             log.info("Ответ запрошен: меню пресетов для чата %s", chat_id)
             return
 
         if action == "own":
-            await event.answer()
             pending_reply["chat_id"] = chat_id
-            await event.respond(
-                f"✍️ Напиши ответ — он уйдёт в чат FunPay <i>{cname}</i> "
-                "(или /cancel для отмены):"
+            await asyncio.gather(
+                event.answer(),
+                event.respond(
+                    f"✍️ Напиши ответ — он уйдёт в чат FunPay <i>{cname}</i> "
+                    "(или /cancel для отмены):"
+                ),
+                return_exceptions=True,
             )
             log.info("Ответ запрошен: режим ввода для чата %s включён", chat_id)
             return
 
         if action == "qr":
-            await event.answer()
             i = int(m.group(3))
             if not (0 <= i < len(PRESET_REPLIES)):
+                await event.answer()
                 return
             _, text = PRESET_REPLIES[i]
-            await event.respond(
-                f"Отправить в чат <i>{cname}</i>?\n\n{text}",
-                buttons=[[
-                    Button.inline("✅ Отправить", f"qrs:{chat_id}:{i}".encode()),
-                    Button.inline("❌ Отмена", b"qrc"),
-                ]])
+            await asyncio.gather(
+                event.answer(),
+                event.respond(
+                    f"Отправить в чат <i>{cname}</i>?\n\n{text}",
+                    buttons=[[
+                        Button.inline("✅ Отправить", f"qrs:{chat_id}:{i}".encode()),
+                        Button.inline("❌ Отмена", b"qrc"),
+                    ]],
+                ),
+                return_exceptions=True,
+            )
             return
 
         if action == "qrs":

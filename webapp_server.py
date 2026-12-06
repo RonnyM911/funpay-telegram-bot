@@ -1619,29 +1619,36 @@ class MiniAppServer:
         except Exception:
             # Фолбэк на HTML /chat/
             r = await asyncio.to_thread(acc.method, "get", "chat/", {}, {}, False, True)
-            soup = BeautifulSoup(r.content.decode("utf-8", "replace"), "html.parser")
-            out = []
-            for a in soup.select("a.contact-item")[:60]:
-                cid_s = a.get("data-id") or ""
-                if not cid_s.isdigit():
-                    continue
-                cid = int(cid_s)
-                nm_el = a.select_one(".media-user-name")
-                msg_el = a.select_one(".contact-item-message")
-                tm_el = a.select_one(".contact-item-time")
-                nm = nm_el.get_text(" ", strip=True) if nm_el else f"Chat #{cid}"
-                avatar = self._extract_avatar_url(str(a))
-                remember(cid, nm)
-                if avatar:
-                    self._chat_avatars[cid] = avatar
-                out.append({
-                    "id": cid,
-                    "name": nm,
-                    "avatar": avatar,
-                    "last_text": (msg_el.get_text(" ", strip=True) if msg_el else "")[:180],
-                    "unread": "unread" in (a.get("class") or []),
-                    "time": tm_el.get_text(" ", strip=True) if tm_el else "",
-                })
+            raw_html = r.content.decode("utf-8", "replace")
+
+            def _parse_chat_list_html():
+                soup = BeautifulSoup(raw_html, "html.parser")
+                items = []
+                for a in soup.select("a.contact-item")[:60]:
+                    cid_s = a.get("data-id") or ""
+                    if not cid_s.isdigit():
+                        continue
+                    cid = int(cid_s)
+                    nm_el = a.select_one(".media-user-name")
+                    msg_el = a.select_one(".contact-item-message")
+                    tm_el = a.select_one(".contact-item-time")
+                    nm = nm_el.get_text(" ", strip=True) if nm_el else f"Chat #{cid}"
+                    avatar = self._extract_avatar_url(str(a))
+                    items.append({
+                        "id": cid,
+                        "name": nm,
+                        "avatar": avatar,
+                        "last_text": (msg_el.get_text(" ", strip=True) if msg_el else "")[:180],
+                        "unread": "unread" in (a.get("class") or []),
+                        "time": tm_el.get_text(" ", strip=True) if tm_el else "",
+                    })
+                return items
+
+            out = await asyncio.to_thread(_parse_chat_list_html)
+            for it in out:
+                remember(it["id"], it["name"])
+                if it["avatar"]:
+                    self._chat_avatars[it["id"]] = it["avatar"]
             return out
 
     async def _api_chat_messages(self, chat_id: int, after_id: int = 0) -> dict:
@@ -2148,74 +2155,78 @@ class MiniAppServer:
         acc = self._acc()
         if not acc:
             return {"lots": [], "nodes": []}
-        # Получаем список разделов торговли с профиля
-        r_prof = await asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True)
-        prof_html = r_prof.content.decode("utf-8", "replace")
-        node_ids = sorted({int(x) for x in re.findall(r"/lots/(\d+)/trade", prof_html)})
-        known = self.ctx.get("_known_trade_nodes")
-        if isinstance(known, set):
-            known.update(node_ids)
-            node_ids = sorted(set(node_ids) | set(known) | {1442})
-        elif 1442 not in node_ids:
-            node_ids = sorted(set(node_ids) | {1442})
+        # Получаем список разделов торговли с профиля и парсим DOM вне asyncio event loop
+        def _fetch_and_parse_profile_lots():
+            r_prof = acc.method("get", f"users/{acc.id}/", {}, {}, False, True)
+            prof_html = r_prof.content.decode("utf-8", "replace")
+            node_ids = sorted({int(x) for x in re.findall(r"/lots/(\d+)/trade", prof_html)})
+            known = self.ctx.get("_known_trade_nodes")
+            if isinstance(known, set):
+                known.update(node_ids)
+                node_ids = sorted(set(node_ids) | set(known) | {1442})
+            elif 1442 not in node_ids:
+                node_ids = sorted(set(node_ids) | {1442})
 
-        soup = BeautifulSoup(prof_html, "html.parser")
-        nodes: dict[int, str] = {}
-        lots: list[dict] = []
-        seen_offer_ids: set[int] = set()
-        trade_counts: dict[int, int] = {}
-        prof_buyer_prices: dict[int, tuple[str, float | None]] = {}
+            soup = BeautifulSoup(prof_html, "html.parser")
+            nodes: dict[int, str] = {}
+            lots: list[dict] = []
+            seen_offer_ids: set[int] = set()
+            trade_counts: dict[int, int] = {}
+            prof_buyer_prices: dict[int, tuple[str, float | None]] = {}
 
-        for blk in soup.select(".offer"):
-            a_tr = blk.select_one('a[href*="/lots/"][href*="/trade"]')
-            if not a_tr:
-                continue
-            m = re.search(r"/lots/(\d+)/trade", a_tr.get("href", ""))
-            if not m:
-                continue
-            nid = int(m.group(1))
-            title_el = blk.select_one(".offer-list-title h3, .offer-list-title a")
-            raw_title = title_el.get_text(" ", strip=True) if title_el else ""
-            if raw_title and raw_title.strip().lower() not in _GENERIC_OFFER_HEADERS:
-                nodes[nid] = raw_title
-            elif nid not in nodes:
-                nodes[nid] = "Аккаунты Black Russia" if nid == 1442 else f"Раздел #{nid}"
-            cnt = len(blk.select("a.tc-item"))
-            trade_counts[nid] = cnt
-            if only_br and not _is_black_russia_node(nid, nodes[nid]):
-                continue
-            for item_a in blk.select("a.tc-item"):
-                href = item_a.get("href", "")
-                mo = re.search(r"id=(\d+)", href)
-                if not mo:
+            for blk in soup.select(".offer"):
+                a_tr = blk.select_one('a[href*="/lots/"][href*="/trade"]')
+                if not a_tr:
                     continue
-                oid = int(mo.group(1))
-                pr_el = item_a.select_one(".tc-price")
-                pr_txt = pr_el.get_text(" ", strip=True) if pr_el else ""
-                pr_num = _extract_float(pr_txt)
-                if pr_txt:
-                    prof_buyer_prices[oid] = (pr_txt, pr_num)
-                if oid in seen_offer_ids:
+                m = re.search(r"/lots/(\d+)/trade", a_tr.get("href", ""))
+                if not m:
                     continue
-                seen_offer_ids.add(oid)
-                srv_el = item_a.select_one(".tc-server")
-                desc_el = item_a.select_one(".tc-desc-text") or item_a.select_one(".tc-desc")
-                amt_el = item_a.select_one(".tc-amount")
-                amt_txt = amt_el.get_text(" ", strip=True) if amt_el else ""
-                lots.append({
-                    "id": oid,
-                    "node_id": nid,
-                    "node_title": nodes[nid],
-                    "server": srv_el.get_text(" ", strip=True) if srv_el else "",
-                    "title": desc_el.get_text(" ", strip=True) if desc_el else f"Лот #{oid}",
-                    "amount": amt_txt,
-                    "is_empty": bool(re.match(r"^0(?:\s*шт\.?)?$", amt_txt)),
-                    "active": True,
-                    "price": pr_txt,
-                    "price_num": pr_num,
-                    "buyer_price": pr_num,
-                    "buyer_price_str": pr_txt,
-                })
+                nid = int(m.group(1))
+                title_el = blk.select_one(".offer-list-title h3, .offer-list-title a")
+                raw_title = title_el.get_text(" ", strip=True) if title_el else ""
+                if raw_title and raw_title.strip().lower() not in _GENERIC_OFFER_HEADERS:
+                    nodes[nid] = raw_title
+                elif nid not in nodes:
+                    nodes[nid] = "Аккаунты Black Russia" if nid == 1442 else f"Раздел #{nid}"
+                cnt = len(blk.select("a.tc-item"))
+                trade_counts[nid] = cnt
+                if only_br and not _is_black_russia_node(nid, nodes[nid]):
+                    continue
+                for item_a in blk.select("a.tc-item"):
+                    href = item_a.get("href", "")
+                    mo = re.search(r"id=(\d+)", href)
+                    if not mo:
+                        continue
+                    oid = int(mo.group(1))
+                    pr_el = item_a.select_one(".tc-price")
+                    pr_txt = pr_el.get_text(" ", strip=True) if pr_el else ""
+                    pr_num = _extract_float(pr_txt)
+                    if pr_txt:
+                        prof_buyer_prices[oid] = (pr_txt, pr_num)
+                    if oid in seen_offer_ids:
+                        continue
+                    seen_offer_ids.add(oid)
+                    srv_el = item_a.select_one(".tc-server")
+                    desc_el = item_a.select_one(".tc-desc-text") or item_a.select_one(".tc-desc")
+                    amt_el = item_a.select_one(".tc-amount")
+                    amt_txt = amt_el.get_text(" ", strip=True) if amt_el else ""
+                    lots.append({
+                        "id": oid,
+                        "node_id": nid,
+                        "node_title": nodes[nid],
+                        "server": srv_el.get_text(" ", strip=True) if srv_el else "",
+                        "title": desc_el.get_text(" ", strip=True) if desc_el else f"Лот #{oid}",
+                        "amount": amt_txt,
+                        "is_empty": bool(re.match(r"^0(?:\s*шт\.?)?$", amt_txt)),
+                        "active": True,
+                        "price": pr_txt,
+                        "price_num": pr_num,
+                        "buyer_price": pr_num,
+                        "buyer_price_str": pr_txt,
+                    })
+            return node_ids, nodes, lots, trade_counts, prof_buyer_prices
+
+        node_ids, nodes, lots, trade_counts, prof_buyer_prices = await asyncio.to_thread(_fetch_and_parse_profile_lots)
 
         nodes.setdefault(1442, "Аккаунты Black Russia")
         br_nodes = [nid for nid in node_ids if _is_black_russia_node(nid, nodes.get(nid, ""))]
@@ -2230,11 +2241,14 @@ class MiniAppServer:
 
         sem = asyncio.Semaphore(2)
 
+        def _fetch_and_parse_node_sync(nid: int):
+            rt = acc.method("get", f"lots/{nid}/trade", {}, {}, False, True)
+            return parse_trade_node_offers(rt.content.decode("utf-8", "replace"), nid, default_title=nodes.get(nid, ""))
+
         async def _scrape_node(nid: int):
             async with sem:
                 try:
-                    rt = await asyncio.to_thread(acc.method, "get", f"lots/{nid}/trade", {}, {}, False, True)
-                    return nid, parse_trade_node_offers(rt.content.decode("utf-8", "replace"), nid, default_title=nodes.get(nid, ""))
+                    return nid, await asyncio.to_thread(_fetch_and_parse_node_sync, nid)
                 except Exception as e:
                     log.debug("trade scrape node %s failed: %s", nid, e)
                     return nid, None
