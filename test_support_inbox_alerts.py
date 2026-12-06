@@ -1036,6 +1036,28 @@ class TestMiniAppFixes(unittest.TestCase):
                 bot.acc = SimpleNamespace(get_sells=lambda state="paid": (None, [o_new, o_known, o_old]))
                 missed = bot._collect_missed_paid_orders_sync(max_age_sec=1200.0)
                 self.assertEqual([o.id for o in missed], ["NEW999"])
+
+                # 10) _cached_swr отдаёт устаревший кэш мгновенно, не блокируя экран
+                async def _check_swr():
+                    calls = {"n": 0}
+                    async def _loader():
+                        calls["n"] += 1
+                        if calls["n"] >= 2:
+                            await asyncio.sleep(0.25)
+                        return {"v": calls["n"]}
+                    srv = ws.MiniAppServer({})
+                    v1 = await srv._cached_swr("swr_k", ttl=0.05, stale_ttl=10.0, loader=_loader)
+                    self.assertEqual(v1["v"], 1)
+                    await asyncio.sleep(0.08)
+                    t0 = asyncio.get_running_loop().time()
+                    v2 = await srv._cached_swr("swr_k", ttl=0.05, stale_ttl=10.0, loader=_loader)
+                    elapsed = asyncio.get_running_loop().time() - t0
+                    self.assertEqual(v2["v"], 1)
+                    self.assertLess(elapsed, 0.1)
+                    await asyncio.sleep(0.32)
+                    v3 = await srv._cached_swr("swr_k", ttl=0.5, stale_ttl=10.0, loader=_loader)
+                    self.assertEqual(v3["v"], 2)
+                asyncio.run(_check_swr())
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc
