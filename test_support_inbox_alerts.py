@@ -1005,6 +1005,45 @@ class TestMiniAppFixes(unittest.TestCase):
             bot._ai_repeat_count[9991] = 1
             long_card = card + " Подробное описание АВТОВЫДАЧА Характеристики аккаунта Black Russia Сервер уровень баланс имущество машина ваз 2114 скин аксессуары"
             self.assertFalse(bot._is_buyer_looping(9991, long_card))
+
+            # 9) silent=True прокидывается в Telegram send_message, а _collect_missed_paid_orders_sync ловит пропущенный за рестарт заказ
+            import asyncio
+            import datetime as _dt
+            sent_calls = []
+            orig_tg = bot.tg
+            orig_acc = bot.acc
+            orig_seen = dict(bot._seen_new_orders)
+            orig_cache_orders = dict(bot.orders_acc_cache)
+            orig_dedup = bot.TG_REMOTE_DEDUP
+            try:
+                async def _fake_send(*args, **kwargs):
+                    sent_calls.append(kwargs)
+                    return SimpleNamespace(id=1)
+
+                bot.tg = SimpleNamespace(send_message=_fake_send)
+                bot.TG_REMOTE_DEDUP = 0
+                asyncio.run(bot.notify("🤖 Автовыставление BlRu", silent=True))
+                self.assertEqual(len(sent_calls), 1)
+                self.assertTrue(sent_calls[0].get("silent"))
+
+                now_dt = _dt.datetime.now()
+                old_dt = now_dt - _dt.timedelta(hours=2)
+                o_new = SimpleNamespace(id="NEW999", date=now_dt, buyer_username="MishaG90", description="MOSCOW", price=23)
+                o_known = SimpleNamespace(id="KNOWN1", date=now_dt, buyer_username="OldBuyer", description="PINK", price=23)
+                o_old = SimpleNamespace(id="OLD888", date=old_dt, buyer_username="WayOld", description="RED", price=23)
+                bot.orders_acc_cache["KNOWN1"] = {"cached": True}
+                bot._seen_new_orders.clear()
+                bot.acc = SimpleNamespace(get_sells=lambda state="paid": (None, [o_new, o_known, o_old]))
+                missed = bot._collect_missed_paid_orders_sync(max_age_sec=1200.0)
+                self.assertEqual([o.id for o in missed], ["NEW999"])
+            finally:
+                bot.tg = orig_tg
+                bot.acc = orig_acc
+                bot.TG_REMOTE_DEDUP = orig_dedup
+                bot._seen_new_orders.clear()
+                bot._seen_new_orders.update(orig_seen)
+                bot.orders_acc_cache.clear()
+                bot.orders_acc_cache.update(orig_cache_orders)
         finally:
             bot.lots_cache[:] = orig_cache
             bot._ai_lots_snapshot[:] = orig_snap
