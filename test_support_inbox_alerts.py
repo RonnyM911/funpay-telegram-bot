@@ -1236,6 +1236,35 @@ class TestMiniAppFixes(unittest.TestCase):
                     await srv_fs._api_chats_analysis(force=False, async_mode=False)
                     self.assertEqual(hits, [703])
                 asyncio.run(_check_fastskip())
+
+                # 16) _api_profile не сохраняет в кэш пустой stats после таймаута и очищает старый пустой кэш
+                async def _check_profile_cache():
+                    prof_html = b"<html><body><span class='rating-value'>4.8</span></body></html>"
+                    acc_p = SimpleNamespace(
+                        id=1,
+                        username="Salomen3000",
+                        method=lambda *a, **kw: SimpleNamespace(content=prof_html),
+                        get_balance=lambda: SimpleNamespace(rub=100.0, usd=0.0, eur=0.0),
+                    )
+                    call_cnt = [0]
+                    def _st_fn():
+                        call_cnt[0] += 1
+                        if call_cnt[0] == 1:
+                            raise TimeoutError("slow stats")
+                        return {"today": {"sold": 3, "revenue": 75.0}}
+                    srv_p = ws.MiniAppServer({
+                        "acc": acc_p,
+                        "get_acc": lambda: acc_p,
+                        "collect_stats": _st_fn,
+                        "collect_top": lambda n=30: [{"server": "KURSK", "count": 3, "revenue": 75.0}],
+                    })
+                    r1 = await srv_p._api_profile(False)
+                    self.assertEqual(r1["stats"], {})
+                    self.assertNotIn("profile", srv_p._cache)
+                    r2 = await srv_p._api_profile(False)
+                    self.assertEqual(r2["stats"]["today"]["sold"], 3)
+                    self.assertIn("profile", srv_p._cache)
+                asyncio.run(_check_profile_cache())
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc

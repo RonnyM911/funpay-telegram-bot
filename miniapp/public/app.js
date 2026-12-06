@@ -3186,6 +3186,7 @@
   function renderProfileBox(box, p) {
     if (!box || !p) return;
     const st = p.stats || {};
+    const hasStats = Object.keys(st).length > 0;
     const day = st.today || st.day || {}; const wk = st.week || {}; const mo = st.month || {};
     const daySum = day.revenue ?? day.sum ?? 0;
     const wkSum = wk.revenue ?? wk.sum ?? 0;
@@ -3207,16 +3208,16 @@
         </div>
       </div>
       <div class="stat-grid">
-        <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${Math.round(daySum)} ₽</div><div class="small muted">${day.sold || 0} продаж</div></div>
-        <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${Math.round(wkSum)} ₽</div><div class="small muted">${wk.sold || 0} продаж</div></div>
-        <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${Math.round(moSum)} ₽</div><div class="small muted">${mo.sold || 0} продаж</div></div>
-        <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${pendCnt}</div><div class="small muted">в ожидании</div></div>
+        <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${hasStats ? Math.round(daySum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (day.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${hasStats ? Math.round(wkSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (wk.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${hasStats ? Math.round(moSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${hasStats ? pendCnt : "…"}</div><div class="small muted">${hasStats ? "в ожидании" : "обновляю…"}</div></div>
       </div>
       <div class="card">
         <div class="card-title">🏆 Топ серверов (30 дн)</div>
         ${(p.top_servers || []).length
           ? p.top_servers.map((s) => `<div class="card-row"><span>${esc(s.server)}</span><b>${s.count} шт • ${Math.round((s.revenue ?? s.sum) || 0)} ₽</b></div>`).join("")
-          : `<div class="small muted">Нет данных</div>`}
+          : `<div class="small muted">${hasStats ? "Нет данных" : "Загрузка статистики…"}</div>`}
       </div>
     `);
   }
@@ -3224,15 +3225,21 @@
   async function drawProfileOverview(force, silent = false) {
     const box = $("more-body");
     if (!box) return;
-    const cached = !force ? (state.profile || getCached("profile")) : null;
-    if (cached && !silent) {
+    const cached = !force ? (state.profile || getCached("profile")) : (state.profile || getCached("profile"));
+    const prevStatsOk = cached && cached.stats && Object.keys(cached.stats).length > 0;
+    if (!force && cached && !silent) {
       state.profile = cached;
       renderProfileBox(box, cached);
     }
     try {
       const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 30000 : 60000 });
+      const newStatsOk = p && p.stats && Object.keys(p.stats).length > 0;
+      if (!newStatsOk && prevStatsOk) {
+        p.stats = cached.stats;
+        if (!(p.top_servers || []).length && (cached.top_servers || []).length) p.top_servers = cached.top_servers;
+      }
       state.profile = p;
-      setCached("profile", p);
+      if (newStatsOk || !prevStatsOk) setCached("profile", p);
       if (state.tab === "more" && state.moreSub === "overview" && !state.subView) {
         renderProfileBox($("more-body"), p);
       }

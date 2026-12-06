@@ -2884,12 +2884,18 @@ class MiniAppServer:
     # ---- Profile, Finance & Bot Controls ----
 
     async def _api_profile(self, force: bool) -> dict:
+        if not force and "profile" in self._cache:
+            c_val = self._cache["profile"][1]
+            if isinstance(c_val, dict) and not (c_val.get("stats") or {}):
+                self._cache.pop("profile", None)
+
         async def _load():
             acc = self._acc()
             st_fn = self.ctx.get("collect_stats")
             top_fn = self.ctx.get("collect_top")
-            # При обычном открытии не даём медленному сбору статистики/топа повесить весь экран > 4 сек
-            stats_budget = 16.0 if force else 4.0
+            # Статистика и топ серверов шарят _raw_sells_cache: даём реальный бюджет,
+            # чтобы холодный старт не кэшировал нули при таймауте 4 сек
+            stats_budget = 22.0 if force else 15.0
 
             async def _safe_stats():
                 try:
@@ -2923,7 +2929,7 @@ class MiniAppServer:
             )
             prof_html = r_prof.content.decode("utf-8", "replace")
             rev_info = parse_profile_reviews_html(prof_html)
-            return {
+            out = {
                 "username": getattr(acc, "username", ""),
                 "user_id": getattr(acc, "id", 0),
                 "avatar": self._extract_avatar_url(prof_html),
@@ -2934,7 +2940,13 @@ class MiniAppServer:
                 "stats": stats,
                 "top_servers": (top or [])[:15],
             }
-        return await self._cached_swr("profile", 120.0, 900.0, _load, force=force)
+            return out
+
+        res = await self._cached_swr("profile", 120.0, 900.0, _load, force=force)
+        # Никогда не держим в кэше профиль с пустой статистикой после таймаута
+        if isinstance(res, dict) and not (res.get("stats") or {}):
+            self._cache.pop("profile", None)
+        return res
 
     async def _api_finance(self, force: bool) -> dict:
         async def _load():
