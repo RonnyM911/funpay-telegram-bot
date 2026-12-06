@@ -1832,12 +1832,14 @@
     // (и не сбиваем прокрутку, несохранённые правки полей и открытый «Ещё настройки»)
     const shellSig = JSON.stringify([
       data.accounts, data.counts, data.settings, data.events, data.pending_deletions,
+      data.sync?.funpay_total_lots, data.sync?.funpay_active_lots, data.sync?.last_autolist_status, data.sync?.last_autolist_error,
       state.blruFilter, state.blruLevelFilter, state.blruQuery, state.blruAdvOpen,
     ]);
     if (state.shellSig === shellSig && $("blru-list") && view.contains($("blru-list"))) return;
     state.shellSig = shellSig;
     const st = data.settings || {};
     const cnt = data.counts || {};
+    const syncInfo = data.sync || {};
     const lvlCounts = cnt.level_counts || {};
     const allowedLvls = Array.isArray(st.allowed_levels) ? st.allowed_levels.map(Number) : [];
     const lvlPrices = st.level_prices || {};
@@ -1851,6 +1853,10 @@
     const readyTotal = cnt.ready || 0;
     const readyEligible = cnt.eligible_ready ?? readyTotal;
     const skippedCnt = Math.max(0, readyTotal - readyEligible);
+    const fpTotal = syncInfo.funpay_total_lots != null ? Number(syncInfo.funpay_total_lots) : null;
+    const targetSlots = Number(st.target_active_slots || 20);
+    const extraFpLots = fpTotal != null ? Math.max(0, fpTotal - Number(cnt.on_sale || 0)) : 0;
+    const autoErr = String(syncInfo.last_autolist_error || "").trim();
 
     const statusMap = {
       ready: { label: "В очереди", cls: "" },
@@ -1963,7 +1969,9 @@
           <button class="chip-btn" id="blru-fill-slots">⚡ Заполнить слоты</button>
           <button class="chip-btn" id="blru-reconcile">🛡 Сверить</button>
         </div>
-        ${cnt.pending_delete ? `<div class="small" style="margin-top:8px;color:var(--warn)">⏳ Ожидает подтверждения удаления проданных лотов: <b>${cnt.pending_delete}</b></div>` : ""}
+        ${fpTotal != null ? `<div class="small muted" style="margin-top:8px">📦 На FunPay сейчас: <b>${fpTotal}/${targetSlots}</b> лотов${extraFpLots > 0 ? ` (${cnt.on_sale || 0} из BlRu + <b>${extraFpLots}</b> сторонних/на паузе)` : ""}</div>` : ""}
+        ${autoErr ? `<div class="small" style="margin-top:6px;color:var(--danger)">⚠️ <b>Автовыставление:</b> ${esc(autoErr)}</div>` : ""}
+        ${cnt.pending_delete ? `<div class="small" style="margin-top:6px;color:var(--warn)">⏳ Ожидает подтверждения удаления проданных лотов: <b>${cnt.pending_delete}</b></div>` : ""}
       </div>
 
       <div id="blru-list"></div>
@@ -2078,9 +2086,30 @@
         if ($("blru-apply-live")) $("blru-apply-live").disabled = false;
       }
     };
+    const blruBlockMsg = (code, errTxt = "", curLots = null, maxSlots = null) => {
+      if (errTxt) return errTxt;
+      const map = {
+        slots_full: curLots != null && maxSlots ? `На FunPay уже заняты все ${curLots}/${maxSlots} слотов` : "Все слоты на FunPay заняты",
+        slot_limit: "Достигнут лимит лотов FunPay в разделе — удалите лишние лоты",
+        form_unavailable: "FunPay не открыл форму создания лота",
+        pending_delete: "Ожидается удаление проданного лота с FunPay",
+        empty_lots_remaining: "На FunPay остались пустые лоты (0 шт.)",
+        interval_cooldown: "Пауза между выставлениями ещё не прошла",
+        limit_cooldown: "Временная пауза после ограничения FunPay",
+        filtered_empty: "Нет готовых аккаунтов под выбранный фильтр уровней/баланса",
+        queue_empty: "Очередь готовых аккаунтов пуста",
+        funpay_error: "FunPay отклонил сохранение лота",
+        rate_limit: "FunPay ограничил частоту запросов (HTTP 429)",
+      };
+      return map[code] || code || "слоты заполнены";
+    };
     $("blru-pub-one").onclick = () => {
       const avail = Number(cnt.eligible_ready ?? cnt.ready ?? 0);
+      const fullWarn = fpTotal != null && fpTotal >= targetSlots
+        ? `<div class="small" style="margin-bottom:8px;color:var(--warn)">⚠️ На FunPay уже занято <b>${fpTotal}/${targetSlots}</b> слотов — удалите лишние лоты или увеличьте лимит.</div>`
+        : "";
       openModal("🚀 Выставить аккаунты", `
+        ${fullWarn}
         <div class="small muted" style="margin-bottom:8px">Доступно под текущий фильтр уровней: <b>${avail}</b> шт.</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
           ${[1, 3, 5, 10].map((n) => `<button class="chip-btn" data-qpub="${n}">${n} шт.</button>`).join("")}
@@ -2147,7 +2176,9 @@
                 clearInterval(t);
                 haptic("ok");
                 const pc = Number(j.published_count || 0);
-                toast(pc ? `✅ Выставлено ${pc} акк.` : `ℹ️ Активных: ${j.active_lots ?? "?"} (${j.blocked_reason || "слоты заполнены"})`);
+                const err0 = (j.errors || [])[0] || "";
+                const reason = blruBlockMsg(j.blocked_reason, err0, j.funpay_total_lots ?? j.active_lots, j.target_slots || targetSlots);
+                toast(pc ? `✅ Выставлено ${pc} акк.` : `ℹ️ ${reason}`);
                 renderBlruQueueView(true);
               }
             } catch (_) { clearInterval(t); }
@@ -2155,7 +2186,8 @@
         } else {
           const n = (r.published || []).length;
           haptic("ok");
-          toast(n ? `✅ Выставлено ${n} акк.` : `ℹ️ Активных: ${r.active_lots} (${r.blocked_reason || "ок"})`);
+          const reason = blruBlockMsg(r.blocked_reason, r.last_error || "", r.funpay_total_lots ?? r.active_lots, r.target_slots || targetSlots);
+          toast(n ? `✅ Выставлено ${n} акк.` : `ℹ️ ${reason}`);
           renderBlruQueueView(true);
         }
       } catch (err) {
