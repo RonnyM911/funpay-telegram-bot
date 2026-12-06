@@ -2673,7 +2673,8 @@
       const buyerApprox = Math.round(Number(a.effective_price || 0) * getObservedBuyerRatio());
       const pv = a.lot_preview || {};
       const pTag = a.price_source === "custom" ? "индивидуальная" : (a.price_source === "level" ? `для ${blruLvlLabel(a.level)}` : "базовая");
-      $("modal-head").querySelector("h3").textContent = `${a.nickname} • ${a.server}`;
+      const mh = $("modal-sheet")?.querySelector(".modal-head h3");
+      if (mh) mh.textContent = `${a.nickname} • ${a.server}`;
 
       $("modal-body").innerHTML = `
         <div class="row-actions" style="margin-top:0;margin-bottom:8px;align-items:center">
