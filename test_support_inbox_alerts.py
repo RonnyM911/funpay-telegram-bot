@@ -1058,6 +1058,36 @@ class TestMiniAppFixes(unittest.TestCase):
                     v3 = await srv._cached_swr("swr_k", ttl=0.5, stale_ttl=10.0, loader=_loader)
                     self.assertEqual(v3["v"], 2)
                 asyncio.run(_check_swr())
+
+                # 11) Повторный FEEDBACK_CHANGED сразу после NEW_FEEDBACK с той же оценкой и текстом подавляется
+                orig_snaps = dict(bot._recent_review_snapshots)
+                try:
+                    bot._recent_review_snapshots.clear()
+                    blk_same = "\n⭐ Оценка: ★★★★★ (5/5)\n📝 Отзыв: все заебись рекомендую"
+                    t_fb = 5000.0
+                    self.assertFalse(bot._is_duplicate_feedback_change(
+                        "Покупатель Flapy33c написал отзыв к заказу #GH581K3H .",
+                        bot.enums.MessageTypes.NEW_FEEDBACK,
+                        blk_same,
+                        now_ts=t_fb,
+                    ))
+                    self.assertTrue(bot._is_duplicate_feedback_change(
+                        "Покупатель Flapy33c изменил отзыв к заказу #GH581K3H .",
+                        bot.enums.MessageTypes.FEEDBACK_CHANGED,
+                        blk_same,
+                        now_ts=t_fb + 2.0,
+                    ))
+                    # Реальное изменение оценки или текста по тому же заказу НЕ подавляется
+                    blk_diff = "\n⚠️ Оценка: ★★★☆☆ (3/5)\n📝 Отзыв: дольше ждал"
+                    self.assertFalse(bot._is_duplicate_feedback_change(
+                        "Покупатель Flapy33c изменил отзыв к заказу #GH581K3H .",
+                        bot.enums.MessageTypes.FEEDBACK_CHANGED,
+                        blk_diff,
+                        now_ts=t_fb + 15.0,
+                    ))
+                finally:
+                    bot._recent_review_snapshots.clear()
+                    bot._recent_review_snapshots.update(orig_snaps)
             finally:
                 bot.tg = orig_tg
                 bot.acc = orig_acc

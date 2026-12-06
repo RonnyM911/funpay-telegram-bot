@@ -3411,6 +3411,54 @@ def _mark_auto_sent(chat_id: int, signature: str):
 
 _seen_feedback_ids: set[int] = set()   # системные сообщения об отзывах, уже показанные
 _recent_sys_notify: dict[tuple[int, str, str], float] = {}
+_recent_review_snapshots: dict[str, tuple[int | None, str, float]] = {}
+
+
+def _parse_review_sig(review_block: str) -> tuple[int | None, str]:
+    """Достаёт (оценка, нормализованный текст отзыва) из блока fetch_review_block."""
+    stars = review_stars(review_block)
+    m_txt = re.search(r"📝\s*Отзыв:\s*(.+?)(?:\n↩️\s*Ответ на отзыв:|\Z)", review_block or "", re.S)
+    rtxt = _norm(m_txt.group(1)) if m_txt else ""
+    return stars, rtxt
+
+
+def _is_duplicate_feedback_change(
+    raw_text: str,
+    mtype,
+    review_block: str,
+    ttl: float = 1800.0,
+    now_ts: float | None = None,
+) -> bool:
+    """True если FEEDBACK_CHANGED пришёл вслед за NEW_FEEDBACK с той же оценкой и текстом."""
+    oid_m = re.search(r"#([A-Za-z0-9]{5,})", raw_text or "")
+    if not oid_m:
+        return False
+    oid_u = oid_m.group(1).upper()
+    now = time.time() if now_ts is None else now_ts
+    cutoff = now - ttl
+    for k in [k for k, v in _recent_review_snapshots.items() if v[2] < cutoff]:
+        _recent_review_snapshots.pop(k, None)
+    if mtype is enums.MessageTypes.FEEDBACK_DELETED:
+        _recent_review_snapshots.pop(oid_u, None)
+        return False
+    if mtype not in (enums.MessageTypes.NEW_FEEDBACK, enums.MessageTypes.FEEDBACK_CHANGED):
+        return False
+    stars, rtxt = _parse_review_sig(review_block)
+    if stars is None:
+        stars = review_stars(raw_text)
+    if stars is None:
+        return False
+    if mtype is enums.MessageTypes.FEEDBACK_CHANGED:
+        prev = _recent_review_snapshots.get(oid_u)
+        if prev is not None:
+            prev_stars, prev_txt, prev_ts = prev
+            if (now - prev_ts) <= ttl and prev_stars is not None and (stars, rtxt) == (prev_stars, prev_txt):
+                return True
+    _recent_review_snapshots[oid_u] = (stars, rtxt, now)
+    if len(_recent_review_snapshots) > 300:
+        for old_k in list(_recent_review_snapshots)[:len(_recent_review_snapshots) - 150]:
+            _recent_review_snapshots.pop(old_k, None)
+    return False
 
 
 def _claim_sys_notify(chat_id: int, mtype, raw_text: str = "", ttl: float = 180.0, now_ts: float | None = None) -> bool:
@@ -3477,6 +3525,7 @@ async def _notify_missed_feedback(chat_id: int) -> int:
             continue
         shown += 1
         review_block, auto_status = await _collect_review_and_autoreply(chat_id, m.text or "", mtype)
+        _is_duplicate_feedback_change(m.text or "", mtype, review_block)
         body = esc(review_block) if review_block else ""
         header = "⭐ <b>Новый отзыв</b>\n📄 Чат: <i>" + esc(chat_names.get(chat_id, str(chat_id))) + "</i>"
         buttons = _build_chat_buttons(chat_id, m.text or "", include_ban=True)
@@ -4019,6 +4068,10 @@ async def notify_sweep_hit(c, prefix: str = "💬 <b>Новое сообщени
         text_n = f"{header}\n📄 Чат: <i>{esc(c.name)}</i>\n\n{esc(short(c.last_message_text))}"
     buttons = _build_chat_buttons(c.id, c.last_message_text or "", include_ban=True)
     review_block, auto_status = await _collect_review_and_autoreply(c.id, c.last_message_text or "", mtype)
+    if _is_duplicate_feedback_change(c.last_message_text or "", mtype, review_block):
+        sweep_seen[c.id] = _norm(c.last_message_text)
+        log.info("Обходчик: пропущен дубль FEEDBACK_CHANGED для чата %s", c.id)
+        return False
     if review_block:
         text_n += esc(review_block)
     text_n += auto_status
@@ -9618,6 +9671,9 @@ async def handle_event(event):
                 f"{esc(short(m.text))}"
             )
             review_block, auto_status = await _collect_review_and_autoreply(m.chat_id, m.text or "", mtype)
+            if _is_duplicate_feedback_change(m.text or "", mtype, review_block):
+                log.info("Пропущен дубль FEEDBACK_CHANGED для чата %s (%s)", m.chat_id, short(m.text or "", 60))
+                return
             if review_block:
                 text += esc(review_block)
             text += auto_status
