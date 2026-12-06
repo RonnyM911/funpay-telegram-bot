@@ -675,6 +675,25 @@ class MiniAppServer:
             if self._inflight.get(key) is fut:
                 self._inflight.pop(key, None)
 
+    async def _cached_swr(self, key: str, ttl: float, stale_ttl: float, loader, force: bool = False):
+        """Возвращает свежие данные, а если кэш слегка устарел (ttl <= age < stale_ttl) — отдаёт его мгновенно и обновляет в фоне."""
+        now = time.time()
+        if not force and key in self._cache:
+            ts, val = self._cache[key]
+            age = now - ts
+            if age < ttl:
+                return val
+            if age < stale_ttl:
+                if key not in self._inflight or self._inflight[key].done():
+                    async def _bg():
+                        try:
+                            await self._cached(key, 0.0, loader, force=True)
+                        except Exception as e:
+                            log.debug("MiniApp SWR refresh %s skipped: %s", key, e)
+                    asyncio.create_task(_bg())
+                return val
+        return await self._cached(key, ttl, loader, force=force)
+
     def _invalidate(self, *prefixes: str):
         for k in list(self._cache):
             if any(k.startswith(p) for p in prefixes):
@@ -711,14 +730,24 @@ class MiniAppServer:
         return self._server
 
     async def _prewarm(self):
-        """Тихий фоновый прогрев базовых кэшей, чтобы первый экран открывался мгновенно."""
-        await asyncio.sleep(8.0)
+        """Поэтапный тихий прогрев всех тяжёлых экранов (чаты, лоты, заказы, профиль, финансы, тикеты)."""
+        await asyncio.sleep(4.0)
         try:
             acc = self._acc()
-            if acc:
-                await self._cached("balance", 60.0, self._load_balance)
-                await asyncio.sleep(1.0)
-                await self._cached("chats_list", 4.0, self._load_chats_raw)
+            if not acc:
+                return
+            await self._cached("balance", 60.0, self._load_balance)
+            await self._cached("chats_list", 4.0, self._load_chats_raw)
+            await asyncio.sleep(1.5)
+            await self._cached("sells:None:", 20.0, lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, None, None))
+            await asyncio.sleep(1.5)
+            await self._cached("all_lots_br", 120.0, lambda: self._load_all_lots_safe(only_br=True))
+            await asyncio.sleep(1.5)
+            await self._api_profile(False)
+            await asyncio.sleep(1.5)
+            await self._api_finance(False)
+            await asyncio.sleep(1.5)
+            await self._api_tickets_list(False)
         except Exception as e:
             log.debug("MiniApp prewarm skipped: %s", e)
 
@@ -1096,7 +1125,7 @@ class MiniAppServer:
 
     async def _api_bootstrap(self, force: bool = False) -> dict:
         acc = self._acc()
-        bal = await self._cached("balance", 30.0, self._load_balance, force=force)
+        bal = await self._cached_swr("balance", 45.0, 300.0, self._load_balance, force=force)
         get_llm = self.ctx.get("get_llm_enabled", lambda: False)
         presets = list(self.ctx.get("PRESETS", []))
         return {
@@ -1919,8 +1948,10 @@ class MiniAppServer:
         acc = self._acc()
         q = (query or "").strip().lower()
         if kind == "purchases":
-            r = await asyncio.to_thread(acc.method, "get", "orders/", {}, {}, False, True)
-            items = parse_purchases_html(r.content.decode("utf-8", "replace"))
+            async def _fetch_p():
+                r = await asyncio.to_thread(acc.method, "get", "orders/", {}, {}, False, True)
+                return parse_purchases_html(r.content.decode("utf-8", "replace"))
+            items = await self._cached_swr("purchases:list", 30.0, 300.0, _fetch_p, force=force)
             if state:
                 items = [x for x in items if x["state"] == state]
             if q:
@@ -1932,7 +1963,7 @@ class MiniAppServer:
         key = f"sells:{st_arg}:{start_from}"
         async def _fetch():
             return await asyncio.to_thread(acc.get_sells, start_from or None, True, True, True, None, None, None, st_arg)
-        nxt, orders = await self._cached(key, 12.0, _fetch, force=force)
+        nxt, orders = await self._cached_swr(key, 20.0, 300.0, _fetch, force=force)
         orders_cache = self.ctx.get("orders_acc_cache", {})
         out = []
         for o in (orders or []):
@@ -2078,7 +2109,7 @@ class MiniAppServer:
     async def _api_lots(self, query: str, state: str, node_filter: str, force: bool, scope: str = "br") -> dict:
         only_br = scope != "all"
         cache_key = "all_lots_br" if only_br else "all_lots_full"
-        data = await self._cached(cache_key, 120.0, lambda: self._load_all_lots_safe(only_br=only_br), force=force)
+        data = await self._cached_swr(cache_key, 120.0, 900.0, lambda: self._load_all_lots_safe(only_br=only_br), force=force)
         q = (query or "").strip().lower()
         items = []
         for it in data["lots"]:
@@ -2197,7 +2228,7 @@ class MiniAppServer:
             extra = [nid for nid, c in sorted(trade_counts.items(), key=lambda x: -x[1]) if c >= 2 and nid not in br_nodes][:4]
             scrape_nodes = br_nodes + extra
 
-        sem = asyncio.Semaphore(3)
+        sem = asyncio.Semaphore(6)
 
         async def _scrape_node(nid: int):
             async with sem:
@@ -2455,7 +2486,7 @@ class MiniAppServer:
         async def _load():
             r, _, _ = await self._support_get("https://support.funpay.com/tickets")
             return parse_tickets_list_html(r.content.decode("utf-8", "replace"))
-        tickets = await self._cached("tickets_list", 45.0, _load, force=force)
+        tickets = await self._cached_swr("tickets_list", 60.0, 600.0, _load, force=force)
         return {"tickets": tickets}
 
     async def _api_ticket_detail(self, ticket_id: int) -> dict:
@@ -2613,23 +2644,35 @@ class MiniAppServer:
             acc = self._acc()
             st_fn = self.ctx.get("collect_stats")
             top_fn = self.ctx.get("collect_top")
+            # При обычном открытии не даём медленному сбору статистики/топа повесить весь экран > 4 сек
+            stats_budget = 16.0 if force else 4.0
 
             async def _safe_stats():
                 try:
-                    return await asyncio.to_thread(st_fn) if callable(st_fn) else {}
+                    if not callable(st_fn):
+                        return {}
+                    return await asyncio.wait_for(asyncio.to_thread(st_fn), timeout=stats_budget)
+                except asyncio.TimeoutError:
+                    log.debug("profile collect_stats deferred (budget %.1fs)", stats_budget)
+                    return {}
                 except Exception as e:
                     log.debug("profile collect_stats failed: %s", e)
                     return {}
 
             async def _safe_top():
                 try:
-                    return await asyncio.to_thread(top_fn, 30) if callable(top_fn) else []
+                    if not callable(top_fn):
+                        return []
+                    return await asyncio.wait_for(asyncio.to_thread(top_fn, 30), timeout=stats_budget)
+                except asyncio.TimeoutError:
+                    log.debug("profile collect_top deferred (budget %.1fs)", stats_budget)
+                    return []
                 except Exception as e:
                     log.debug("profile collect_top failed: %s", e)
                     return []
 
             bal, stats, top, r_prof = await asyncio.gather(
-                self._cached("balance", 60.0, self._load_balance, force=force),
+                self._cached_swr("balance", 60.0, 300.0, self._load_balance, force=force),
                 _safe_stats(),
                 _safe_top(),
                 asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
@@ -2647,20 +2690,20 @@ class MiniAppServer:
                 "stats": stats,
                 "top_servers": (top or [])[:15],
             }
-        return await self._cached("profile", 120.0, _load, force=force)
+        return await self._cached_swr("profile", 120.0, 900.0, _load, force=force)
 
     async def _api_finance(self, force: bool) -> dict:
         async def _load():
             acc = self._acc()
             r, bal = await asyncio.gather(
                 asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True),
-                self._cached("balance", 60.0, self._load_balance, force=force),
+                self._cached_swr("balance", 60.0, 300.0, self._load_balance, force=force),
             )
             return {
                 "balance": bal,
                 "transactions": parse_finance_html(r.content.decode("utf-8", "replace")),
             }
-        return await self._cached("finance", 90.0, _load, force=force)
+        return await self._cached_swr("finance", 90.0, 600.0, _load, force=force)
 
     async def _api_bot_status(self) -> dict:
         now = time.time()
