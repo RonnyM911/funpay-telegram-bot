@@ -1059,6 +1059,10 @@ class BlruAutoListManager:
     def _is_eligible_for_autolist_locked(self, rec: dict[str, Any]) -> bool:
         if rec.get("status") != "ready":
             return False
+        if str(rec.get("last_error") or "").strip().lower() == "zero_property":
+            return False
+        if re.search(r"[а-яА-ЯёЁ]", str(rec.get("nickname") or "")):
+            return False
         s = self._data["settings"]
         allowed = s.get("allowed_levels") or []
         try:
@@ -1159,6 +1163,9 @@ class BlruAutoListManager:
                 ext_status = str(ext.get("status") or "").strip()
                 ext_offer = str(ext.get("offer_id") or "").strip()
                 ext_order = str(ext.get("order_id") or "").strip()
+                bad_nick = bool(re.search(r"[а-яА-ЯёЁ]", nick))
+                if bad_nick and not ext_status:
+                    ext_status = "zero_property"
 
                 level = 0
                 try:
@@ -1174,10 +1181,14 @@ class BlruAutoListManager:
                 cur = db_acc.get(fp_key)
                 if cur is None:
                     init_status = "ready"
+                    init_error = ""
                     if ext_status in ("on_sale", "sold", "refunded"):
                         init_status = ext_status
                     elif ext_status == "already_listed":
                         init_status = "paused"
+                    elif ext_status == "zero_property":
+                        init_status = "paused"
+                        init_error = "zero_property"
                     db_acc[fp_key] = {
                         "fp_key": fp_key,
                         "nickname": nick,
@@ -1193,7 +1204,7 @@ class BlruAutoListManager:
                         "offer_id": ext_offer,
                         "order_id": ext_order,
                         "buyer": str(ext.get("buyer") or ""),
-                        "last_error": "",
+                        "last_error": init_error,
                         "listed_at": str(ext.get("listed_at") or ""),
                         "sold_at": str(ext.get("sold_at") or ""),
                         "synced_at": now,
@@ -1217,13 +1228,30 @@ class BlruAutoListManager:
                     if loot != "NONE" and (cur.get("loot") in ("", "NONE", None) or len(loot) > len(str(cur.get("loot") or ""))):
                         cur["loot"] = loot
                         changed = True
-                    # Не откатываем sold/on_sale/refunded/paused, но если локально ready узнали что уже sold/on_sale на ПК — учитываем
+                    # Не откатываем sold/on_sale/refunded/paused, но если локально ready узнали актуальный статус на ПК — учитываем
                     if cur.get("status") == "ready" and ext_status in ("on_sale", "sold", "refunded"):
                         cur["status"] = ext_status
                         if ext_offer and not cur.get("offer_id"):
                             cur["offer_id"] = ext_offer
                         if ext_order and not cur.get("order_id"):
                             cur["order_id"] = ext_order
+                        changed = True
+                    elif cur.get("status") == "ready" and ext_status == "already_listed":
+                        cur["status"] = "paused"
+                        changed = True
+                    elif cur.get("status") == "ready" and ext_status == "zero_property":
+                        cur["status"] = "paused"
+                        cur["last_error"] = "zero_property"
+                        changed = True
+                    elif (
+                        cur.get("status") == "paused"
+                        and str(cur.get("last_error") or "") == "zero_property"
+                        and ext_status in ("", "ready")
+                        and not bad_nick
+                    ):
+                        # Аккаунт дофармился на ПК (получил имущество) — возвращаем в очередь
+                        cur["status"] = "ready"
+                        cur["last_error"] = ""
                         changed = True
                     elif cur.get("status") == "error" and changed and ext_status in ("", "ready"):
                         # В очередь возвращаем только если данные аккаунта реально изменились —

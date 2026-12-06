@@ -613,6 +613,25 @@ class BlruAutoListTests(unittest.TestCase):
         self.assertEqual(reloaded_rec["status"], "ready")
         self.assertEqual(reloaded_rec["last_error"], "")
 
+    def test_zero_property_and_already_listed_leave_ready_queue_until_completed(self):
+        acc_incomplete = {"nickname": "Zero_Guy", "password": "P1", "server": "PLATINUM", "level": 3, "balance": 55000, "property": "NONE", "loot": "x2"}
+        k = ba.make_account_fp_key("Zero_Guy", "PLATINUM")
+        # Даже если раньше он попал в ready без known_statuses, новый синк с zero_property убирает из очереди
+        self.mgr.upsert_accounts_from_pc([acc_incomplete])
+        self.assertEqual(self.mgr.get_state_for_miniapp()["counts"]["eligible_ready"], 1)
+
+        self.mgr.upsert_accounts_from_pc([acc_incomplete], known_statuses={k: {"status": "zero_property"}})
+        st = self.mgr.get_state_for_miniapp()
+        self.assertEqual(st["counts"]["eligible_ready"], 0)
+        self.assertEqual(st["accounts"][0]["status"], "paused")
+
+        # Когда ПК дофармил имущество и прислал без zero_property -> снова в очередь
+        acc_done = {**acc_incomplete, "property": "210000 (ВАЗ 2115)"}
+        self.mgr.upsert_accounts_from_pc([acc_done], known_statuses={})
+        st2 = self.mgr.get_state_for_miniapp()
+        self.assertEqual(st2["counts"]["eligible_ready"], 1)
+        self.assertEqual(st2["accounts"][0]["status"], "ready")
+
 
 if __name__ == "__main__":
     unittest.main()
