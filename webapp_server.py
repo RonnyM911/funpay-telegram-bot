@@ -929,7 +929,7 @@ class MiniAppServer:
             return 200, {"ok": True, "data": await self._api_chats(qs.get("q", ""), qs.get("filter", "all"), force)}
 
         if method == "GET" and path == "/api/chats/analysis":
-            return 200, {"ok": True, "data": await self._api_chats_analysis(force)}
+            return 200, {"ok": True, "data": await self._api_chats_analysis(force, async_mode=qs.get("async") in ("1", "true"))}
 
         m = re.match(r"^/api/chats/(\d+)/note$", path)
         if m and method == "POST":
@@ -1380,10 +1380,10 @@ class MiniAppServer:
             out["kind"] = "answered"
         return out
 
-    async def _api_chats_analysis(self, force: bool = False) -> dict:
+    async def _api_chats_analysis(self, force: bool = False, async_mode: bool = False) -> dict:
         """Чаты, где висит нерешённый спор/проблема: метка продавца, последняя реплика покупателя,
         кто должен ответить, онлайн ли покупатель и сколько у него незакрытых заказов."""
-        async def _compute():
+        async def _compute(job: dict | None = None):
             acc = self._acc()
             if not acc:
                 return {"items": [], "scanned": 0, "generated_at": time.time()}
@@ -1440,12 +1440,18 @@ class MiniAppServer:
                     by_id[cid] = {"id": cid, "name": nm, "avatar": self._chat_avatars.get(cid, ""), "time": "", "unread": False}
 
             cands = [(c, self._note_payload(f"chat:{c['id']}")) for c in by_id.values()]
+            if job is not None:
+                job["total"] = len(cands)
             sem = asyncio.Semaphore(6)
 
             async def _one(c, note):
-                async with sem:
-                    prob = await asyncio.to_thread(self._chat_problem, c["id"], c["name"], note, c)
-                return c, note, prob
+                try:
+                    async with sem:
+                        prob = await asyncio.to_thread(self._chat_problem, c["id"], c["name"], note, c)
+                    return c, note, prob
+                finally:
+                    if job is not None:
+                        job["done"] = int(job.get("done") or 0) + 1
 
             results = await asyncio.gather(*[_one(c, n) for c, n in cands], return_exceptions=True)
             flagged = []
@@ -1490,7 +1496,36 @@ class MiniAppServer:
             items.sort(key=lambda it: (rank.get(it["problem"].get("kind"), 6), it["problem"].get("since_min") if it["problem"].get("since_min") is not None else 10 ** 9))
             return {"items": items, "scanned": len(cands), "generated_at": time.time()}
 
-        return await self._cached("chats_analysis", 90.0, _compute, force=force)
+        if not force and "chats_analysis" in self._cache:
+            ts_c, val_c = self._cache["chats_analysis"]
+            if time.time() - ts_c < 180.0:
+                return val_c
+
+        if async_mode:
+            active_id = getattr(self, "_active_analysis_job", "")
+            if active_id and active_id in self._jobs and self._jobs[active_id].get("status") == "running" and not force:
+                j = self._jobs[active_id]
+                return {"async": True, "job_id": active_id, "done": j.get("done", 0), "total": j.get("total", 0)}
+            job_id = f"an_{int(time.time() * 1000)}"
+            job = {"id": job_id, "status": "running", "done": 0, "total": 0, "result": None}
+            self._jobs[job_id] = job
+            self._active_analysis_job = job_id
+
+            async def _runner():
+                try:
+                    res = await _compute(job=job)
+                    self._cache["chats_analysis"] = (time.time(), res)
+                    job["result"] = res
+                    job["done"] = job["total"]
+                    job["status"] = "done"
+                except Exception as e:
+                    job["status"] = "error"
+                    job["error"] = str(e)
+
+            asyncio.create_task(_runner())
+            return {"async": True, "job_id": job_id, "done": 0, "total": 0}
+
+        return await self._cached("chats_analysis", 180.0, _compute, force=force)
 
     @staticmethod
     def _extract_avatar_url(raw_html: str) -> str:
