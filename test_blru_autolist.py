@@ -646,6 +646,20 @@ class BlruAutoListTests(unittest.TestCase):
         self.assertEqual(st2["counts"]["eligible_ready"], 1)
         self.assertEqual(st2["accounts"][0]["status"], "ready")
 
+        # dead_checker убирает в paused и НЕ разблокируется сам даже при пустом known_statuses
+        self.mgr.upsert_accounts_from_pc(
+            [acc_done],
+            known_statuses={k: {"status": "zero_property", "reason": "dead_checker"}},
+        )
+        st3 = self.mgr.get_state_for_miniapp()
+        self.assertEqual(st3["counts"]["eligible_ready"], 0)
+        self.assertEqual(st3["accounts"][0]["last_error"], "dead_checker")
+
+        self.mgr.upsert_accounts_from_pc([acc_done], known_statuses={})
+        st4 = self.mgr.get_state_for_miniapp()
+        self.assertEqual(st4["counts"]["eligible_ready"], 0)
+        self.assertEqual(st4["accounts"][0]["status"], "paused")
+
     def test_wealth_pricing_total_and_balance_modes(self):
         self.mgr.upsert_accounts_from_pc([
             {"nickname": "Poor_Guy", "password": "P1", "server": "PLATINUM", "level": 3, "balance": 200, "property": "NONE", "loot": "VIP"},

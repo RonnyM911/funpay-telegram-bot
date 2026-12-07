@@ -1189,7 +1189,11 @@ class BlruAutoListManager:
     def _is_eligible_for_autolist_locked(self, rec: dict[str, Any]) -> bool:
         if rec.get("status") != "ready":
             return False
-        if str(rec.get("last_error") or "").strip().lower() == "zero_property":
+        if str(rec.get("last_error") or "").strip().lower() in {
+            "zero_property",
+            "dead_checker",
+            "stale_unverified",
+        }:
             return False
         if re.search(r"[а-яА-ЯёЁ]", str(rec.get("nickname") or "")):
             return False
@@ -1291,11 +1295,13 @@ class BlruAutoListManager:
 
                 ext = known.get(fp_key) if isinstance(known.get(fp_key), dict) else {}
                 ext_status = str(ext.get("status") or "").strip()
+                ext_reason = str(ext.get("reason") or ext_status or "").strip()
                 ext_offer = str(ext.get("offer_id") or "").strip()
                 ext_order = str(ext.get("order_id") or "").strip()
                 bad_nick = bool(re.search(r"[а-яА-ЯёЁ]", nick))
                 if bad_nick and not ext_status:
                     ext_status = "zero_property"
+                    ext_reason = "zero_property"
 
                 level = 0
                 try:
@@ -1316,9 +1322,9 @@ class BlruAutoListManager:
                         init_status = ext_status
                     elif ext_status == "already_listed":
                         init_status = "paused"
-                    elif ext_status == "zero_property":
+                    elif ext_status in ("zero_property", "dead_checker", "stale_unverified"):
                         init_status = "paused"
-                        init_error = "zero_property"
+                        init_error = ext_reason or ext_status
                     db_acc[fp_key] = {
                         "fp_key": fp_key,
                         "nickname": nick,
@@ -1369,17 +1375,24 @@ class BlruAutoListManager:
                     elif cur.get("status") == "ready" and ext_status == "already_listed":
                         cur["status"] = "paused"
                         changed = True
-                    elif cur.get("status") == "ready" and ext_status == "zero_property":
+                    elif cur.get("status") == "ready" and ext_status in ("zero_property", "dead_checker", "stale_unverified"):
                         cur["status"] = "paused"
-                        cur["last_error"] = "zero_property"
+                        cur["last_error"] = ext_reason or ext_status
                         changed = True
                     elif (
                         cur.get("status") == "paused"
-                        and str(cur.get("last_error") or "") == "zero_property"
+                        and (ext_reason == "dead_checker" or ext_status == "dead_checker")
+                        and str(cur.get("last_error") or "") != "dead_checker"
+                    ):
+                        cur["last_error"] = "dead_checker"
+                        changed = True
+                    elif (
+                        cur.get("status") == "paused"
+                        and str(cur.get("last_error") or "") in ("zero_property", "stale_unverified")
                         and ext_status in ("", "ready")
                         and not bad_nick
                     ):
-                        # Аккаунт дофармился на ПК (получил имущество) — возвращаем в очередь
+                        # Аккаунт дофармился на ПК или прошёл свежий чек — возвращаем в очередь
                         cur["status"] = "ready"
                         cur["last_error"] = ""
                         changed = True
