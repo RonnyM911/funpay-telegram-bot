@@ -2106,7 +2106,7 @@
   }
 
   function blruLiveGuard() {
-    return typingGuard() || blruFormSignature() !== state.blruSig;
+    return typingGuard() || Boolean(state.blruWpDirty) || blruFormSignature() !== state.blruSig;
   }
 
   const onBlruTab = () => (state.tab === "blru" || (state.tab === "lots" && state.lotsMode === "blru")) && !state.subView;
@@ -2168,6 +2168,7 @@
     const wpMetric = wp.metric === "balance" ? "balance" : "total";
     const wpLevels = Array.isArray(wp.levels) ? wp.levels.map(Number) : [3];
     const wpTiers = (Array.isArray(wp.tiers) && wp.tiers.length) ? wp.tiers : DEFAULT_WEALTH_TIERS;
+    const wpRawByLvl = (wp.tiers_by_level && typeof wp.tiers_by_level === "object") ? wp.tiers_by_level : {};
     const allLevelsSet = new Set([2, 3, 4, 5, 6]);
     Object.keys(lvlCounts).forEach((k) => { const n = Number(k); if (n > 0) allLevelsSet.add(n); });
     Object.keys(lvlPrices).forEach((k) => { const n = Number(k); if (n > 0) allLevelsSet.add(n); });
@@ -2272,18 +2273,21 @@
               </select>
             </div>
             <div style="margin-bottom:8px">
-              <div class="small muted" style="font-weight:600;margin-bottom:4px">Для каких уровней (пусто = все):</div>
+              <div class="small muted" style="font-weight:600;margin-bottom:4px">Для каких уровней (пусто = все, можно несколько):</div>
               <div style="display:flex;flex-wrap:wrap;gap:6px">
                 ${allLevels.filter((lv) => lv > 0).slice(0, 5).map((lv) => `
                   <button type="button" class="lvl-chip ${wpLevels.includes(lv) ? "active" : ""}" data-wplvl="${lv}">${lv} LVL</button>
                 `).join("")}
               </div>
             </div>
-            <div class="small muted" style="font-weight:600">Пороги «От (тыс. ₽) → Цена (₽)»:</div>
+            <div style="margin-bottom:6px">
+              <div class="small muted" style="font-weight:600;margin-bottom:4px">Пороги «От (тыс. ₽) → Цена (₽)» для уровня:</div>
+              <div id="blru-wp-tabs" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+            </div>
             <div id="blru-wp-rows" class="wp-rows"></div>
             <div class="row-actions" style="margin-top:8px">
               <button type="button" class="chip-btn" id="blru-wp-add">➕ Ступень</button>
-              <button type="button" class="chip-btn" id="blru-wp-preset">↺ Пресет (19 / 21 / 22 / 24 ₽)</button>
+              <button type="button" class="chip-btn" id="blru-wp-preset">↺ Пресет</button>
             </div>
             <div id="blru-wp-preview" class="wp-preview muted"></div>
           </div>
@@ -2402,13 +2406,44 @@
         toast(`⚠️ ${err.message}`);
       }
     };
-    const readWpPayload = () => {
-      const enabled = Boolean($("blru-wp-enabled")?.checked);
-      const metric = $("blru-wp-metric")?.value === "balance" ? "balance" : "total";
-      const levels = Array.from(view.querySelectorAll("[data-wplvl].active"))
-        .map((el) => Number(el.dataset.wplvl))
-        .filter((n) => Number.isFinite(n) && n > 0)
-        .sort((a, b) => a - b);
+    state.blruWpDirty = false;
+    const wpCommonTiers = wpTiers.map((t) => ({ min_k: Number(t.min_k || 0), price: Number(t.price || 19) }));
+    const wpByLvl = {};
+    Object.entries(wpRawByLvl).forEach(([k, arr]) => {
+      if (Array.isArray(arr) && arr.length) {
+        wpByLvl[String(k)] = arr.map((t) => ({ min_k: Number(t.min_k || 0), price: Number(t.price || 19) }));
+      }
+    });
+    if (!wpByLvl["3"] && wpLevels.includes(3)) {
+      wpByLvl["3"] = wpCommonTiers.map((t) => ({ ...t }));
+    }
+    let wpEditTab = wpLevels.length ? String(wpLevels[0]) : "all";
+
+    const getLevelBasePrice = (lv) => {
+      const inp = view.querySelector(`[data-lp="${lv}"]`);
+      const v = inp ? Number(inp.value || 0) : Number(lvlPrices[String(lv)] || 0);
+      if (v > 0) return v;
+      const bp = Number($("blru-base-price")?.value || st.base_price || 21);
+      return bp > 0 ? bp : 21;
+    };
+
+    const defaultTiersForLevel = (lvKey) => {
+      if (lvKey === "all" || Number(lvKey) === 3) {
+        return DEFAULT_WEALTH_TIERS.map((t) => ({ ...t }));
+      }
+      const baseP = getLevelBasePrice(Number(lvKey));
+      return DEFAULT_WEALTH_TIERS.map((t) => ({
+        min_k: t.min_k,
+        price: Math.max(1, baseP + (t.price - 19)),
+      }));
+    };
+
+    const getActiveWpLevels = () => Array.from(view.querySelectorAll("[data-wplvl].active"))
+      .map((el) => Number(el.dataset.wplvl))
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b);
+
+    const readDomRowsTiers = () => {
       const tiers = [];
       view.querySelectorAll("#blru-wp-rows .wp-row").forEach((row) => {
         const minEl = row.querySelector("[data-wp-min]");
@@ -2418,14 +2453,65 @@
         if (price >= 1 && price <= 99999) tiers.push({ min_k: minK, price });
       });
       tiers.sort((a, b) => a.min_k - b.min_k);
-      return { enabled, metric, levels, tiers: tiers.length ? tiers : DEFAULT_WEALTH_TIERS.map((t) => ({ ...t })) };
+      return tiers;
+    };
+
+    const syncCurrentTabTiers = () => {
+      const rows = readDomRowsTiers();
+      if (!rows.length) return;
+      if (wpEditTab === "all") {
+        wpCommonTiers.splice(0, wpCommonTiers.length, ...rows);
+      } else {
+        wpByLvl[wpEditTab] = rows;
+      }
+    };
+
+    const getTiersForTab = (tabKey) => {
+      if (tabKey === "all") return wpCommonTiers;
+      if (!wpByLvl[tabKey] || !wpByLvl[tabKey].length) {
+        wpByLvl[tabKey] = defaultTiersForLevel(tabKey);
+      }
+      return wpByLvl[tabKey];
+    };
+
+    const readWpPayload = () => {
+      syncCurrentTabTiers();
+      const enabled = Boolean($("blru-wp-enabled")?.checked);
+      const metric = $("blru-wp-metric")?.value === "balance" ? "balance" : "total";
+      const levels = getActiveWpLevels();
+      const tiersByLevelOut = {};
+      const keysToSave = new Set(Object.keys(wpByLvl));
+      levels.forEach((lv) => keysToSave.add(String(lv)));
+      keysToSave.forEach((k) => {
+        const list = wpByLvl[k];
+        if (Array.isArray(list) && list.length) {
+          tiersByLevelOut[k] = [...list].sort((a, b) => a.min_k - b.min_k);
+        }
+      });
+      const fallbackTiers = (tiersByLevelOut["3"] && tiersByLevelOut["3"].length)
+        ? tiersByLevelOut["3"]
+        : (wpCommonTiers.length ? wpCommonTiers : DEFAULT_WEALTH_TIERS);
+      return {
+        enabled,
+        metric,
+        levels,
+        tiers: fallbackTiers.map((t) => ({ ...t })),
+        tiers_by_level: tiersByLevelOut,
+      };
+    };
+
+    const updateWpPresetLabel = () => {
+      const btn = $("blru-wp-preset");
+      if (!btn) return;
+      const sample = defaultTiersForLevel(wpEditTab);
+      const lbl = wpEditTab === "all" ? "общий" : `${wpEditTab} LVL`;
+      btn.textContent = `↺ Пресет ${lbl} (${sample.map((t) => t.price).join(" / ")} ₽)`;
     };
 
     const updateWpPreview = () => {
       const box = $("blru-wp-preview");
       if (!box) return;
       const cfg = readWpPayload();
-      const sorted = [...cfg.tiers].sort((a, b) => a.min_k - b.min_k);
       const pool = (data.accounts || []).filter((a) => {
         if (!["ready", "on_sale"].includes(a.status)) return false;
         if (cfg.levels.length && !cfg.levels.includes(Number(a.level || 0))) return false;
@@ -2435,24 +2521,29 @@
         box.textContent = "В очереди и на продаже пока нет подходящих аккаунтов для превью.";
         return;
       }
-      const countsByPrice = new Map();
-      let fellThrough = 0;
+      const grouped = new Map();
       for (const a of pool) {
+        const lv = Number(a.level || 0);
+        const tiers = (cfg.tiers_by_level && cfg.tiers_by_level[String(lv)]) || cfg.tiers;
+        const sorted = [...tiers].sort((x, y) => x.min_k - y.min_k);
         const cashK = Math.max(0, Math.floor(Number(a.balance || 0) / 1000));
         const valK = cfg.metric === "balance" ? cashK : Math.max(0, Number(a.total_wealth_k ?? (cashK + Math.floor(Number(a.property_num || 0) / 1000))));
         let matched = null;
         for (let i = sorted.length - 1; i >= 0; i--) {
           if (valK >= sorted[i].min_k) { matched = sorted[i].price; break; }
         }
-        if (matched != null) countsByPrice.set(matched, (countsByPrice.get(matched) || 0) + 1);
-        else fellThrough++;
+        if (!grouped.has(lv)) grouped.set(lv, { n: 0, prices: new Map(), fell: 0 });
+        const g = grouped.get(lv);
+        g.n++;
+        if (matched != null) g.prices.set(matched, (g.prices.get(matched) || 0) + 1);
+        else g.fell++;
       }
-      const parts = Array.from(countsByPrice.entries())
-        .sort((a, b) => a[0] - b[0])
-        .map(([p, n]) => `<b>${p} ₽</b> (${n})`);
-      if (fellThrough > 0) parts.push(`обычная (${fellThrough})`);
-      const scopeTxt = cfg.levels.length ? cfg.levels.map(blruLvlLabel).join(", ") : "все LVL";
-      box.innerHTML = `Сейчас в работе (${esc(scopeTxt)}, <b>${pool.length}</b> шт): ${parts.join(" · ")}`;
+      const lines = Array.from(grouped.entries()).sort((a, b) => a[0] - b[0]).map(([lv, g]) => {
+        const parts = Array.from(g.prices.entries()).sort((a, b) => a[0] - b[0]).map(([p, n]) => `<b>${p} ₽</b> (${n})`);
+        if (g.fell > 0) parts.push(`обычная (${g.fell})`);
+        return `<div><b>${esc(blruLvlLabel(lv))}</b> (${g.n} шт): ${parts.join(" · ")}</div>`;
+      });
+      box.innerHTML = lines.join("");
     };
 
     const drawWpRows = (tiersList) => {
@@ -2468,10 +2559,13 @@
           <button type="button" class="wp-del" title="Удалить ступень">✕</button>
         </div>
       `).join("");
-      box.querySelectorAll("input").forEach((inp) => { inp.oninput = updateWpPreview; });
+      box.querySelectorAll("input").forEach((inp) => {
+        inp.oninput = () => { state.blruWpDirty = true; updateWpPreview(); };
+      });
       box.querySelectorAll(".wp-del").forEach((btn) => {
         btn.onclick = () => {
           if (box.querySelectorAll(".wp-row").length <= 1) return toast("Нужна хотя бы 1 ступень");
+          state.blruWpDirty = true;
           btn.closest(".wp-row")?.remove();
           updateWpPreview();
         };
@@ -2479,33 +2573,87 @@
       updateWpPreview();
     };
 
-    drawWpRows(wpTiers);
+    const drawWpTabs = () => {
+      const tabsBox = $("blru-wp-tabs");
+      if (!tabsBox) return;
+      const activeLvls = getActiveWpLevels();
+      const tabKeys = activeLvls.length ? activeLvls.map(String) : ["all", ...allLevels.filter((lv) => lv > 0).slice(0, 4).map(String)];
+      if (!tabKeys.includes(wpEditTab)) wpEditTab = tabKeys[0];
+      tabsBox.innerHTML = tabKeys.map((k) => {
+        const label = k === "all" ? "Все (общие)" : `${k} LVL`;
+        const rows = getTiersForTab(k);
+        const minP = rows.length ? Math.min(...rows.map((r) => r.price)) : "";
+        const hint = minP ? ` · от ${minP}₽` : "";
+        return `<button type="button" class="lvl-chip ${wpEditTab === k ? "active" : ""}" data-wptab="${k}">${label}${hint}</button>`;
+      }).join("");
+      tabsBox.querySelectorAll("[data-wptab]").forEach((tb) => {
+        tb.onclick = () => {
+          syncCurrentTabTiers();
+          wpEditTab = tb.dataset.wptab;
+          drawWpTabs();
+          drawWpRows(getTiersForTab(wpEditTab));
+          updateWpPresetLabel();
+        };
+      });
+      updateWpPresetLabel();
+    };
+
+    drawWpTabs();
+    drawWpRows(getTiersForTab(wpEditTab));
     if ($("blru-wp-enabled")) {
       $("blru-wp-enabled").onchange = (e) => {
+        state.blruWpDirty = true;
         const on = e.target.checked;
         $("blru-wp-box")?.classList.toggle("active", on);
         $("blru-wp-body")?.classList.toggle("hidden", !on);
         updateWpPreview();
       };
     }
-    if ($("blru-wp-metric")) $("blru-wp-metric").onchange = updateWpPreview;
+    if ($("blru-wp-metric")) {
+      $("blru-wp-metric").onchange = () => { state.blruWpDirty = true; updateWpPreview(); };
+    }
     view.querySelectorAll("[data-wplvl]").forEach((b) => {
-      b.onclick = () => { b.classList.toggle("active"); updateWpPreview(); };
+      b.onclick = () => {
+        syncCurrentTabTiers();
+        state.blruWpDirty = true;
+        const lvKey = String(b.dataset.wplvl);
+        const turningOn = !b.classList.contains("active");
+        b.classList.toggle("active");
+        if (turningOn) {
+          if (!wpByLvl[lvKey] || !wpByLvl[lvKey].length) {
+            wpByLvl[lvKey] = defaultTiersForLevel(lvKey);
+          }
+          wpEditTab = lvKey;
+        }
+        drawWpTabs();
+        drawWpRows(getTiersForTab(wpEditTab));
+        updateWpPreview();
+      };
     });
     if ($("blru-wp-add")) {
       $("blru-wp-add").onclick = () => {
-        const cur = readWpPayload().tiers;
-        const last = cur[cur.length - 1] || { min_k: 0, price: 21 };
+        state.blruWpDirty = true;
+        syncCurrentTabTiers();
+        const cur = [...getTiersForTab(wpEditTab)];
+        const last = cur[cur.length - 1] || { min_k: 0, price: getLevelBasePrice(Number(wpEditTab) || 3) };
         cur.push({ min_k: last.min_k + 150, price: last.price + 2 });
+        if (wpEditTab === "all") wpCommonTiers.splice(0, wpCommonTiers.length, ...cur);
+        else wpByLvl[wpEditTab] = cur;
+        drawWpTabs();
         drawWpRows(cur);
       };
     }
     if ($("blru-wp-preset")) {
       $("blru-wp-preset").onclick = () => {
+        state.blruWpDirty = true;
         if ($("blru-wp-metric")) $("blru-wp-metric").value = "total";
-        view.querySelectorAll("[data-wplvl]").forEach((b) => b.classList.toggle("active", Number(b.dataset.wplvl) === 3));
-        drawWpRows(DEFAULT_WEALTH_TIERS);
-        toast("↺ Подставлен пресет для 3 LVL (19 / 21 / 22 / 24 ₽)");
+        const nextRows = defaultTiersForLevel(wpEditTab);
+        if (wpEditTab === "all") wpCommonTiers.splice(0, wpCommonTiers.length, ...nextRows);
+        else wpByLvl[wpEditTab] = nextRows;
+        drawWpTabs();
+        drawWpRows(nextRows);
+        const lbl = wpEditTab === "all" ? "общий" : `${wpEditTab} LVL`;
+        toast(`↺ Подставлен пресет ${lbl} (${nextRows.map((t) => t.price).join(" / ")} ₽)`);
       };
     }
 
@@ -2531,6 +2679,7 @@
       $("blru-save-cfg").disabled = true;
       try {
         await api("/api/blru/settings", { method: "POST", body: patch });
+        state.blruWpDirty = false;
         haptic("ok");
         toast(`💾 Сохранено! База ${bp} ₽, слотов ${ms}`);
         renderBlruQueueView(true);

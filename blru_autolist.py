@@ -813,6 +813,7 @@ class BlruAutoListManager:
                     "metric": "total",
                     "levels": [3],
                     "tiers": [dict(t) for t in DEFAULT_WEALTH_TIERS],
+                    "tiers_by_level": {},
                 },
                 "queue_order": "fifo",
                 "min_balance_k": 0,
@@ -964,27 +965,9 @@ class BlruAutoListManager:
                 continue
         return dict(sorted(out.items(), key=lambda x: int(x[0])))
 
-    @classmethod
-    def _normalize_wealth_pricing(cls, raw: Any) -> dict[str, Any]:
-        """Нормализует правила ценообразования от капитала (баланс / баланс+имущество)."""
-        if not isinstance(raw, dict):
-            return {
-                "enabled": False,
-                "metric": "total",
-                "levels": [3],
-                "tiers": [dict(t) for t in DEFAULT_WEALTH_TIERS],
-            }
-        enabled = bool(raw.get("enabled", False))
-        metric = str(raw.get("metric") or "total").strip().lower()
-        if metric not in ("total", "balance"):
-            metric = "total"
-        if "levels" in raw:
-            levels = cls._normalize_allowed_levels(raw.get("levels"))
-        else:
-            levels = [3]
-
+    @staticmethod
+    def _normalize_wp_tiers(raw_tiers: Any) -> list[dict[str, int]]:
         tiers_map: dict[int, int] = {}
-        raw_tiers = raw.get("tiers")
         if isinstance(raw_tiers, list):
             for item in raw_tiers:
                 if not isinstance(item, dict):
@@ -997,14 +980,55 @@ class BlruAutoListManager:
                 if min_k < 0 or min_k > 999999 or pr < 1 or pr > 99999:
                     continue
                 tiers_map[min_k] = pr
-        tiers = [{"min_k": k, "price": v} for k, v in sorted(tiers_map.items(), key=lambda x: x[0])]
+        return [{"min_k": k, "price": v} for k, v in sorted(tiers_map.items(), key=lambda x: x[0])]
+
+    @classmethod
+    def _normalize_wealth_pricing(cls, raw: Any) -> dict[str, Any]:
+        """Нормализует правила ценообразования от капитала (баланс / баланс+имущество), включая отдельные пороги по уровням."""
+        if not isinstance(raw, dict):
+            return {
+                "enabled": False,
+                "metric": "total",
+                "levels": [3],
+                "tiers": [dict(t) for t in DEFAULT_WEALTH_TIERS],
+                "tiers_by_level": {},
+            }
+        enabled = bool(raw.get("enabled", False))
+        metric = str(raw.get("metric") or "total").strip().lower()
+        if metric not in ("total", "balance"):
+            metric = "total"
+        if "levels" in raw:
+            levels = cls._normalize_allowed_levels(raw.get("levels"))
+        else:
+            levels = [3]
+
+        tiers = cls._normalize_wp_tiers(raw.get("tiers"))
         if not tiers:
             tiers = [dict(t) for t in DEFAULT_WEALTH_TIERS]
+
+        tiers_by_level: dict[str, list[dict[str, int]]] = {}
+        raw_by_lvl = raw.get("tiers_by_level")
+        if isinstance(raw_by_lvl, dict):
+            lvl_pairs: list[tuple[int, list[dict[str, int]]]] = []
+            for k, v in raw_by_lvl.items():
+                try:
+                    lv = int(str(k).strip())
+                except (TypeError, ValueError):
+                    continue
+                if lv <= 0 or lv > 99:
+                    continue
+                norm = cls._normalize_wp_tiers(v)
+                if norm:
+                    lvl_pairs.append((lv, norm))
+            for lv, norm in sorted(lvl_pairs, key=lambda x: x[0]):
+                tiers_by_level[str(lv)] = norm
+
         return {
             "enabled": enabled,
             "metric": metric,
             "levels": levels,
             "tiers": tiers,
+            "tiers_by_level": tiers_by_level,
         }
 
     def get_settings(self) -> dict[str, Any]:
@@ -1013,11 +1037,13 @@ class BlruAutoListManager:
             s["allowed_levels"] = list(s.get("allowed_levels") or [])
             s["level_prices"] = dict(s.get("level_prices") or {})
             wp = s.get("wealth_pricing") or {}
+            by_lvl = wp.get("tiers_by_level") or {}
             s["wealth_pricing"] = {
                 "enabled": bool(wp.get("enabled", False)),
                 "metric": str(wp.get("metric") or "total"),
                 "levels": list(wp.get("levels") or []),
                 "tiers": [dict(t) for t in (wp.get("tiers") or DEFAULT_WEALTH_TIERS)],
+                "tiers_by_level": {str(k): [dict(t) for t in v] for k, v in by_lvl.items() if isinstance(v, list)},
             }
             return s
 
@@ -1061,8 +1087,16 @@ class BlruAutoListManager:
                 if wp["enabled"]:
                     metric_txt = "баланс" if wp["metric"] == "balance" else "капитал"
                     lvls_txt = ", ".join(f"{x} LVL" for x in wp["levels"]) if wp["levels"] else "все LVL"
-                    tiers_txt = ", ".join(f"{t['min_k']}К+={t['price']}₽" for t in wp["tiers"])
-                    self._push_event_locked(f"Умная цена ({metric_txt}, {lvls_txt}): {tiers_txt}")
+                    by_lvl = wp.get("tiers_by_level") or {}
+                    if by_lvl and wp["levels"]:
+                        parts = []
+                        for lv in wp["levels"]:
+                            lt = by_lvl.get(str(lv)) or wp["tiers"]
+                            parts.append(f"{lv} LVL: " + ", ".join(f"{t['min_k']}К+={t['price']}₽" for t in lt))
+                        self._push_event_locked(f"Умная цена ({metric_txt}, {lvls_txt}): " + " | ".join(parts))
+                    else:
+                        tiers_txt = ", ".join(f"{t['min_k']}К+={t['price']}₽" for t in wp["tiers"])
+                        self._push_event_locked(f"Умная цена ({metric_txt}, {lvls_txt}): {tiers_txt}")
                 else:
                     self._push_event_locked("Умная цена от капитала выключена")
             if "queue_order" in patch and patch["queue_order"] is not None:
@@ -1131,15 +1165,18 @@ class BlruAutoListManager:
         except (TypeError, ValueError):
             lvl_num = 0
         wp = self._data["settings"].get("wealth_pricing") or {}
-        if wp.get("enabled") and wp.get("tiers"):
+        if wp.get("enabled"):
             wp_levels = wp.get("levels") or []
             if not wp_levels or lvl_num in wp_levels:
-                w_k = self._account_wealth_k(rec, str(wp.get("metric") or "total"))
-                for tier in reversed(wp["tiers"]):
-                    if w_k >= int(tier.get("min_k") or 0):
-                        pr = int(tier.get("price") or 0)
-                        if pr > 0:
-                            return pr, "wealth"
+                by_lvl = wp.get("tiers_by_level") or {}
+                tiers = by_lvl.get(str(lvl_num)) or wp.get("tiers") or []
+                if tiers:
+                    w_k = self._account_wealth_k(rec, str(wp.get("metric") or "total"))
+                    for tier in reversed(tiers):
+                        if w_k >= int(tier.get("min_k") or 0):
+                            pr = int(tier.get("price") or 0)
+                            if pr > 0:
+                                return pr, "wealth"
         lp = self._data["settings"].get("level_prices") or {}
         lvl_key = str(lvl_num)
         if lvl_key in lp and int(lp[lvl_key]) > 0:

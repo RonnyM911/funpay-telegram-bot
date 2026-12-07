@@ -709,6 +709,37 @@ class BlruAutoListTests(unittest.TestCase):
         self.assertEqual((by_n_fb["Poor_Guy"]["effective_price"], by_n_fb["Poor_Guy"]["price_source"]), (21, "level"))
         self.assertEqual((by_n_fb["Rich_Guy"]["effective_price"], by_n_fb["Rich_Guy"]["price_source"]), (25, "wealth"))
 
+    def test_wealth_pricing_separate_tiers_by_level(self):
+        self.mgr.upsert_accounts_from_pc([
+            {"nickname": "L3_Poor", "password": "P1", "server": "PLATINUM", "level": 3, "balance": 200, "property": "NONE", "loot": "VIP"},
+            {"nickname": "L3_Rich", "password": "P2", "server": "PLATINUM", "level": 3, "balance": 600000, "property": "NONE", "loot": "VIP"},
+            {"nickname": "L4_Poor", "password": "P3", "server": "YELLOW", "level": 4, "balance": 20000, "property": "NONE", "loot": "VIP"},
+            {"nickname": "L4_Rich", "password": "P4", "server": "YELLOW", "level": 4, "balance": 600000, "property": "150000", "loot": "VIP"},
+            {"nickname": "L5_Base", "password": "P5", "server": "RED", "level": 5, "balance": 900000, "property": "NONE", "loot": "VIP"},
+        ])
+        self.mgr.update_settings({
+            "base_price": 21,
+            "level_prices": {"3": 21, "4": 32, "5": 60},
+            "wealth_pricing": {
+                "enabled": True,
+                "metric": "total",
+                "levels": [3, 4],
+                "tiers": [{"min_k": 0, "price": 19}],
+                "tiers_by_level": {
+                    "3": [{"min_k": 0, "price": 19}, {"min_k": 550, "price": 24}],
+                    "4": [{"min_k": 0, "price": 32}, {"min_k": 550, "price": 37}],
+                },
+            },
+        })
+        st = self.mgr.get_state_for_miniapp()
+        by_n = {a["nickname"]: a for a in st["accounts"]}
+        self.assertEqual((by_n["L3_Poor"]["effective_price"], by_n["L3_Poor"]["price_source"]), (19, "wealth"))
+        self.assertEqual((by_n["L3_Rich"]["effective_price"], by_n["L3_Rich"]["price_source"]), (24, "wealth"))
+        self.assertEqual((by_n["L4_Poor"]["effective_price"], by_n["L4_Poor"]["price_source"]), (32, "wealth"))
+        self.assertEqual((by_n["L4_Rich"]["effective_price"], by_n["L4_Rich"]["price_source"]), (37, "wealth"))
+        # 5 LVL не включён в levels -> использует level_prices["5"] = 60
+        self.assertEqual((by_n["L5_Base"]["effective_price"], by_n["L5_Base"]["price_source"]), (60, "level"))
+
 
 if __name__ == "__main__":
     unittest.main()
