@@ -514,6 +514,7 @@ body[data-wallpaper="grid"] .msg-list {
   animation: attach-rot .8s linear infinite;
 }
 @keyframes attach-rot { to { transform: rotate(360deg); } }
+.icon-btn.spinning svg { animation: attach-rot .75s linear infinite; }
 .attach-ok { color: var(--success); }
 .attach-err { color: var(--warn); font-size: 24px; }
 .attach-x {

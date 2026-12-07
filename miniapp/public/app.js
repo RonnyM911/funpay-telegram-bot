@@ -88,7 +88,7 @@
     order: 12000,
     lots: 60000,
     tickets: 45000,
-    stats: 60000,
+    stats: 15000,
     bot: 12000,
   };
 
@@ -3596,9 +3596,20 @@
     });
   }
 
+  function preserveBalance(nextBal, prevBal) {
+    if (!nextBal || typeof nextBal !== "object") return prevBal || { rub: 0, usd: 0, eur: 0 };
+    const nextRub = Number(nextBal.rub || 0);
+    const prevRub = Number(prevBal?.rub || 0);
+    if ((nextBal.ok === false || (nextBal.stale && nextRub <= 0)) && prevRub > 0) {
+      return { ...prevBal, stale: true };
+    }
+    return nextBal;
+  }
+
   // ==================== TAB 5: PROFILE / FINANCE / REVIEWS / BOT / SETTINGS ====================
   async function renderMoreTab(force = false) {
-    setHeader("Профиль и бот", state.bootstrap ? state.bootstrap.username : "", `<button class="icon-btn" id="m-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="m-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
+    const subTxt = state.bootstrap?.username ? `${state.bootstrap.username} • автообновление 15 с` : "";
+    setHeader("Профиль и бот", subTxt, `<button class="icon-btn" id="m-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="m-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("m-settings").onclick = () => { state.moreSub = "settings"; renderMoreTab(false); };
     $("m-ref").onclick = () => renderMoreTab(true);
 
@@ -3618,19 +3629,25 @@
       b.onclick = () => { haptic("light"); stopPolling(); state.subView = null; state.activeChatId = null; view.scrollTop = 0; state.moreSub = b.dataset.ms; renderMoreTab(false); };
     });
 
-    if (state.moreSub === "overview") await drawProfileOverview(force);
-    else if (state.moreSub === "finance") await drawFinance(force);
-    else if (state.moreSub === "reviews") await drawReviews(force);
-    else if (state.moreSub === "settings") drawSettings();
-    else await drawBotControl();
-
-    // Профиль, финансы и управление ботом обновляются сами, пока экран открыт
+    // Запускаем автообновление сразу, не дожидаясь ответа сети
     const sub = state.moreSub;
     const here = () => onTab("more")() && state.moreSub === sub;
     if (sub === "overview") startLiveRefresh(() => drawProfileOverview(false, true), LIVE.stats, typingGuard, here);
     else if (sub === "finance") startLiveRefresh(() => drawFinance(false, true), LIVE.stats, typingGuard, here);
     else if (sub === "reviews") startLiveRefresh(() => drawReviews(false, true), LIVE.stats, typingGuard, here);
     else if (sub === "bot") startLiveRefresh(() => drawBotControl(true), LIVE.bot, botControlGuard, here);
+
+    const refBtn = $("m-ref");
+    if (force && refBtn) refBtn.classList.add("spinning");
+    try {
+      if (sub === "overview") await drawProfileOverview(force);
+      else if (sub === "finance") await drawFinance(force);
+      else if (sub === "reviews") await drawReviews(force);
+      else if (sub === "settings") drawSettings();
+      else await drawBotControl();
+    } finally {
+      if ($("m-ref")) $("m-ref").classList.remove("spinning");
+    }
   }
 
   // Пока идёт тест ответа ИИ (ввели фразу или читают результат) — панель не перерисовываем
@@ -3645,30 +3662,44 @@
     if (!box || !p) return;
     const st = p.stats || {};
     const hasStats = Object.keys(st).length > 0;
-    const day = st.today || st.day || {}; const wk = st.week || {}; const mo = st.month || {};
+    const day = st.today || st.day || {};
+    const calWk = st.cal_week || {};
+    const wk = st.week || {};
+    const mo = st.month || {};
+    const mo30 = st.month30 || mo;
     const daySum = day.revenue ?? day.sum ?? 0;
+    const calWkSum = calWk.revenue ?? calWk.sum ?? 0;
     const wkSum = wk.revenue ?? wk.sum ?? 0;
     const moSum = mo.revenue ?? mo.sum ?? 0;
+    const mo30Sum = mo30.revenue ?? mo30.sum ?? 0;
     const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
+    const updTs = p.updated_at ? new Date(Number(p.updated_at) * 1000) : new Date();
+    const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}`;
+    const balStale = p.balance && p.balance.stale ? ` <span class="small muted">(кэш)</span>` : "";
     redrawStable(box, JSON.stringify(p), `
       <div class="card">
-        <div style="display:flex;align-items:center;gap:12px">
-          ${renderAvatar(p.username || "FP", p.avatar || "", 52)}
-          <div>
-            <div class="card-title" style="font-size:17px">${esc(p.username)}</div>
-            <div class="small muted">⭐ ${esc(p.rating || "—")} • ${esc(p.reviews_count || "")}</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div style="display:flex;align-items:center;gap:12px">
+            ${renderAvatar(p.username || "FP", p.avatar || "", 52)}
+            <div>
+              <div class="card-title" style="font-size:17px">${esc(p.username)}</div>
+              <div class="small muted">⭐ ${esc(p.rating || "—")} • ${esc(p.reviews_count || "")}</div>
+            </div>
           </div>
+          <span class="small muted" style="white-space:nowrap">🟢 ${updStr}</span>
         </div>
         <div class="cred-box" style="margin-top:10px">
-          <div class="cred-line"><span>Баланс ₽</span><b style="font-size:17px">${(p.balance?.rub || 0).toFixed(2)} ₽</b></div>
+          <div class="cred-line"><span>Баланс ₽${balStale}</span><b style="font-size:17px">${(p.balance?.rub || 0).toFixed(2)} ₽</b></div>
           ${p.balance?.usd ? `<div class="cred-line"><span>USD</span><b>${p.balance.usd.toFixed(2)} $</b></div>` : ""}
           ${p.balance?.eur ? `<div class="cred-line"><span>EUR</span><b>${p.balance.eur.toFixed(2)} €</b></div>` : ""}
         </div>
       </div>
       <div class="stat-grid">
         <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${hasStats ? Math.round(daySum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (day.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">Эта неделя (с пн)</div><div class="stat-val">${hasStats ? Math.round(calWkSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (calWk.sold || 0) + " продаж" : "обновляю…"}</div></div>
         <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${hasStats ? Math.round(wkSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (wk.sold || 0) + " продаж" : "обновляю…"}</div></div>
-        <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${hasStats ? Math.round(moSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">Этот месяц (с 1-го)</div><div class="stat-val">${hasStats ? Math.round(moSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">За 30 дней</div><div class="stat-val">${hasStats ? Math.round(mo30Sum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo30.sold || 0) + " продаж" : "обновляю…"}</div></div>
         <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${hasStats ? pendCnt : "…"}</div><div class="small muted">${hasStats ? "в ожидании" : "обновляю…"}</div></div>
       </div>
       <div class="card">
@@ -3683,18 +3714,21 @@
   async function drawProfileOverview(force, silent = false) {
     const box = $("more-body");
     if (!box) return;
-    const cached = !force ? (state.profile || getCached("profile")) : (state.profile || getCached("profile"));
+    const cached = state.profile || getCached("profile");
     const prevStatsOk = cached && cached.stats && Object.keys(cached.stats).length > 0;
-    if (!force && cached && !silent) {
+    if (cached && !silent) {
       state.profile = cached;
       renderProfileBox(box, cached);
     }
     try {
-      const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 30000 : 60000 });
+      const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 45000 });
       const newStatsOk = p && p.stats && Object.keys(p.stats).length > 0;
       if (!newStatsOk && prevStatsOk) {
         p.stats = cached.stats;
         if (!(p.top_servers || []).length && (cached.top_servers || []).length) p.top_servers = cached.top_servers;
+      }
+      if (cached && cached.balance) {
+        p.balance = preserveBalance(p.balance, cached.balance);
       }
       state.profile = p;
       if (newStatsOk || !prevStatsOk) setCached("profile", p);
@@ -3729,13 +3763,16 @@
   async function drawFinance(force, silent = false) {
     const box = $("more-body");
     if (!box) return;
-    const cached = !force ? (state.finance || getCached("finance")) : null;
+    const cached = state.finance || getCached("finance");
     if (cached && !silent) {
       state.finance = cached;
       renderFinanceBox(box, cached);
     }
     try {
-      const f = await api(`/api/finance?refresh=${force ? 1 : 0}`, { timeout: silent ? 30000 : 60000 });
+      const f = await api(`/api/finance?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 45000 });
+      if (cached && cached.balance) {
+        f.balance = preserveBalance(f.balance, cached.balance);
+      }
       state.finance = f;
       setCached("finance", f);
       if (state.tab === "more" && state.moreSub === "finance" && !state.subView) {
@@ -3764,13 +3801,16 @@
   async function drawReviews(force, silent = false) {
     const box = $("more-body");
     if (!box) return;
-    const cached = !force ? (state.profile || getCached("profile")) : null;
+    const cached = state.profile || getCached("profile");
     if (cached && !silent) {
       state.profile = cached;
       renderReviewsBox(box, cached);
     }
     try {
-      const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 30000 : 60000 });
+      const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 45000 });
+      if (cached && cached.balance) {
+        p.balance = preserveBalance(p.balance, cached.balance);
+      }
       state.profile = p;
       setCached("profile", p);
       if (state.tab === "more" && state.moreSub === "reviews" && !state.subView) {

@@ -1401,6 +1401,75 @@ class TestMiniAppFixes(unittest.TestCase):
             bot._ai_repeat_count.clear()
             bot._ai_repeat_count.update(orig_rep)
 
+    def test_balance_resilience_and_week_vs_month_stats(self):
+        import asyncio
+        import time
+        from types import SimpleNamespace
+
+        # 1) _parse_balance_from_html парсит как select[name=method], так и navbar .badge-balance
+        b1 = bot._parse_balance_from_html(
+            '<div class="user-link-name">Salomen3000</div>'
+            '<select name="method" data-balance-total-rub="6722.51" data-balance-rub="6100.00" '
+            'data-balance-total-usd="0" data-balance-usd="0" data-balance-total-eur="0" data-balance-eur="0"></select>'
+        )
+        self.assertIsNotNone(b1)
+        self.assertAlmostEqual(b1.total_rub, 6722.51)
+
+        b2 = bot._parse_balance_from_html(
+            '<div class="user-link-name">Salomen3000</div>'
+            '<span class="badge badge-balance">6 722.50 ₽</span>'
+        )
+        self.assertIsNotNone(b2)
+        self.assertAlmostEqual(b2.total_rub, 6722.50)
+
+        # 2) _load_balance никогда не затирает валидный баланс нулём при временном сбое FunPay
+        async def _check_bal_cache():
+            calls = [0]
+            def _bal_fn():
+                calls[0] += 1
+                if calls[0] == 1:
+                    return SimpleNamespace(total_rub=6722.51, total_usd=0.0, total_eur=0.0, available_rub=6722.51)
+                return None
+            acc_mock = SimpleNamespace(
+                id=1,
+                method=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("network error")),
+                get_balance=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("404")),
+            )
+            srv = ws.MiniAppServer({"acc": acc_mock, "get_acc": lambda: acc_mock, "_get_balance_safe": _bal_fn})
+            r1 = await srv._load_balance_cached(force=True)
+            self.assertAlmostEqual(r1["rub"], 6722.51)
+            self.assertFalse(r1["stale"])
+            r2 = await srv._load_balance_cached(force=True)
+            self.assertAlmostEqual(r2["rub"], 6722.51)
+            self.assertTrue(r2["stale"])
+            self.assertNotIn("balance", srv._cache)  # stale-ответ не залипает в кэше
+        asyncio.run(_check_bal_cache())
+
+        # 3) _finish_stats разделяет cal_week (с понедельника), week (скользящие 7 дн.), month (с 1-го) и month30
+        now_t = time.time()
+        orig_ts = bot._order_paid_ts
+        try:
+            bot._order_paid_ts = lambda o: getattr(o, "_ts", None)
+            orders = [
+                SimpleNamespace(id="1", status=bot.types.OrderStatuses.CLOSED, price=100.0, _ts=now_t - 600, buyer_username="A", description="D1"),
+                SimpleNamespace(id="2", status=bot.types.OrderStatuses.CLOSED, price=200.0, _ts=now_t - 3 * 86400, buyer_username="B", description="D2"),
+                SimpleNamespace(id="3", status=bot.types.OrderStatuses.CLOSED, price=500.0, _ts=now_t - 15 * 86400, buyer_username="C", description="D3"),
+            ]
+            st = bot._finish_stats(
+                None,
+                orders,
+                midnight=now_t - 3600,
+                cal_week=now_t - 3600,      # пн только начался
+                cal_month=now_t - 5 * 86400,  # месяц с 1-го числа (5 дней)
+                pending=[],
+            )
+            self.assertAlmostEqual(st["cal_week"]["revenue"], 100.0)
+            self.assertAlmostEqual(st["week"]["revenue"], 300.0)
+            self.assertAlmostEqual(st["month"]["revenue"], 300.0)
+            self.assertAlmostEqual(st["month30"]["revenue"], 800.0)
+        finally:
+            bot._order_paid_ts = orig_ts
+
 
 if __name__ == "__main__":
     unittest.main()

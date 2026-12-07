@@ -2821,34 +2821,109 @@ def send_funpay_message(chat_id: int, text: str, is_ai: bool = False, manual: bo
     return msg
 
 
-def _get_balance_safe():
-    """Баланс через страницу оффера СВОЕГО лота: библиотечный get_balance()
-    по умолчанию дёргает чужой лот 18853876 — FunPay отдаёт 404."""
-    lot_ids = [int(item["id"]) for item in lots_cache if item.get("id")]
-    if not lot_ids:
-        with _find_state_lock:
-            lot_ids = [int(k) for k in list(_find_on_sale_by_lot.keys())[:3]]
-    if not lot_ids:
-        try:
-            user = acc.get_user(acc.id)
-            lot_ids = [int(l.id) for l in user.get_lots()[:3]]
-        except Exception as e:
-            log.warning("Статистика: не удалось получить лоты для баланса: %s", e)
-    for lid in lot_ids[:3]:
-        try:
-            return acc.get_balance(lid)
-        except Exception as e:
-            log.warning("Статистика: баланс через лот %s не удался: %s", lid, e)
+_last_good_balance = None
+_last_good_balance_lot_id: int | None = None
+
+
+def _parse_balance_from_html(html_text: str):
+    """Извлекает баланс со страницы FunPay (offer / account/balance / navbar .badge-balance)."""
+    if not html_text:
+        return None
+    try:
+        soup = BeautifulSoup(html_text, "html.parser")
+        if not soup.find("div", {"class": "user-link-name"}):
+            return None
+        sel = soup.find("select", {"name": "method"})
+        if sel is not None and sel.has_attr("data-balance-total-rub"):
+            return types.Balance(
+                float(sel.get("data-balance-total-rub") or 0),
+                float(sel.get("data-balance-rub") or 0),
+                float(sel.get("data-balance-total-usd") or 0),
+                float(sel.get("data-balance-usd") or 0),
+                float(sel.get("data-balance-total-eur") or 0),
+                float(sel.get("data-balance-eur") or 0),
+            )
+        bal_el = soup.select_one(".balances-value, span.badge-balance")
+        if bal_el:
+            raw_txt = bal_el.get_text(" ", strip=True).replace("\xa0", " ").replace(" ", "")
+            m = re.search(r"(\d+(?:[.,]\d+)?)", raw_txt)
+            if m:
+                rub = float(m.group(1).replace(",", "."))
+                return types.Balance(rub, rub, 0.0, 0.0, 0.0, 0.0)
+    except Exception:
+        return None
     return None
 
 
-STATS_CACHE_TTL = 300.0
+def _get_balance_safe():
+    """Баланс: сначала живой активный лот (с точными копейками и USD/EUR),
+    затем надёжный fallback на account/balance без зависимости от конкретного offer_id.
+    При временной ошибке сети возвращает последний валидный баланс (не 0)."""
+    global _last_good_balance, _last_good_balance_lot_id
+    candidates: list[int] = []
+    if _last_good_balance_lot_id:
+        candidates.append(int(_last_good_balance_lot_id))
+    blru_mgr = globals().get("blru_manager")
+    if blru_mgr is not None:
+        try:
+            for oids in blru_mgr.get_on_sale_price_groups().values():
+                for oid in oids:
+                    if oid not in candidates:
+                        candidates.append(int(oid))
+        except Exception:
+            pass
+    with _find_state_lock:
+        for k in list(_find_on_sale_by_lot.keys())[:3]:
+            ik = int(k)
+            if ik not in candidates:
+                candidates.append(ik)
+    for item in lots_cache:
+        if item.get("id"):
+            ik = int(item["id"])
+            if ik not in candidates:
+                candidates.append(ik)
+    if not candidates:
+        try:
+            user = acc.get_user(acc.id)
+            for l in user.get_lots()[:3]:
+                ik = int(l.id)
+                if ik not in candidates:
+                    candidates.append(ik)
+        except Exception as e:
+            log.warning("Статистика: не удалось получить лоты для баланса: %s", e)
+
+    for lid in candidates[:2]:
+        try:
+            bal = acc.get_balance(lid)
+            _last_good_balance = bal
+            _last_good_balance_lot_id = lid
+            return bal
+        except Exception as e:
+            if lid == _last_good_balance_lot_id:
+                _last_good_balance_lot_id = None
+            log.warning("Статистика: баланс через лот %s не удался: %s", lid, e)
+
+    # Надёжный fallback на /account/balance — не зависит от существования конкретного лота
+    try:
+        r = acc.method("get", "account/balance", {}, {}, False, True)
+        bal = _parse_balance_from_html(r.content.decode("utf-8", "replace"))
+        if bal is not None:
+            _last_good_balance = bal
+            return bal
+    except Exception as e:
+        log.warning("Статистика: баланс через account/balance не удался: %s", e)
+
+    return _last_good_balance
+
+
+STATS_CACHE_TTL = 45.0
 _stats_cache: tuple[float, dict] | None = None
 _top_cache: tuple[float, int, list[dict]] | None = None
 # Общий сырой кэш страниц acc.get_sells(): (fetched_at, covered_since_ts, early_stop, orders)
 _raw_sells_cache: tuple[float, float, bool, list] | None = None
 _raw_sells_stale: bool = False
 _stats_build_lock = threading.Lock()
+_raw_sells_lock = threading.Lock()
 
 
 def _invalidate_stats_cache(keep_raw: bool = False):
@@ -2866,101 +2941,102 @@ def _get_sells_since(since_ts: float, max_pages: int = 15, time_budget: float = 
     """Возвращает заказы новее since_ts, переиспользуя общий кэш страниц /stats и /top
     (с быстрым инкрементальным дозапросом только новых заказов при _raw_sells_stale)."""
     global _raw_sells_cache, _raw_sells_stale
-    now_s = time.time()
-    cached = _raw_sells_cache
-    if (
-        not _raw_sells_stale
-        and cached is not None
-        and now_s - cached[0] < STATS_CACHE_TTL
-        and cached[1] <= since_ts + 60.0
-    ):
-        orders = [
-            o for o in cached[3]
-            if (_order_paid_ts(o) or 0.0) >= since_ts
-        ]
-        return orders, cached[2]
-
-    # Инкрементальный режим: база за период уже скачана (до 6 ч назад),
-    # догружаем только 1-2 свежие страницы (пока не встретим знакомые старые заказы)
-    if (
-        cached is not None
-        and (now_s - cached[0] < 21600.0)
-        and cached[1] <= since_ts + 60.0
-        and len(cached[3]) >= 10
-    ):
-        try:
-            old_list = list(cached[3])
-            old_by_id = {str(o.id): o for o in old_list}
-            anchor_cutoff = cached[0] - 12 * 3600
-            old_anchors = {
-                str(o.id) for o in old_list
-                if (_order_paid_ts(o) or 0.0) < anchor_cutoff
-            }
-            fresh_by_id: dict[str, object] = {}
-            next_from = None
-            hit_anchor = False
-            for p_idx in range(1, 4):
-                if progress is not None:
-                    try:
-                        progress(p_idx)
-                    except Exception:
-                        pass
-                nf, batch = acc.get_sells(start_from=next_from)
-                if not batch:
-                    break
-                for o in batch:
-                    oid = str(o.id)
-                    fresh_by_id[oid] = o
-                    if oid in old_anchors:
-                        hit_anchor = True
-                if hit_anchor or nf is None:
-                    break
-                next_from = nf
-            merged_map = dict(old_by_id)
-            merged_map.update(fresh_by_id)
-            merged = [
-                o for o in merged_map.values()
-                if (_order_paid_ts(o) or 0.0) >= cached[1]
+    with _raw_sells_lock:
+        now_s = time.time()
+        cached = _raw_sells_cache
+        if (
+            not _raw_sells_stale
+            and cached is not None
+            and now_s - cached[0] < STATS_CACHE_TTL
+            and cached[1] <= since_ts + 60.0
+        ):
+            orders = [
+                o for o in cached[3]
+                if (_order_paid_ts(o) or 0.0) >= since_ts
             ]
-            merged.sort(key=lambda o: -(_order_paid_ts(o) or 0.0))
-            _raw_sells_cache = (time.time(), cached[1], cached[2], merged)
-            _raw_sells_stale = False
-            return [o for o in merged if (_order_paid_ts(o) or 0.0) >= since_ts], cached[2]
-        except Exception as e:
-            log.warning("Инкрементальное обновление _get_sells_since не удалось (%s) — качаю заново", e)
+            return orders, cached[2]
 
-    collected: list = []
-    early_stop = False
-    next_from = None
-    t_start = time.monotonic()
-    for p_idx in range(1, max_pages + 1):
-        if p_idx > 1 and (time.monotonic() - t_start >= time_budget):
-            early_stop = True
-            break
-        if progress is not None:
+        # Инкрементальный режим: база за период уже скачана (до 6 ч назад),
+        # догружаем только 1-2 свежие страницы (пока не встретим знакомые старые заказы)
+        if (
+            cached is not None
+            and (now_s - cached[0] < 21600.0)
+            and cached[1] <= since_ts + 60.0
+            and len(cached[3]) >= 10
+        ):
             try:
-                progress(p_idx)
-            except Exception:
-                pass
-        nf, batch = acc.get_sells(start_from=next_from)
-        if not batch:
-            break
-        older = False
-        for o in batch:
-            ts = _order_paid_ts(o)
-            if ts is not None and ts >= since_ts:
-                collected.append(o)
-            elif ts is not None:
-                older = True
-        if older or nf is None:
-            break
-        next_from = nf
-    else:
-        early_stop = True  # упёрлись в лимит страниц, а данные ещё есть
+                old_list = list(cached[3])
+                old_by_id = {str(o.id): o for o in old_list}
+                anchor_cutoff = cached[0] - 12 * 3600
+                old_anchors = {
+                    str(o.id) for o in old_list
+                    if (_order_paid_ts(o) or 0.0) < anchor_cutoff
+                }
+                fresh_by_id: dict[str, object] = {}
+                next_from = None
+                hit_anchor = False
+                for p_idx in range(1, 4):
+                    if progress is not None:
+                        try:
+                            progress(p_idx)
+                        except Exception:
+                            pass
+                    nf, batch = acc.get_sells(start_from=next_from)
+                    if not batch:
+                        break
+                    for o in batch:
+                        oid = str(o.id)
+                        fresh_by_id[oid] = o
+                        if oid in old_anchors:
+                            hit_anchor = True
+                    if hit_anchor or nf is None:
+                        break
+                    next_from = nf
+                merged_map = dict(old_by_id)
+                merged_map.update(fresh_by_id)
+                merged = [
+                    o for o in merged_map.values()
+                    if (_order_paid_ts(o) or 0.0) >= cached[1]
+                ]
+                merged.sort(key=lambda o: -(_order_paid_ts(o) or 0.0))
+                _raw_sells_cache = (time.time(), cached[1], cached[2], merged)
+                _raw_sells_stale = False
+                return [o for o in merged if (_order_paid_ts(o) or 0.0) >= since_ts], cached[2]
+            except Exception as e:
+                log.warning("Инкрементальное обновление _get_sells_since не удалось (%s) — качаю заново", e)
 
-    _raw_sells_cache = (time.time(), since_ts, early_stop, collected)
-    _raw_sells_stale = False
-    return list(collected), early_stop
+        collected: list = []
+        early_stop = False
+        next_from = None
+        t_start = time.monotonic()
+        for p_idx in range(1, max_pages + 1):
+            if p_idx > 1 and (time.monotonic() - t_start >= time_budget):
+                early_stop = True
+                break
+            if progress is not None:
+                try:
+                    progress(p_idx)
+                except Exception:
+                    pass
+            nf, batch = acc.get_sells(start_from=next_from)
+            if not batch:
+                break
+            older = False
+            for o in batch:
+                ts = _order_paid_ts(o)
+                if ts is not None and ts >= since_ts:
+                    collected.append(o)
+                elif ts is not None:
+                    older = True
+            if older or nf is None:
+                break
+            next_from = nf
+        else:
+            early_stop = True  # упёрлись в лимит страниц, а данные ещё есть
+
+        _raw_sells_cache = (time.time(), since_ts, early_stop, collected)
+        _raw_sells_stale = False
+        return list(collected), early_stop
 
 
 def collect_stats(progress=None) -> dict:
@@ -3000,12 +3076,7 @@ def collect_stats(progress=None) -> dict:
             raw_orders, early_stop = f_sells.result()
             pending = f_paid.result()
 
-        month = [
-            o for o in raw_orders
-            if (_order_paid_ts(o) or 0.0) >= cal_month
-        ]
-
-        res = _finish_stats(balance, month, midnight, early_stop,
+        res = _finish_stats(balance, raw_orders, midnight, early_stop,
                             cal_week=cal_week, cal_month=cal_month, pending=pending)
         _stats_cache = (time.time(), res)
         return res
@@ -3032,11 +3103,14 @@ def _bucket(orders: list) -> dict:
     }
 
 
-def _finish_stats(balance, week: list, midnight: float, early_stop: bool = False,
+def _finish_stats(balance, orders_all: list, midnight: float, early_stop: bool = False,
                   cal_week: float = 0.0, cal_month: float = 0.0, pending: list | None = None) -> dict:
     now_f = time.time()
-    with_ts = [(o, _order_paid_ts(o)) for o in week]
-    month_stats = _bucket(week)
+    with_ts = [(o, _order_paid_ts(o)) for o in orders_all]
+    month_cutoff = cal_month or (now_f - 30 * 24 * 3600)
+    cal_month_orders = [o for o, ts in with_ts if ts is None or ts >= month_cutoff] if cal_month else list(orders_all)
+    month_stats = _bucket(cal_month_orders)
+    month30_stats = _bucket([o for o, ts in with_ts if ts is None or ts >= now_f - 30 * 24 * 3600])
     week_stats = _bucket([o for o, ts in with_ts if ts is not None and ts >= now_f - 7 * 24 * 3600])
     cal_week_stats = _bucket([o for o, ts in with_ts if ts is not None and ts >= cal_week])
     cal_month_stats = month_stats
@@ -3071,7 +3145,7 @@ def _finish_stats(balance, week: list, midnight: float, early_stop: bool = False
     # покупатели и рекорды за месяц
     buyers: dict[str, int] = {}
     top_sale = None  # (цена, описание)
-    for o in week:
+    for o in cal_month_orders:
         buyer = getattr(o, "buyer_username", None)
         if buyer:
             buyers[buyer] = buyers.get(buyer, 0) + 1
@@ -3086,6 +3160,7 @@ def _finish_stats(balance, week: list, midnight: float, early_stop: bool = False
         "week": week_stats,
         "cal_week": cal_week_stats,
         "month": cal_month_stats,
+        "month30": month30_stats,
         "buyers_total": len(buyers),
         "top_buyer": max(buyers.items(), key=lambda kv: kv[1]) if buyers else None,
         "top_sale": top_sale,
@@ -6805,6 +6880,8 @@ async def on_refund_button(event):
             orders_acc_cache[oid]["status_name"] = "REFUNDED"
     _invalidate_stats_cache(keep_raw=True)
     _invalidate_find_cache(lots=False, sells=True)
+    if _webapp_server is not None:
+        _webapp_server._invalidate("profile", "finance", "balance", "orders")
     await _blru_record_order_sync(oid)
     log.info("💸 Возврат оформлен по заказу %s (кнопка в Telegram)", oid)
     try:
@@ -9849,10 +9926,10 @@ async def handle_event(event):
         _schedule_blru_reconcile(delay_sec=9.0)
         _lots_cache_ts = 0.0
         _invalidate_stats_cache(keep_raw=True)
-        _schedule_stats_refresh(4.0)
+        _schedule_stats_refresh(2.5)
         _invalidate_find_cache(lots=True, sells=True)
         if _webapp_server is not None:
-            _webapp_server._invalidate("chats_list", "chats_analysis", "balance", "orders")
+            _webapp_server._invalidate("chats_list", "chats_analysis", "balance", "orders", "profile", "finance")
         asyncio.create_task(_bg_cache_order(str(o.id), o))
         _schedule_after_payment_hint(o)
         await _notify_new_order_event(o)
@@ -9873,7 +9950,9 @@ async def handle_event(event):
         sub_id = getattr(getattr(o, "subcategory", None), "id", None)
         _schedule_purge([int(sub_id), 1442] if sub_id else [1442])
         _invalidate_stats_cache(keep_raw=True)
-        _schedule_stats_refresh(4.0)
+        _schedule_stats_refresh(2.5)
+        if _webapp_server is not None:
+            _webapp_server._invalidate("balance", "orders", "profile", "finance")
         if oid_s:
             _invalidate_find_cache(lots=False, sells=True)
             if "REFUND" in str(status).upper():
@@ -9975,6 +10054,8 @@ def _schedule_stats_refresh(delay: float = 4.0):
             await asyncio.sleep(delay)
             await asyncio.to_thread(collect_stats)
             await asyncio.to_thread(collect_top, 30)
+            if _webapp_server is not None:
+                _webapp_server._invalidate("profile", "finance", "balance")
         except Exception as e:
             log.debug("Фоновое обновление /stats не удалось: %s", e)
 
@@ -9985,17 +10066,19 @@ def _schedule_stats_refresh(delay: float = 4.0):
 
 
 async def stats_refresh_loop():
-    """Каждые 4 минуты держит кэш /stats и /top свежим инкрементально (за 1 страницу в фоне),
-    чтобы /stats и /top отвечали за 0.01 с в любое время суток."""
-    await asyncio.sleep(110.0)
+    """Каждые 90 секунд держит кэш /stats и /top свежим инкрементально (за 1 страницу в фоне),
+    чтобы /stats, /top и вкладка «Профиль» в Mini App открывались мгновенно и без устаревших цифр."""
+    await asyncio.sleep(20.0)
     while True:
         try:
-            if _stats_cache is None or _raw_sells_stale or (time.time() - _stats_cache[0] >= 210.0):
+            if _stats_cache is None or _raw_sells_stale or (time.time() - _stats_cache[0] >= 40.0):
                 await asyncio.to_thread(collect_stats)
                 await asyncio.to_thread(collect_top, 30)
+                if _webapp_server is not None:
+                    _webapp_server._invalidate("profile", "balance")
         except Exception as e:
             log.debug("Фоновый цикл /stats: %s", e)
-        await asyncio.sleep(240.0)
+        await asyncio.sleep(90.0)
 
 
 def _collect_missed_paid_orders_sync(max_age_sec: float = 1200.0) -> list:
@@ -10184,6 +10267,8 @@ async def main():
                 "html_escape_basic": html_escape_basic,
                 "collect_stats": collect_stats,
                 "collect_top": collect_top,
+                "_invalidate_stats_cache": _invalidate_stats_cache,
+                "_parse_balance_from_html": _parse_balance_from_html,
                 "_bot_start_ts": _bot_start_ts,
                 "get_llm_enabled": lambda: bool(LLM_ENABLED),
                 "set_llm_enabled": lambda v: _set_ai_enabled(1 if v else 0),

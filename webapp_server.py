@@ -647,6 +647,7 @@ class MiniAppServer:
         self._chat_online_cache: dict[int, tuple[float, bool, str]] = {}
         self._chat_problem_cache: dict[int, tuple[float, tuple, dict]] = {}
         self._order_review_cache: dict[str, tuple[float, int | None, str]] = {}
+        self._last_good_balance: dict[str, Any] | None = None
 
     def _cget(self, key: str, default=None):
         val = self.ctx.get(key, default)
@@ -732,25 +733,25 @@ class MiniAppServer:
         return self._server
 
     async def _prewarm(self):
-        """Поэтапный тихий прогрев всех тяжёлых экранов (чаты, лоты, заказы, профиль, финансы, тикеты)."""
-        await asyncio.sleep(4.0)
+        """Поэтапный тихий прогрев всех тяжёлых экранов (чаты, баланс, профиль, лоты, заказы, финансы, тикеты)."""
+        await asyncio.sleep(1.2)
         try:
             acc = self._acc()
             if not acc:
                 return
-            await self._cached("balance", 60.0, self._load_balance)
+            await self._load_balance_cached(force=False)
             await self._cached("chats_list", 4.0, self._load_chats_raw)
-            await asyncio.sleep(2.5)
-            await self._cached("sells:None:", 20.0, lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, None, None))
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(1.0)
             await self._api_profile(False)
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(1.5)
+            await self._cached("sells:None:", 20.0, lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, None, None))
+            await asyncio.sleep(1.5)
             await self._api_finance(False)
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(1.5)
             await self._api_tickets_list(False)
-            await asyncio.sleep(4.0)
+            await asyncio.sleep(3.0)
             await self._cached("all_lots_br", 120.0, lambda: self._load_all_lots_safe(only_br=True))
-            await asyncio.sleep(4.0)
+            await asyncio.sleep(3.0)
             await self._api_chats_analysis(False, False)
         except Exception as e:
             log.debug("MiniApp prewarm skipped: %s", e)
@@ -1144,7 +1145,7 @@ class MiniAppServer:
 
     async def _api_bootstrap(self, force: bool = False) -> dict:
         acc = self._acc()
-        bal = await self._cached_swr("balance", 45.0, 300.0, self._load_balance, force=force)
+        bal = await self._load_balance_cached(15.0, 90.0, force=force)
         get_llm = self.ctx.get("get_llm_enabled", lambda: False)
         presets = list(self.ctx.get("PRESETS", []))
         return {
@@ -1156,10 +1157,53 @@ class MiniAppServer:
             "server_time": int(time.time()),
         }
 
+    def _remember_balance(self, bal: dict[str, Any]) -> dict[str, Any]:
+        out = dict(bal)
+        out.setdefault("ok", True)
+        out["stale"] = False
+        self._last_good_balance = out
+        return out
+
+    async def _load_balance_cached(self, ttl: float = 15.0, stale_ttl: float = 90.0, force: bool = False) -> dict:
+        val = await self._cached_swr("balance", ttl, stale_ttl, self._load_balance, force=force)
+        # Никогда не залипаем на stale / временном 0.00 ₽ в кэше
+        if isinstance(val, dict) and (val.get("stale") or not val.get("ok")):
+            self._cache.pop("balance", None)
+        return val
+
+    def _balance_from_html_safe(self, html_text: str) -> dict | None:
+        parse_fn = self.ctx.get("_parse_balance_from_html")
+        if callable(parse_fn):
+            try:
+                bobj = parse_fn(html_text)
+                if bobj is not None:
+                    return self._remember_balance({
+                        "rub": float(getattr(bobj, "total_rub", 0) or 0),
+                        "usd": float(getattr(bobj, "total_usd", 0) or 0),
+                        "eur": float(getattr(bobj, "total_eur", 0) or 0),
+                        "avail_rub": float(getattr(bobj, "available_rub", 0) or 0),
+                    })
+            except Exception:
+                pass
+        try:
+            soup = BeautifulSoup(html_text or "", "html.parser")
+            if not soup.find("div", {"class": "user-link-name"}):
+                return None
+            el = soup.select_one(".balances-value, span.badge-balance")
+            if el:
+                raw_txt = el.get_text(" ", strip=True).replace("\xa0", " ").replace(" ", "")
+                m = re.search(r"(\d+(?:[.,]\d+)?)", raw_txt)
+                if m:
+                    rub = float(m.group(1).replace(",", "."))
+                    return self._remember_balance({"rub": rub, "usd": 0.0, "eur": 0.0, "avail_rub": rub})
+        except Exception:
+            pass
+        return None
+
     async def _load_balance(self) -> dict:
         acc = self._acc()
         if not acc:
-            return {"rub": 0.0, "usd": 0.0, "eur": 0.0}
+            return dict(self._last_good_balance, stale=True) if self._last_good_balance else {"rub": 0.0, "usd": 0.0, "eur": 0.0, "ok": False, "stale": True}
         b = None
         fn = self.ctx.get("_get_balance_safe")
         if callable(fn):
@@ -1169,23 +1213,34 @@ class MiniAppServer:
                 b = None
         if b is not None:
             if isinstance(b, (int, float)):
-                return {"rub": float(b), "usd": 0.0, "eur": 0.0}
-            return {
+                return self._remember_balance({"rub": float(b), "usd": 0.0, "eur": 0.0})
+            return self._remember_balance({
                 "rub": float(getattr(b, "total_rub", 0) or 0),
                 "usd": float(getattr(b, "total_usd", 0) or 0),
                 "eur": float(getattr(b, "total_eur", 0) or 0),
                 "avail_rub": float(getattr(b, "available_rub", 0) or 0),
-            }
+            })
+        try:
+            r_bal = await asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True)
+            parsed = self._balance_from_html_safe(r_bal.content.decode("utf-8", "replace"))
+            if parsed is not None:
+                return parsed
+        except Exception:
+            pass
         try:
             bobj = await asyncio.to_thread(acc.get_balance)
-            return {
-                "rub": float(getattr(bobj, "total_rub", 0) or 0),
-                "usd": float(getattr(bobj, "total_usd", 0) or 0),
-                "eur": float(getattr(bobj, "total_eur", 0) or 0),
-                "avail_rub": float(getattr(bobj, "available_rub", 0) or 0),
-            }
+            if bobj is not None:
+                return self._remember_balance({
+                    "rub": float(getattr(bobj, "total_rub", getattr(bobj, "rub", 0)) or 0),
+                    "usd": float(getattr(bobj, "total_usd", getattr(bobj, "usd", 0)) or 0),
+                    "eur": float(getattr(bobj, "total_eur", getattr(bobj, "eur", 0)) or 0),
+                    "avail_rub": float(getattr(bobj, "available_rub", 0) or 0),
+                })
         except Exception:
-            return {"rub": 0.0, "usd": 0.0, "eur": 0.0}
+            pass
+        if self._last_good_balance is not None:
+            return {**self._last_good_balance, "stale": True}
+        return {"rub": 0.0, "usd": 0.0, "eur": 0.0, "ok": False, "stale": True}
 
     # ---- Chats ----
 
@@ -2976,13 +3031,17 @@ class MiniAppServer:
             c_val = self._cache["profile"][1]
             if isinstance(c_val, dict) and not (c_val.get("stats") or {}):
                 self._cache.pop("profile", None)
+        if force:
+            inv_stats = self.ctx.get("_invalidate_stats_cache")
+            if callable(inv_stats):
+                inv_stats(keep_raw=True)
 
         async def _load():
             acc = self._acc()
             st_fn = self.ctx.get("collect_stats")
             top_fn = self.ctx.get("collect_top")
             # Статистика и топ серверов шарят _raw_sells_cache: даём реальный бюджет,
-            # чтобы холодный старт не кэшировал нули при таймауте 4 сек
+            # чтобы холодный старт не кэшировал нули при таймауте
             stats_budget = 22.0 if force else 15.0
 
             async def _safe_stats():
@@ -3009,13 +3068,19 @@ class MiniAppServer:
                     log.debug("profile collect_top failed: %s", e)
                     return []
 
-            bal, stats, top, r_prof = await asyncio.gather(
-                self._cached_swr("balance", 60.0, 300.0, self._load_balance, force=force),
+            bal, stats, r_prof = await asyncio.gather(
+                self._load_balance_cached(15.0, 90.0, force=force),
                 _safe_stats(),
-                _safe_top(),
                 asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
             )
+            # Топ серверов сразу берёт свежий _raw_sells_cache за 0.001 с, не конкурируя с collect_stats
+            top = await _safe_top()
             prof_html = r_prof.content.decode("utf-8", "replace")
+            if isinstance(bal, dict) and (bal.get("stale") or not bal.get("ok")):
+                fallback_bal = self._balance_from_html_safe(prof_html)
+                if fallback_bal is not None:
+                    bal = fallback_bal
+                    self._cache["balance"] = (time.time(), bal)
             rev_info = parse_profile_reviews_html(prof_html)
             out = {
                 "username": getattr(acc, "username", ""),
@@ -3027,10 +3092,11 @@ class MiniAppServer:
                 "reviews": rev_info["reviews"],
                 "stats": stats,
                 "top_servers": (top or [])[:15],
+                "updated_at": int(time.time()),
             }
             return out
 
-        res = await self._cached_swr("profile", 120.0, 900.0, _load, force=force)
+        res = await self._cached_swr("profile", 15.0, 90.0, _load, force=force)
         # Никогда не держим в кэше профиль с пустой статистикой после таймаута
         if isinstance(res, dict) and not (res.get("stats") or {}):
             self._cache.pop("profile", None)
@@ -3041,13 +3107,20 @@ class MiniAppServer:
             acc = self._acc()
             r, bal = await asyncio.gather(
                 asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True),
-                self._cached_swr("balance", 60.0, 300.0, self._load_balance, force=force),
+                self._load_balance_cached(15.0, 90.0, force=force),
             )
+            fin_html = r.content.decode("utf-8", "replace")
+            if isinstance(bal, dict) and (bal.get("stale") or not bal.get("ok")):
+                fallback_bal = self._balance_from_html_safe(fin_html)
+                if fallback_bal is not None:
+                    bal = fallback_bal
+                    self._cache["balance"] = (time.time(), bal)
             return {
                 "balance": bal,
-                "transactions": parse_finance_html(r.content.decode("utf-8", "replace")),
+                "transactions": parse_finance_html(fin_html),
+                "updated_at": int(time.time()),
             }
-        return await self._cached_swr("finance", 90.0, 600.0, _load, force=force)
+        return await self._cached_swr("finance", 20.0, 120.0, _load, force=force)
 
     async def _api_bot_status(self) -> dict:
         now = time.time()
