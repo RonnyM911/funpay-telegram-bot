@@ -3663,15 +3663,11 @@
     const st = p.stats || {};
     const hasStats = Object.keys(st).length > 0;
     const day = st.today || st.day || {};
-    const calWk = st.cal_week || {};
-    const wk = st.week || {};
+    const calWk = st.cal_week || st.week || {};
     const mo = st.month || {};
-    const mo30 = st.month30 || mo;
     const daySum = day.revenue ?? day.sum ?? 0;
     const calWkSum = calWk.revenue ?? calWk.sum ?? 0;
-    const wkSum = wk.revenue ?? wk.sum ?? 0;
     const moSum = mo.revenue ?? mo.sum ?? 0;
-    const mo30Sum = mo30.revenue ?? mo30.sum ?? 0;
     const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
     const updTs = p.updated_at ? new Date(Number(p.updated_at) * 1000) : new Date();
     const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}`;
@@ -3696,10 +3692,8 @@
       </div>
       <div class="stat-grid">
         <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${hasStats ? Math.round(daySum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (day.sold || 0) + " продаж" : "обновляю…"}</div></div>
-        <div class="stat-card"><div class="small muted">Эта неделя (с пн)</div><div class="stat-val">${hasStats ? Math.round(calWkSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (calWk.sold || 0) + " продаж" : "обновляю…"}</div></div>
-        <div class="stat-card"><div class="small muted">За 7 дней</div><div class="stat-val">${hasStats ? Math.round(wkSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (wk.sold || 0) + " продаж" : "обновляю…"}</div></div>
-        <div class="stat-card"><div class="small muted">Этот месяц (с 1-го)</div><div class="stat-val">${hasStats ? Math.round(moSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo.sold || 0) + " продаж" : "обновляю…"}</div></div>
-        <div class="stat-card"><div class="small muted">За 30 дней</div><div class="stat-val">${hasStats ? Math.round(mo30Sum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo30.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">За неделю</div><div class="stat-val">${hasStats ? Math.round(calWkSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (calWk.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${hasStats ? Math.round(moSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo.sold || 0) + " продаж" : "обновляю…"}</div></div>
         <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${hasStats ? pendCnt : "…"}</div><div class="small muted">${hasStats ? "в ожидании" : "обновляю…"}</div></div>
       </div>
       <div class="card">
