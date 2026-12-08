@@ -1470,21 +1470,23 @@ def _inspect_support_tickets(s: _requests.Session, isolate) -> tuple[set[int], d
 
 
 _SUPPORT_DISPUTE_RE = re.compile(
-    r"(передан в арбитраж|передан на рассмотрение|службу арбитража|арбитраж|"
+    r"(передан в арбитраж|передан на рассмотрение|службу арбитража|\bарбитраж\w*|"
     r"неверный пароль|пароль неверный|пароль не подходит|не подходит пароль|"
-    r"неверные данные|не могу войти|аккаунт в бане|забанен|бан|"
+    r"неверные данные|не могу войти|аккаунт\s+в\s+бане|\bв\s+бане\b|\bзабанен\w*|\bдали\s+бан\b|\bбан[аеу]?\b|"
     r"такого аккаунта не(?:т|ту|\s+существует)|уч[её]тн\w*\s+запис\w*\s+не\s+найден|"
     r"не\s+заходит|ошибка\s+входа|кикнуло|не\s+тот\s+аккаунт|"
     r"где\s+(?:машин\w*|вирт\w*|баланс|деньги|уровень|лвл|имущ\w*|донат\w*)|"
     r"нет\s+(?:машин\w*|вирт\w*|денег|имущества)|"
-    r"верните деньги|верни деньги|возврат средств|хочу возврат|вернуть аккаунт|можно вернуть|"
+    r"верните деньги|верни деньги|хочу возврат|вернуть аккаунт|можно вернуть|"
+    r"\b(?:воз?врат\w*|возв?рат\w*|возырат\w*|вазврат\w*|возврад\w*)\b|"
     r"обман|мошенник|скам|кидок|не подтвержу)",
     re.I,
 )
 _HARD_DISPUTE_RE = re.compile(
     r"(передан в арбитраж|передан на рассмотрение|службу арбитража|\bарбитраж\w*|"
-    r"аккаунт в бане|забанен|"
-    r"верните деньги|верни деньги|возврат средств|хочу возврат|вернуть аккаунт|можно вернуть|"
+    r"аккаунт\s+в\s+бане|\bзабанен\w*|\bдали\s+бан\b|"
+    r"верните деньги|верни деньги|хочу возврат|вернуть аккаунт|можно вернуть|"
+    r"\b(?:воз?врат\w*|возв?рат\w*|возырат\w*|вазврат\w*|возврад\w*)\b|"
     r"обман|мошенник|скам|кидок|не подтвержу)",
     re.I,
 )
@@ -1497,13 +1499,171 @@ _CLEAN_ACK_RE = re.compile(
     r"вс[её]|заш[её]л|зашло|работает|норм|нормас|топ|класс|супер|отлично|гуд|good|угу|да|\+)[!.,❤️👍🔥]*)+$",
     re.I,
 )
+_RESOLUTION_ACK_RE = re.compile(
+    r"(?:а\s+нет[\s,]*(?:вс[её]\s*)?(?:ок|окей|норм\w*|хорошо|работает|заш[её]л)|"
+    r"\bвс[её][\s,]*(?:ок|окей|норм\w*|хорошо|решено|заработал\w*|подош[её]л\w*|получил\w*|наш[её]л\w*)|"
+    r"\b(?:проблема|вопрос)\s+реш[её]н\w*|"
+    r"\b(?:разобралс\w*|замена\s+подош\w*|акк\w*\s+рабочий|вс[её]\s+на\s+месте)|"
+    r"(?:^|[\s,])(?<!не\s)(?:заш[её]л|зашло|работает|помогло)(?:[\s,!.]|$)|"
+    r"(?:спасибо|спс|благодарю)[\s,]*(?:вс[её]\s*(?:ок|норм|работает)|заш[её]л|помог\w*|наш[её]л|выручил))",
+    re.I,
+)
+_NEGATIVE_IN_ACK_RE = re.compile(
+    r"(?:\bне\s+(?:работает|заходит|заш[её]л|подош[её]л|помогло|тут|то|хватает)\b|"
+    r"\bвозврат|\bвозырат|\bвозрат|\bверни|\bобман|\bарбитраж|\?)",
+    re.I,
+)
+_HYPOTHETICAL_DISPUTE_RE = re.compile(
+    r"(?:^\s*(?:а\s+)?(?:если|в\s+случае|при\s+условии)\b|"
+    r"без\s+бана|не\s+в\s+бане\s*\?|есть\s+ли\s+бан|бан\s+есть\s*\?)",
+    re.I,
+)
+_SELLER_RESOLUTION_HINT_RE = re.compile(
+    r"(?:ник:|пароль:|логин:|замен|исправил|перезалил|выдал\s+нов|вот\s+(?:новый|данные)|"
+    r"попробуй\s+(?:сейчас|ещё|зайти|ввести)|проверь\s+(?:раскладк|сервер|личку|почт|добыч)|"
+    r"разобрались|всё\s+на\s+месте|деньги\s+вернул|возврат\s+оформ)",
+    re.I,
+)
+_SELLER_REFUSAL_RE = re.compile(
+    r"(?:возврат[ау]?\s+не\s*(?:дела|будет|предусмотр)|не\s+возвраща|деньги\s+не\s+верн|отказ\s+в\s+возврат)",
+    re.I,
+)
+_LLM_JUDGE_CACHE: dict[str, tuple[str, str]] = {}
+
+
+def _is_resolution_ack(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _CLEAN_ACK_RE.match(t):
+        return True
+    if _NEGATIVE_IN_ACK_RE.search(t):
+        return False
+    return bool(_RESOLUTION_ACK_RE.search(t))
+
+
+def _is_hypothetical_or_precheck(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if not _RE_PREDISP_QUESTION.sub("", t).strip(" ?!,.­"):
+        return True
+    return "?" in t and bool(_HYPOTHETICAL_DISPUTE_RE.search(t))
+
+
+def _find_note_for_order(oid: str, buyer: str) -> dict | None:
+    """Ищет метку/заметку продавца по order:<oid>, иначе по последнему chat:<cid> покупателя."""
+    n_ord = get_note(f"order:{oid}")
+    if n_ord and (n_ord.get("tag") or n_ord.get("note")):
+        return n_ord
+    buyer_l = (buyer or "").strip().lower()
+    if not buyer_l:
+        return None
+    best: dict | None = None
+    with _notes_lock:
+        for k, rec in chat_notes.items():
+            if not k.startswith("chat:") or not isinstance(rec, dict):
+                continue
+            if (rec.get("name") or "").strip().lower() != buyer_l:
+                continue
+            if best is None or float(rec.get("ts") or 0) > float(best.get("ts") or 0):
+                best = dict(rec)
+    return best
+
+
+def _is_hard_support_dispute_reason(reason: str) -> bool:
+    r = (reason or "").lower()
+    return (
+        "уже есть тикет/арбитраж" in r
+        or "негативный отзыв" in r
+        or "поддержки/арбитража в чате" in r
+    )
+
+
+def _llm_assess_support_dialog(
+    oid: str,
+    buyer: str,
+    turns: list[dict],
+) -> tuple[str, str] | None:
+    """Неблокирующая кэшируемая LLM-оценка переписки заказа (ответил ли продавец и решилась ли проблема)."""
+    if not LLM_ENABLED or not turns:
+        return None
+    lines = []
+    for t in turns[-12:]:
+        role = t.get("role") or ""
+        txt = (t.get("text") or "").strip()
+        if role == "seller_auto" or (not txt and not t.get("is_img")):
+            continue
+        who = "ПРОДАВЕЦ" if role.startswith("seller") else "ПОКУПАТЕЛЬ"
+        if role == "seller_ai_esc":
+            who = "ИИ_ПРОДАВЦА(эскалация)"
+        elif role == "seller_ai_answer":
+            who = "ИИ_ПРОДАВЦА"
+        body = ("[скриншот] " + txt) if t.get("is_img") else txt
+        lines.append(f"{who}: {body[:260]}")
+    if not lines:
+        return None
+    transcript = "\n".join(lines)[:1600]
+    sig = hashlib.sha1(transcript.encode("utf-8", "replace")).hexdigest()[:12]
+    if f"{oid}:{sig}" in _LLM_JUDGE_CACHE:
+        return _LLM_JUDGE_CACHE[f"{oid}:{sig}"]
+    cached = reminders_last.get(f"{oid}:llm_judge")
+    if isinstance(cached, dict) and cached.get("sig") == sig and cached.get("cat") in ("clean", "dispute", "ambiguous"):
+        res = (cached["cat"], str(cached.get("reason") or "AI-оценка диалога"))
+        _LLM_JUDGE_CACHE[f"{oid}:{sig}"] = res
+        return res
+
+    has_paid_llm = bool(LLM_API_KEY) or (bool(LLM_FALLBACK_URL) and bool(LLM_FALLBACK_KEY))
+    if not has_paid_llm and "pollinations.ai" in (LLM_API_URL or "").lower():
+        if _llm_last_free_ts > 0 and time.time() - _llm_last_free_ts < 55.0:
+            return None
+
+    sys_prompt = (
+        "Ты проверяешь диалог заказа FunPay после оплаты (продажа игрового аккаунта), чтобы решить, "
+        "можно ли просить поддержку FunPay подтвердить заказ за забывшего покупателя.\n"
+        "Оцени по сути диалога: 1) ответил ли продавец на вопрос/жалобу; 2) РЕШИЛАСЬ ли проблема "
+        "(дали замену, подсказали, покупатель подтвердил вход / поблагодарил / претензия снята) или спор открыт.\n"
+        "Верни СТРОГО одну строку JSON без markdown:\n"
+        '{"status":"CLEAN"|"DISPUTE"|"AMBIGUOUS","reason":"кратко по-русски до 60 символов"}\n'
+        "- CLEAN: выдано и вопросы/проблемы решены или покупатель подтвердил/не возражает после решения.\n"
+        "- DISPUTE: нерешённый конфликт, просьба возврата, бан, отказ продавца или ИИ позвал продавца, а продавец ещё не ответил.\n"
+        "- AMBIGUOUS: есть нейтральный вопрос/скриншот покупателя без ответа продавца."
+    )
+    user_prompt = f"Заказ #{oid}, покупатель {buyer}:\n{transcript}"
+    try:
+        raw = _llm_request([
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ])
+    except Exception as e:
+        log.debug("LLM-оценка заказа #%s пропущена: %s", oid, e)
+        return None
+    if not raw:
+        return None
+    m = re.search(r"\{.*\}", raw, re.S)
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(0))
+    except Exception:
+        return None
+    st = str(parsed.get("status") or "").strip().upper()
+    cat_map = {"CLEAN": "clean", "DISPUTE": "dispute", "AMBIGUOUS": "ambiguous"}
+    cat = cat_map.get(st)
+    if not cat:
+        return None
+    reason = f"AI-оценка: {str(parsed.get('reason') or st).strip()[:70]}"
+    res = (cat, reason)
+    _LLM_JUDGE_CACHE[f"{oid}:{sig}"] = res
+    reminders_last[f"{oid}:llm_judge"] = {"sig": sig, "cat": cat, "reason": reason, "ts": time.time()}
+    return res
 
 
 def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tuple[str, str]:
-    """Возвращает (категория, причина):
-    - 'dispute': спор / арбитраж / плохой отзыв (<=3★) / жалоба без ответа — ИСКЛЮЧИТЬ!
-    - 'ambiguous': в чате есть неотвеченные вопросы/сомнения покупателя — не слать в тикет без ответа.
-    - 'clean': товар выдан, все вопросы покупателя отвечены / претензий нет."""
+    """Возвращает (категория, причина) с учётом контекста диалога (ответил / решилось / метка):
+    - 'dispute': открытый спор / арбитраж / <=3★ / нерешённая жалоба — не слать в тикет;
+    - 'ambiguous': неотвеченный вопрос/скриншот без решения;
+    - 'clean': товар выдан, все вопросы/жалобы решены или закрыты."""
     if oid in dispute_oids:
         return "dispute", "уже есть тикет/арбитраж"
     try:
@@ -1514,6 +1674,13 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
     rev = getattr(order, "review", None)
     if rev is not None and (getattr(rev, "stars", None) or 5) <= 3:
         return "dispute", f"негативный отзыв ({rev.stars}★)"
+
+    note = _find_note_for_order(oid, buyer)
+    note_tag = normalize_note_tag(note.get("tag")) if note else ""
+    note_ts = float((note or {}).get("ts") or 0.0)
+    if note_tag in OPEN_NOTE_TAGS:
+        open_cat = "ambiguous" if note_tag in ("wait", "check") else "dispute"
+        return open_cat, f"метка продавца «{note_tag_label(note_tag)}»"
 
     html_raw = getattr(order, "html", None) or ""
     soup = BeautifulSoup(html_raw, "html.parser") if html_raw else None
@@ -1528,81 +1695,161 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
     soft_disputes: list[str] = []
     unanswered_buyer_msgs: list[str] = []
     ai_escalated_waiting = False
+    seller_replied_after_hard = False
+    seller_sent_fix_after_hard = False
+    seller_refused_after_hard = False
+    buyer_complained_after_done_note = False
+    has_neutral_ai_answer = False
+    turns: list[dict] = []
     cur_author = ""
 
     for el in soup.select(".chat-msg-item"):
-        # Определяем автора блока
         auth_el = el.select_one(".chat-msg-author-link, .chat-msg-author-label")
         if auth_el:
             cur_author = " ".join(auth_el.get_text(" ", strip=True).split()).lower()
         body_el = el.select_one(".chat-msg-text")
         txt = " ".join((body_el or el).get_text(" ", strip=True).split())
-        if not txt:
+        if not txt and not el.select_one("img, a[href*='sfunpay.com']"):
             continue
         low_txt = txt.lower()
+        msg_ts = _msg_html_ts(str(el))
         if f"#{oid.lower()}" in low_txt and ("оплатил заказ" in low_txt or "paid for order" in low_txt):
             paid_seen = True
             continue
         if not paid_seen:
             continue
+
         if _ADMIN_CONFIRMED_RE.match(low_txt):
-            # Администратор FunPay подтвердил выполнение — это не жалоба покупателя
             delivered = True
             unanswered_buyer_msgs.clear()
             soft_disputes.clear()
+            hard_disputes.clear()
             ai_escalated_waiting = False
+            seller_replied_after_hard = False
+            seller_sent_fix_after_hard = False
+            seller_refused_after_hard = False
+            turns.append({"role": "admin_confirm", "text": txt, "ts": msg_ts, "is_img": False})
             continue
+
         if cur_author.startswith(("funpay", "support", "поддержка", "арбитраж", "администратор")) or re.match(r"^(?:администратор|модератор)\b", low_txt):
             if _HARD_DISPUTE_RE.search(txt) or _SUPPORT_DISPUTE_RE.search(txt):
                 return "dispute", "сообщение поддержки/арбитража в чате"
             continue
+
+        if cur_author in NOTIFY_IGNORE_USERS:
+            turns.append({"role": "seller_auto", "text": txt, "ts": msg_ts, "is_img": False})
+            continue
+
         if my_name and cur_author.startswith(my_name):
-            # Игнорируем автонапоминания про подтверждение заказа
             if (
                 "незабудь подтвердить" in low_txt
                 or "не забудь подтвердить" in low_txt
                 or "подтвердить заказ" in low_txt
                 or "огромное спасибо за отзыв" in low_txt
+                or _is_after_payment_auto_msg(low_txt)
             ):
+                turns.append({"role": "seller_auto", "text": txt, "ts": msg_ts, "is_img": False})
                 continue
+
             delivered = True
             is_ai_msg = (
                 "ии-помощник" in low_txt
                 or "ai assistant" in low_txt
                 or "🤖" in txt
             )
-            if is_ai_msg and (
+            is_ai_esc = is_ai_msg and (
                 "позову продавца" in low_txt
                 or "передал продавцу" in low_txt
                 or "видео с момента покупки" in low_txt
                 or "уточнит детали" in low_txt
-            ):
+                or "seller has been" in low_txt
+            )
+            if is_ai_esc:
                 ai_escalated_waiting = True
-            elif not is_ai_msg:
-                # Живой ответ продавца закрывает ожидание и прошлые вопросы (пока покупатель не задал новый)
+                turns.append({"role": "seller_ai_esc", "text": txt, "ts": msg_ts, "is_img": False})
+            elif is_ai_msg:
+                has_neutral_ai_answer = True
+                # Обычный ответ ИИ закрывает нейтральный вопрос (если не было жалобы/спора)
+                if not soft_disputes and not hard_disputes and not ai_escalated_waiting:
+                    unanswered_buyer_msgs.clear()
+                turns.append({"role": "seller_ai_answer", "text": txt, "ts": msg_ts, "is_img": False})
+            else:
+                # Живой ответ продавца: закрывает ожидание ИИ, вопросы и мягкие проблемы
                 ai_escalated_waiting = False
                 unanswered_buyer_msgs.clear()
                 soft_disputes.clear()
+                if hard_disputes:
+                    seller_replied_after_hard = True
+                    if _SELLER_REFUSAL_RE.search(txt):
+                        seller_refused_after_hard = True
+                    elif _SELLER_RESOLUTION_HINT_RE.search(txt):
+                        seller_sent_fix_after_hard = True
+                turns.append({"role": "seller_manual", "text": txt, "ts": msg_ts, "is_img": False})
             continue
-        # Сообщение покупателя (или с именем buyer)
+
+        # Сообщение покупателя
         if not my_name or (buyer_l and buyer_l in cur_author) or not cur_author.startswith(my_name):
             is_img = bool(el.select_one("img, a[href*='sfunpay.com']"))
             msg_repr = ("[скриншот] " + txt) if is_img else txt
-            if _HARD_DISPUTE_RE.search(txt):
-                hard_disputes.append(txt)
-            elif _SUPPORT_DISPUTE_RE.search(txt):
-                soft_disputes.append(txt)
-            if not _CLEAN_ACK_RE.match(txt.strip()) or is_img:
-                unanswered_buyer_msgs.append(msg_repr)
-            elif not unanswered_buyer_msgs and not soft_disputes:
-                ai_escalated_waiting = False
+            turns.append({"role": "buyer", "text": txt, "ts": msg_ts, "is_img": is_img})
 
-    if hard_disputes or soft_disputes:
+            if not is_img and _is_resolution_ack(txt):
+                # Покупатель подтвердил, что всё хорошо / проблема решена / разобрался
+                hard_disputes.clear()
+                soft_disputes.clear()
+                unanswered_buyer_msgs.clear()
+                ai_escalated_waiting = False
+                seller_replied_after_hard = False
+                seller_sent_fix_after_hard = False
+                seller_refused_after_hard = False
+                continue
+
+            hyp = (not is_img) and _is_hypothetical_or_precheck(txt)
+            is_hard = (not hyp) and bool(_HARD_DISPUTE_RE.search(txt))
+            is_soft = (not hyp) and (not is_hard) and bool(_SUPPORT_DISPUTE_RE.search(txt) or _RE_BUYER_DISPUTE.search(txt))
+            if is_hard:
+                hard_disputes.append(txt)
+                seller_replied_after_hard = False
+                seller_sent_fix_after_hard = False
+                seller_refused_after_hard = False
+            elif is_soft:
+                soft_disputes.append(txt)
+
+            unanswered_buyer_msgs.append(msg_repr)
+            if note_tag == "done" and note_ts > 0 and msg_ts is not None and msg_ts > note_ts + 5:
+                buyer_complained_after_done_note = True
+
+    if not delivered:
+        return "ambiguous", "нет явной выдачи в переписке"
+
+    # Ручная метка продавца «Решено» закрывает старые проблемы, если после неё покупатель не жаловался
+    if note_tag == "done" and not buyer_complained_after_done_note:
+        return "clean", "отмечено продавцом как «Решено»"
+
+    # Если в переписке вообще не было трения -> быстро clean
+    if not hard_disputes and not soft_disputes and not ai_escalated_waiting and not unanswered_buyer_msgs:
+        return "clean", "товар выдан, претензий нет"
+
+    # Если был сложный спор, продавец ответил вручную и покупатель замолчал — пробуем оценить через LLM (если доступно без тормозов)
+    llm_needed = bool(
+        (hard_disputes and seller_replied_after_hard and not unanswered_buyer_msgs)
+        or (ai_escalated_waiting and (has_neutral_ai_answer or unanswered_buyer_msgs))
+    )
+    if llm_needed:
+        llm_res = _llm_assess_support_dialog(oid, buyer, turns)
+        if llm_res is not None:
+            return llm_res
+
+    if hard_disputes:
+        if seller_sent_fix_after_hard and not seller_refused_after_hard and not unanswered_buyer_msgs:
+            return "clean", "продавец выдал замену/решение, возражений нет"
+        if seller_replied_after_hard:
+            return "dispute", "спор/возврат не подтверждён как решённый после ответа"
+        return "dispute", "спор/жалоба в переписке"
+    if soft_disputes:
         return "dispute", "спор/жалоба в переписке"
     if ai_escalated_waiting:
         return "dispute", "ИИ позвал продавца / ожидается разбор проблемы"
-    if not delivered:
-        return "ambiguous", "нет явной выдачи в переписке"
     if unanswered_buyer_msgs:
         return "ambiguous", f"неотвеченный вопрос покупателя: {unanswered_buyer_msgs[-1][:60]}"
     return "clean", "товар выдан, претензий нет"
@@ -1752,8 +1999,8 @@ _RE_REMINDER_COMPLAINT = re.compile(
 
 def _is_buyer_complaint(text: str) -> bool:
     t = text or ""
-    # вопрос ДО покупки («без бана?», «есть ли бан») — не претензия
-    if t.strip() and not _RE_PREDISP_QUESTION.sub("", t).strip(" ?!,.­"):
+    # вопрос ДО покупки («без бана?», «есть ли бан», «если ...?») — не претензия
+    if _is_hypothetical_or_precheck(t):
         return False
     return bool(
         _RE_REMINDER_COMPLAINT.search(t)
@@ -1792,7 +2039,7 @@ def _reminder_block_reason(msgs: list, my_id) -> str:
         return ""
     last_text, last_img = buyer_msgs[0]
     last = last_text.strip()
-    thanked = bool(_REMINDER_THANKS_RE.search(last)) or bool(_CLEAN_ACK_RE.match(last))
+    thanked = bool(_REMINDER_THANKS_RE.search(last)) or _is_resolution_ack(last)
     for idx, (text, is_img) in enumerate(buyer_msgs):
         if _is_buyer_complaint(text):
             if not thanked and idx <= 2:
@@ -1827,7 +2074,7 @@ def remind_unconfirmed() -> tuple[int, int]:
         paid = _order_paid_ts(order)
         if not buyer:
             continue
-        if reminders_last.get(f"{oid}:support_skip") or reminders_last.get(f"{oid}:support"):
+        if reminders_last.get(f"{oid}:support_skip_hard") or reminders_last.get(f"{oid}:support"):
             continue
         rem_cnt = int(reminders_last.get(f"{oid}:rem_count", 0))
         if REMINDER_MAX_PER_ORDER > 0 and rem_cnt >= REMINDER_MAX_PER_ORDER:
@@ -1935,7 +2182,7 @@ def check_support_tickets() -> list[str]:
     mature = []
     for order in orders:
         oid = str(order.id)
-        if reminders_last.get(f"{oid}:support_skip"):
+        if reminders_last.get(f"{oid}:support_skip_hard"):
             continue
         prev_sup = float(reminders_last.get(f"{oid}:support", 0) or 0)
         if prev_sup and now - prev_sup < retry_sec:
@@ -1966,22 +2213,36 @@ def check_support_tickets() -> list[str]:
     for paid, oid, buyer in mature:
         cat, reason = _classify_support_order(oid, buyer, dispute_oids)
         if cat == "dispute":
-            reminders_last[f"{oid}:support_skip"] = now
-            _save_reminders()
-            log.info("Поддержка: заказ #%s (%s) исключён из мульти-заявки (%s)", oid, buyer, reason)
-            events_out.append(f"⚠️ Заказ <b>#{oid}</b> ({esc(buyer)}) исключён из мульти-заявки: {esc(reason)}")
+            if _is_hard_support_dispute_reason(reason):
+                reminders_last[f"{oid}:support_skip_hard"] = now
+                reminders_last[f"{oid}:support_skip"] = now
+            sig = f"dispute:{reason[:70]}"
+            if reminders_last.get(f"{oid}:skip_sig") != sig:
+                reminders_last[f"{oid}:skip_sig"] = sig
+                _save_reminders()
+                log.info("Поддержка: заказ #%s (%s) исключён из мульти-заявки (%s)", oid, buyer, reason)
+                events_out.append(f"⚠️ Заказ <b>#{oid}</b> ({esc(buyer)}) исключён из мульти-заявки: {esc(reason)}")
+            else:
+                log.debug("Поддержка: заказ #%s (%s) всё ещё исключён (%s)", oid, buyer, reason)
             continue
 
         if cat != "clean" and not SUPPORT_INCLUDE_AMBIGUOUS:
-            log.info("Поддержка: заказ #%s (%s) отложен (%s) — неоднозначные не отправляются автоматически", oid, buyer, reason)
-            if not reminders_last.get(f"{oid}:ambiguous_notified"):
+            sig = f"{cat}:{reason[:70]}"
+            if reminders_last.get(f"{oid}:skip_sig") != sig and not reminders_last.get(f"{oid}:ambiguous_notified"):
+                reminders_last[f"{oid}:skip_sig"] = sig
                 reminders_last[f"{oid}:ambiguous_notified"] = now
                 _save_reminders()
+                log.info("Поддержка: заказ #%s (%s) отложен (%s) — неоднозначные не отправляются автоматически", oid, buyer, reason)
                 events_out.append(
                     f"⏸ Заказ <b>#{oid}</b> ({esc(buyer)}) НЕ отправлен в авто-тикет: {esc(reason)}. "
                     f"Ответь покупателю в чате, чтобы заказ не ушёл в арбитраж на 3–5 суток."
                 )
+            else:
+                log.debug("Поддержка: заказ #%s (%s) отложен (%s)", oid, buyer, reason)
             continue
+
+        for stale_k in (f"{oid}:skip_sig", f"{oid}:support_skip", f"{oid}:ambiguous_notified"):
+            reminders_last.pop(stale_k, None)
 
         # Если уже есть тикет «В ожидании» по этому заказу — отвечаем прямо в него
         wait_tid = waiting_by_oid.get(oid)

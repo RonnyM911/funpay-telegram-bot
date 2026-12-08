@@ -493,6 +493,188 @@ class TestSupportTicketClassificationAndFilter(unittest.TestCase):
             bot.reminders_last.update(orig_rem)
             bot.acc = orig_acc
 
+    def test_smart_dispute_resolution_and_false_positive_guards(self):
+        orig_acc = bot.acc
+        orig_notes = dict(bot.chat_notes)
+        orig_rem = dict(bot.reminders_last)
+        orig_llm = bot.LLM_ENABLED
+        try:
+            bot.LLM_ENABLED = 0
+            bot.chat_notes.clear()
+            bot.reminders_last.clear()
+
+            # 1. Подстрока «бан» в «банковской» и предпродажный вопрос «без бана?» не дают ложный dispute
+            html_bank = self._order_html([
+                ("оповещение", "Покупатель BankUser оплатил заказ #ORD_BANK."),
+                ("BankUser", "Аккаунт точно без бана?"),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник A Пароль B"),
+                ("BankUser", "Оплатил банковской картой, всё ок"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_bank),
+            )
+            cat_bank, _ = bot._classify_support_order("ORD_BANK", "BankUser", set())
+            self.assertEqual(cat_bank, "clean")
+
+            # 2. ИИ позвал продавца после жалобы, но покупатель сам разобрался и написал «всё зашёл, спасибо» -> clean
+            html_self_res = self._order_html([
+                ("оповещение", "Покупатель SelfRes оплатил заказ #ORD_SELF."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник A Пароль B"),
+                ("SelfRes", "Не могу войти, ошибка"),
+                ("Salomen3000", "[🤖 ИИ-помощник] Сейчас позову продавца, он уточнит детали!"),
+                ("SelfRes", "А всё, зашёл, спасибо работает"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_self_res),
+            )
+            cat_self, _ = bot._classify_support_order("ORD_SELF", "SelfRes", set())
+            self.assertEqual(cat_self, "clean")
+
+            # 3. Авто-подсказка AFTER_PAYMENT_TEXT НЕ считается живым ответом продавца
+            html_hint = self._order_html([
+                ("оповещение", "Покупатель HintUser оплатил заказ #ORD_HINT."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник A Пароль B"),
+                ("HintUser", "пароль не подходит"),
+                ("Salomen3000", bot.AFTER_PAYMENT_TEXT),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_hint),
+            )
+            cat_hint, _ = bot._classify_support_order("ORD_HINT", "HintUser", set())
+            self.assertEqual(cat_hint, "dispute")
+
+            # 4. Метка продавца done (#Решено) закрывает старую эскалацию ИИ, если новее её нет жалоб
+            bot.chat_notes["chat:999"] = {"name": "Pronixer6767", "note": "", "tag": "done", "ts": 2_000_000_000.0}
+            html_done = self._order_html([
+                ("оповещение", "Покупатель Pronixer6767 оплатил заказ #F2632GUH."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник A Пароль B"),
+                ("Pronixer6767", "где имущество?"),
+                ("Salomen3000", "[🤖 ИИ-помощник] Сейчас позову продавца!"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_done),
+            )
+            cat_done, _ = bot._classify_support_order("F2632GUH", "Pronixer6767", set())
+            self.assertEqual(cat_done, "clean")
+            bot.chat_notes.clear()
+
+            # 5. Продавец выдал замену при жалобе -> clean; при отказе в возврате -> dispute
+            html_repl = self._order_html([
+                ("оповещение", "Покупатель ReplUser оплатил заказ #ORD_REPL."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник A Пароль B"),
+                ("ReplUser", "аккаунт в бане верните деньги"),
+                ("Salomen3000", "Выдал замену! Ник: NewUser Пароль: NewPass"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_repl),
+            )
+            cat_repl, _ = bot._classify_support_order("ORD_REPL", "ReplUser", set())
+            self.assertEqual(cat_repl, "clean")
+
+            html_refuse = self._order_html([
+                ("оповещение", "Покупатель RefUser оплатил заказ #ORD_REF."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник A Пароль B"),
+                ("RefUser", "Закинь возырат пш"),
+                ("Salomen3000", "Возврата нет, отказ в возврате"),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_refuse),
+            )
+            cat_ref, _ = bot._classify_support_order("ORD_REF", "RefUser", set())
+            self.assertEqual(cat_ref, "dispute")
+
+            # 6. Обычный (не эскалационный) ответ ИИ на нейтральный вопрос закрывает ambiguous -> clean
+            html_ai_ok = self._order_html([
+                ("оповещение", "Покупатель AskUser оплатил заказ #ORD_AIOK."),
+                ("Salomen3000", "Данные от твоего аккаунта: Ник A Пароль B"),
+                ("AskUser", "А какой это сервер?"),
+                ("Salomen3000", "[🤖 ИИ-помощник] Сервер указан в данных — ARZAMAS."),
+            ])
+            bot.acc = SimpleNamespace(
+                username="Salomen3000",
+                get_order=lambda oid: SimpleNamespace(review=None, html=html_ai_ok),
+            )
+            cat_aiok, _ = bot._classify_support_order("ORD_AIOK", "AskUser", set())
+            self.assertEqual(cat_aiok, "clean")
+        finally:
+            bot.LLM_ENABLED = orig_llm
+            bot.chat_notes.clear()
+            bot.chat_notes.update(orig_notes)
+            bot.reminders_last.clear()
+            bot.reminders_last.update(orig_rem)
+            bot.acc = orig_acc
+
+    def test_check_support_tickets_rechecks_resolved_dispute_without_spam(self):
+        orig_acc = bot.acc
+        orig_rem = dict(bot.reminders_last)
+        orig_inc = bot.SUPPORT_INCLUDE_AMBIGUOUS
+        submitted: list[dict] = []
+
+        class _FakeTicketSess:
+            def __init__(self):
+                self.headers = {}
+
+            def get(self, url, timeout=15):
+                return SimpleNamespace(status_code=200, content=b'<input name="ticket[_token]" value="tok123">')
+
+            def post(self, url, data=None, timeout=15):
+                submitted.append(dict(data or {}))
+                return SimpleNamespace(status_code=200, content=b"{}")
+
+        try:
+            bot.SUPPORT_INCLUDE_AMBIGUOUS = False
+            bot.reminders_last.clear()
+            paid_ts = 1_000_000.0
+            now_ts = paid_ts + 30 * 3600
+            orders = [
+                SimpleNamespace(id="REC11111", buyer_username="BuyerR", html="", date=None),
+                SimpleNamespace(id="EXT22222", buyer_username="BuyerE", html="", date=None),
+            ]
+            bot.acc = SimpleNamespace(username="Salomen3000", get_sells=lambda state="paid": (None, orders))
+            fake_s = _FakeTicketSess()
+            stage = {"rec_clean": False}
+
+            def _fake_cls(oid, buyer, disp):
+                if oid == "EXT22222":
+                    return "dispute", "уже есть тикет/арбитраж"
+                return ("clean", "проблема решена") if stage["rec_clean"] else ("dispute", "спор/жалоба в переписке")
+
+            with patch.object(bot.time, "time", return_value=now_ts), \
+                 patch.object(bot, "_order_paid_ts", return_value=paid_ts), \
+                 patch.object(bot, "_support_session", return_value=(fake_s, lambda _: None)), \
+                 patch.object(bot, "_inspect_support_tickets", return_value=(set(), {}, {"EXT22222"})), \
+                 patch.object(bot, "_save_reminders", lambda: None), \
+                 patch.object(bot, "_ticket_list_ids", side_effect=[{100}, {100, 102}]), \
+                 patch.object(bot, "_classify_support_order", side_effect=_fake_cls):
+                ev1 = bot.check_support_tickets()
+                self.assertEqual(len(submitted), 0)
+                self.assertTrue(bot.reminders_last.get("EXT22222:support_skip_hard"))
+                self.assertFalse(bot.reminders_last.get("REC11111:support_skip_hard"))
+                self.assertEqual(len(ev1), 2)
+
+                # Повторный прогон при неизменном статусе — не спамит повторно
+                ev2 = bot.check_support_tickets()
+                self.assertEqual(ev2, [])
+
+                # Спор решён -> REC11111 автоматически уходит в тикет, EXT22222 по-прежнему пропущен
+                stage["rec_clean"] = True
+                ev3 = bot.check_support_tickets()
+                self.assertEqual(len(submitted), 1)
+                self.assertEqual(submitted[0]["ticket[fields][2]"], "REC11111")
+                self.assertNotIn("EXT22222", submitted[0]["ticket[fields][2]"])
+                self.assertTrue(any("REC11111" in e for e in ev3))
+        finally:
+            bot.SUPPORT_INCLUDE_AMBIGUOUS = orig_inc
+            bot.reminders_last.clear()
+            bot.reminders_last.update(orig_rem)
+            bot.acc = orig_acc
+
 
 class TestMiniAppFixes(unittest.TestCase):
     def test_load_balance_supports_balance_object(self):
