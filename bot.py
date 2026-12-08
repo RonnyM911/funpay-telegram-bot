@@ -2522,6 +2522,93 @@ def _blru_publish_now(fp_key: str | None = None, custom_price: int | None = None
     return out
 
 
+async def hostvds_sniper_loop():
+    """24/7 фоновый мониторинг HostVDS США ($0.99/мес) на сервере Kerit (работает даже при выключенном ПК)."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    sess_file = os.path.join(base_dir, ".hostvds_session.json")
+    if not os.path.isfile(sess_file):
+        return
+    tools_dir = os.path.join(base_dir, "tools")
+    for p in (base_dir, tools_dir):
+        if os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+    try:
+        import hostvds_us_sniper as _hv
+    except Exception as e:
+        log.warning("HostVDS снайпер не подключён: %s", e)
+        return
+
+    from pathlib import Path as _Path
+    state_file = _Path(base_dir) / "hostvds_acquired_server.json"
+    if state_file.is_file():
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+            if st.get("status") in ("purchased", "purchase_attempted"):
+                log.info("HostVDS снайпер: сервер уже зафиксирован (%s) — 24/7 мониторинг не требуется.", st.get("status"))
+                return
+        except Exception:
+            pass
+
+    await asyncio.sleep(8.0)
+    try:
+        client = _hv.HostVdsClient(_Path(sess_file))
+        cust = await asyncio.to_thread(client.get_customer)
+        if not cust:
+            log.warning("HostVDS снайпер: сессия в .hostvds_session.json не авторизована на Kerit!")
+            return
+        await asyncio.to_thread(client.save_cookies)
+        if int(cust.get("meta_active_services") or 0) > 0:
+            log.info("HostVDS снайпер: на аккаунте уже есть активный сервер — мониторинг остановлен.")
+            return
+        log.info(
+            "HostVDS 24/7 снайпер запущен: баланс $%.2f / €%.2f, целей=%s",
+            float(cust.get("balance") or 0),
+            float(cust.get("balance_eur") or 0),
+            ",".join(_hv.TARGET_US_REGIONS),
+        )
+    except Exception as e:
+        log.warning("HostVDS снайпер не смог стартовать: %s", e)
+        return
+
+    flags: dict[str, bool] = {"auth_alerted": False}
+    last_auth_check = time.time()
+    while True:
+        notices: list[str] = []
+        try:
+            status = await asyncio.to_thread(
+                _hv.run_once,
+                client,
+                state_file,
+                None,
+                log,
+                False,
+                flags,
+                notices.append,
+            )
+            for msg in notices:
+                try:
+                    await notify(esc(msg))
+                except Exception:
+                    pass
+            if status in ("purchased", "aborted"):
+                break
+            if time.time() - last_auth_check >= 900:
+                c = await asyncio.to_thread(client.get_customer)
+                last_auth_check = time.time()
+                if c:
+                    flags["auth_alerted"] = False
+                    await asyncio.to_thread(client.save_cookies)
+                elif not flags["auth_alerted"]:
+                    flags["auth_alerted"] = True
+                    try:
+                        await notify("⚠️ Сессия HostVDS на Kerit протухла! Открой hostvds.com на ПК и обнови .hostvds_session.json.")
+                    except Exception:
+                        pass
+        except Exception as e:
+            log.warning("HostVDS снайпер ошибка цикла: %s", e)
+        await asyncio.sleep(25 + (int(time.time() * 10) % 5))
+
+
 async def blru_autolist_loop():
     """24/7 цикл проверки удаления купленных лотов и автовыставления из очереди BlRu."""
     global _blru_event, _blru_loop_ref
@@ -10529,6 +10616,9 @@ async def main():
     # 24/7 автовыставление аккаунтов BlRu (очередь, удаление проданных, слоты)
     if blru_manager is not None:
         asyncio.create_task(blru_autolist_loop())
+
+    # 24/7 снайпер HostVDS $0.99 (работает на сервере даже при выключенном ПК)
+    asyncio.create_task(hostvds_sniper_loop())
 
     # Встроенный HTTP/TLS API-сервер для Telegram Mini App (нефатальный)
     if WEBAPP_ENABLED and WEBAPP_PROXY_SECRET:
