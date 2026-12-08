@@ -602,6 +602,28 @@ class TestSupportTicketClassificationAndFilter(unittest.TestCase):
             )
             cat_aiok, _ = bot._classify_support_order("ORD_AIOK", "AskUser", set())
             self.assertEqual(cat_aiok, "clean")
+
+            # 7. Реальный автор «Liam арбитраж 02.12.26» распознаётся как арбитраж (hard skip),
+            # а «Mark поддержка 01.12.26» с запросом подтверждения не ломает clean-статус
+            html_arb = self._order_html([
+                ("оповещение", "Покупатель Bonam оплатил заказ #ORD_ARB."),
+                ("Salomen3000", "Данные: Ник A Пароль B"),
+                ("Mark поддержка 01.12.26", "От продавца поступил запрос на подтверждение заказа. Ваш заказ передан на рассмотрение."),
+                ("Liam арбитраж 02.12.26", "Здравствуйте. Друзья, как я вижу, у вас возникла спорная ситуация. Меня назначили ответственным за её разрешение."),
+            ])
+            bot.acc = SimpleNamespace(username="Salomen3000", get_order=lambda oid: SimpleNamespace(review=None, html=html_arb))
+            cat_arb, rsn_arb = bot._classify_support_order("ORD_ARB", "Bonam", set())
+            self.assertEqual(cat_arb, "dispute")
+            self.assertTrue(bot._is_hard_support_dispute_reason(rsn_arb))
+
+            html_wait_sup = self._order_html([
+                ("оповещение", "Покупатель Good2 оплатил заказ #ORD_WS."),
+                ("Salomen3000", "Данные: Ник A Пароль B"),
+                ("Mark поддержка 01.12.26", "От продавца поступил запрос на подтверждение заказа. Ваш заказ передан на рассмотрение."),
+            ])
+            bot.acc = SimpleNamespace(username="Salomen3000", get_order=lambda oid: SimpleNamespace(review=None, html=html_wait_sup))
+            cat_ws, _ = bot._classify_support_order("ORD_WS", "Good2", set())
+            self.assertEqual(cat_ws, "clean")
         finally:
             bot.LLM_ENABLED = orig_llm
             bot.chat_notes.clear()

@@ -1731,8 +1731,22 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
             turns.append({"role": "admin_confirm", "text": txt, "ts": msg_ts, "is_img": False})
             continue
 
-        if cur_author.startswith(("funpay", "support", "поддержка", "арбитраж", "администратор")) or re.match(r"^(?:администратор|модератор)\b", low_txt):
-            if _HARD_DISPUTE_RE.search(txt) or _SUPPORT_DISPUTE_RE.search(txt):
+        is_staff_author = bool(
+            re.search(r"\b(?:funpay|support|поддержка|арбитраж|модератор|администратор)\b", cur_author)
+            or re.match(r"^(?:администратор|модератор)\b", low_txt)
+        )
+        if is_staff_author:
+            # Уведомление поддержки о нашем тикете «передан на рассмотрение» — это не жалоба покупателя
+            if "от продавца поступил запрос на подтверждение" in low_txt:
+                continue
+            if (
+                re.search(r"\bарбитраж\b", cur_author)
+                or "спорная ситуация" in low_txt
+                or "ответственным за её разрешение" in low_txt
+                or "ответственным за ее разрешение" in low_txt
+                or _HARD_DISPUTE_RE.search(txt)
+                or _SUPPORT_DISPUTE_RE.search(txt)
+            ):
                 return "dispute", "сообщение поддержки/арбитража в чате"
             continue
 
