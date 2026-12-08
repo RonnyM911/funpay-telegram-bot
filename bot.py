@@ -1704,9 +1704,11 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
     cur_author = ""
 
     for el in soup.select(".chat-msg-item"):
-        auth_el = el.select_one(".chat-msg-author-link, .chat-msg-author-label")
-        if auth_el:
-            cur_author = " ".join(auth_el.get_text(" ", strip=True).split()).lower()
+        auth_els = el.select(".chat-msg-author-link, .chat-msg-author-label")
+        if auth_els:
+            cur_author = " ".join(
+                " ".join(x.get_text(" ", strip=True) for x in auth_els).split()
+            ).lower()
         body_el = el.select_one(".chat-msg-text")
         txt = " ".join((body_el or el).get_text(" ", strip=True).split())
         if not txt and not el.select_one("img, a[href*='sfunpay.com']"):

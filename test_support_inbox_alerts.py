@@ -605,12 +605,14 @@ class TestSupportTicketClassificationAndFilter(unittest.TestCase):
 
             # 7. Реальный автор «Liam арбитраж 02.12.26» распознаётся как арбитраж (hard skip),
             # а «Mark поддержка 01.12.26» с запросом подтверждения не ломает clean-статус
-            html_arb = self._order_html([
-                ("оповещение", "Покупатель Bonam оплатил заказ #ORD_ARB."),
-                ("Salomen3000", "Данные: Ник A Пароль B"),
-                ("Mark поддержка 01.12.26", "От продавца поступил запрос на подтверждение заказа. Ваш заказ передан на рассмотрение."),
-                ("Liam арбитраж 02.12.26", "Здравствуйте. Друзья, как я вижу, у вас возникла спорная ситуация. Меня назначили ответственным за её разрешение."),
-            ])
+            html_arb = (
+                '<html><body>'
+                '<div class="chat-msg-item"><div class="chat-msg-author-link">оповещение</div><div class="chat-msg-text">Покупатель Bonam оплатил заказ #ORD_ARB.</div></div>'
+                '<div class="chat-msg-item"><div class="chat-msg-author-link">Salomen3000</div><div class="chat-msg-text">Данные: Ник A Пароль B</div></div>'
+                '<div class="chat-msg-item"><div class="media-user-name"><a class="chat-msg-author-link">Mark</a> <span class="chat-msg-author-label">поддержка</span></div><div class="chat-msg-text">От продавца поступил запрос на подтверждение заказа. Ваш заказ передан на рассмотрение.</div></div>'
+                '<div class="chat-msg-item"><div class="media-user-name"><a class="chat-msg-author-link">Liam</a> <span class="chat-msg-author-label">арбитраж</span></div><div class="chat-msg-text">Здравствуйте. Друзья, как я вижу, у вас возникла спорная ситуация. Меня назначили ответственным за её разрешение.</div></div>'
+                '</body></html>'
+            )
             bot.acc = SimpleNamespace(username="Salomen3000", get_order=lambda oid: SimpleNamespace(review=None, html=html_arb))
             cat_arb, rsn_arb = bot._classify_support_order("ORD_ARB", "Bonam", set())
             self.assertEqual(cat_arb, "dispute")
