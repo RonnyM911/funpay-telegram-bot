@@ -1344,7 +1344,17 @@
     state.topAvatarSig = `${state.activeChatName}|${state.activeChatAvatar}`;
     state.activeChatMsgs = [];
     state.activeChatSig = "";
-    state.activeChatNote = null;
+    state.activeChatNote = cachedHit ? { note: cachedHit.note || "", tag: cachedHit.tag || "", tag_label: cachedHit.tag_label || "" } : null;
+    state.activeChatMeta = {
+      banned: Boolean(cachedHit?.banned),
+      ai_paused_sec: 0,
+      ai_muted_sec: 0,
+      escalated: Boolean(cachedHit?.escalated),
+      note: cachedHit?.note || "",
+      tag: cachedHit?.tag || "",
+      tag_label: cachedHit?.tag_label || "",
+      tag_emoji: cachedHit?.tag_emoji || "",
+    };
     state.pendingImages = [];
     state.justSent = [];
 
@@ -1653,6 +1663,16 @@
       if (data.ai_muted_sec > 0) subParts.push(`AI замьючен`);
       if (data.banned) subParts.push("Забанен");
       state.activeChatNote = { note: data.note || "", tag: data.tag || "", tag_label: data.tag_label || "" };
+      state.activeChatMeta = {
+        banned: Boolean(data.banned),
+        ai_paused_sec: Number(data.ai_paused_sec || 0),
+        ai_muted_sec: Number(data.ai_muted_sec || 0),
+        escalated: Boolean(data.escalated),
+        note: data.note || "",
+        tag: data.tag || "",
+        tag_label: data.tag_label || "",
+        tag_emoji: data.tag_emoji || "",
+      };
       topTitle.textContent = state.activeChatName;
       topSub.textContent = subParts.join(" • ") || "FunPay чат";
 
@@ -1705,16 +1725,76 @@
     }
   }
 
+  function syncChatBanCache(chatId, isBanned) {
+    const cidNum = Number(chatId);
+    if (state.activeChatMeta) state.activeChatMeta.banned = Boolean(isBanned);
+    if (Array.isArray(state.chats)) {
+      state.chats = state.chats.map((c) => (Number(c.id) === cidNum ? { ...c, banned: Boolean(isBanned) } : c));
+    }
+    const cachedChat = getCached(`chat:${chatId}`);
+    if (cachedChat && typeof cachedChat === "object") {
+      cachedChat.banned = Boolean(isBanned);
+      setCached(`chat:${chatId}`, cachedChat);
+    }
+    invalidateCachePrefix("chats:");
+  }
+
   function openChatActionsModal(chatId, buyerName) {
+    const cachedChat = getCached(`chat:${chatId}`) || {};
+    const listHit = (state.chats || []).find((x) => Number(x.id) === Number(chatId)) || {};
+    const meta = {
+      banned: Boolean(state.activeChatMeta?.banned ?? cachedChat.banned ?? listHit.banned),
+      ai_paused_sec: Number(state.activeChatMeta?.ai_paused_sec ?? cachedChat.ai_paused_sec ?? 0),
+      ai_muted_sec: Number(state.activeChatMeta?.ai_muted_sec ?? cachedChat.ai_muted_sec ?? 0),
+      escalated: Boolean(state.activeChatMeta?.escalated ?? cachedChat.escalated),
+      note: state.activeChatMeta?.note ?? state.activeChatNote?.note ?? cachedChat.note ?? "",
+      tag: state.activeChatMeta?.tag ?? state.activeChatNote?.tag ?? cachedChat.tag ?? "",
+      tag_label: state.activeChatMeta?.tag_label ?? state.activeChatNote?.tag_label ?? cachedChat.tag_label ?? "",
+      tag_emoji: state.activeChatMeta?.tag_emoji ?? cachedChat.tag_emoji ?? "",
+    };
+    const isPaused = meta.ai_paused_sec > 0;
+    const isMuted = meta.ai_muted_sec > 0;
+    const hasNote = Boolean((meta.note || "").trim() || meta.tag);
+    const pills = [];
+    if (meta.banned) pills.push(`<span class="action-pill danger">🚫 Покупатель в бане</span>`);
+    if (isPaused) pills.push(`<span class="action-pill warn">⏸ Пауза AI (${Math.ceil(meta.ai_paused_sec / 60)} мин)</span>`);
+    if (isMuted) pills.push(`<span class="action-pill warn">🔇 AI замьючен (${Math.ceil(meta.ai_muted_sec / 60)} мин)</span>`);
+    if (!meta.banned && !isPaused && !isMuted) pills.push(`<span class="action-pill ok">🟢 AI активен</span>`);
+    if (meta.escalated) pills.push(`<span class="action-pill danger">🆘 Зовёт продавца</span>`);
+    if (hasNote) {
+      const tagTxt = meta.tag ? `${meta.tag_emoji || "🏷"} ${esc(meta.tag_label || NOTE_TAG_LABEL[meta.tag] || meta.tag)}` : "📝 Есть заметка";
+      pills.push(`<span class="action-pill">${tagTxt}</span>`);
+    }
+
+    const aiPausedOrMuted = isPaused || isMuted || meta.escalated;
+    const banBtnClass = meta.banned ? "btn success" : "btn danger";
+    const banBtnText = meta.banned ? "✅ Разбанить покупателя" : "🚫 Забанить покупателя";
+    const banHint = meta.banned
+      ? "Сейчас бот игнорирует сообщения и не шлёт уведомления по этому покупателю."
+      : "После бана бот перестанет отвечать этому покупателю и присылать уведомления.";
+
     openModal(`Действия — ${buyerName}`, `
-      <div style="display:flex;flex-direction:column;gap:8px">
-        <button class="btn secondary" id="btn-chat-note">📝 Заметка / метка по чату</button>
-        <button class="btn secondary" id="btn-chat-refund">💸 Вернуть деньги (последний заказ)</button>
-        <button class="btn secondary" data-ai="pause">⏸ Пауза AI в этом чате (30 мин)</button>
-        <button class="btn secondary" data-ai="resume">▶️ Включить / сбросить паузу AI</button>
-        <button class="btn secondary" data-ai="mute">🔇 Замьютить AI на 1 час</button>
-        <button class="btn danger" id="btn-ban-toggle">🚫 Забанить покупателя</button>
-        <a class="btn secondary" style="text-align:center;text-decoration:none" target="_blank" href="https://funpay.com/chat/?node=${chatId}">🔗 Открыть на FunPay</a>
+      <div class="action-status-bar">${pills.join("")}</div>
+      <div class="action-section">
+        <div class="action-section-title">🤖 Автоответчик AI</div>
+        <div class="action-grid-2">
+          <button class="btn secondary ${isPaused ? "is-active" : ""}" data-ai="pause">⏸ Пауза 30 мин</button>
+          <button class="btn secondary ${isMuted ? "is-active" : ""}" data-ai="mute">🔇 Мьют 1 час</button>
+        </div>
+        <button class="btn ${aiPausedOrMuted ? "success" : "secondary"}" style="margin-top:8px" data-ai="resume">▶️ Включить / сбросить паузу AI</button>
+      </div>
+      <div class="action-section">
+        <div class="action-section-title">💬 Чат и заказы</div>
+        <div class="action-grid-2">
+          <button class="btn secondary ${hasNote ? "is-active" : ""}" id="btn-chat-note">📝 ${hasNote ? "Изм. заметку" : "Заметка / метка"}</button>
+          <button class="btn secondary" id="btn-chat-refund">💸 Возврат заказа</button>
+        </div>
+        <a class="btn secondary" style="margin-top:8px;text-align:center;text-decoration:none" target="_blank" href="https://funpay.com/chat/?node=${chatId}">🔗 Открыть переписку на FunPay</a>
+      </div>
+      <div class="action-section">
+        <div class="action-section-title">🛡 Модерация</div>
+        <button class="${banBtnClass}" id="btn-ban-toggle">${banBtnText}</button>
+        <div class="action-hint">${banHint}</div>
       </div>`, (body) => {
       $("btn-chat-note").onclick = () => {
         const cur = state.activeChatNote || {};
@@ -1723,21 +1803,38 @@
       $("btn-chat-refund").onclick = () => openLastOrderRefundModal(chatId, buyerName);
       body.querySelectorAll("[data-ai]").forEach((b) => {
         b.onclick = async () => {
+          b.disabled = true;
           try {
-            await api(`/api/chats/${chatId}/ai`, { method: "POST", body: { action: b.dataset.ai } });
-            toast("✅ Обновлено");
+            const act = b.dataset.ai;
+            const res = await api(`/api/chats/${chatId}/ai`, { method: "POST", body: { action: act } });
+            if (state.activeChatMeta && res) {
+              state.activeChatMeta.ai_paused_sec = Number(res.ai_paused_sec || 0);
+              state.activeChatMeta.ai_muted_sec = Number(res.ai_muted_sec || 0);
+              if (act === "resume") state.activeChatMeta.escalated = false;
+            }
+            toast(act === "resume" ? "▶️ AI снова активен" : act === "pause" ? "⏸ AI на паузе 30 мин" : "🔇 AI замьючен на 1 час");
             closeModal();
             refreshActiveChat(false);
-          } catch (e) { toast(`⚠️ ${e.message}`); }
+          } catch (e) {
+            b.disabled = false;
+            toast(`⚠️ ${e.message}`);
+          }
         };
       });
       $("btn-ban-toggle").onclick = async () => {
+        const btn = $("btn-ban-toggle");
+        const targetBanned = !meta.banned;
+        if (btn) btn.disabled = true;
         try {
-          await api(`/api/chats/${chatId}/ban`, { method: "POST", body: { banned: true, name: buyerName } });
-          toast("🚫 Забанен");
+          await api(`/api/chats/${chatId}/ban`, { method: "POST", body: { banned: targetBanned, name: buyerName } });
+          syncChatBanCache(chatId, targetBanned);
+          toast(targetBanned ? "🚫 Покупатель забанен" : "✅ Покупатель разбанен");
           closeModal();
           refreshActiveChat(false);
-        } catch (e) { toast(`⚠️ ${e.message}`); }
+        } catch (e) {
+          if (btn) btn.disabled = false;
+          toast(`⚠️ ${e.message}`);
+        }
       };
     });
   }

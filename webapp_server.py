@@ -2331,7 +2331,13 @@ class MiniAppServer:
                 reset_fn(chat_id)
         else:
             raise ValueError(f"Неизвестное действие AI: {action}")
-        return {"action": action, "chat_id": chat_id}
+        self._invalidate("chats:", "chats_analysis")
+        return {
+            "action": action,
+            "chat_id": chat_id,
+            "ai_paused_sec": max(0, int(pause_map.get(chat_id, 0) - now)),
+            "ai_muted_sec": max(0, int(mute_map.get(chat_id, 0) - now)),
+        }
 
     async def _api_chat_ban(self, chat_id: int, banned: bool, name: str = "") -> dict:
         ban_fn = self.ctx.get("set_chat_ban")
@@ -2343,6 +2349,7 @@ class MiniAppServer:
                 bans[str(chat_id)] = name or self.ctx.get("chat_names", {}).get(chat_id, str(chat_id))
             else:
                 bans.pop(str(chat_id), None)
+        self._invalidate("chats:", "chats_analysis")
         return {"chat_id": chat_id, "banned": banned}
 
     # ---- Orders ----

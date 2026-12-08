@@ -1554,6 +1554,37 @@ class TestMiniAppFixes(unittest.TestCase):
             self.assertAlmostEqual(b_zero["rub"], 0.0)
         asyncio.run(_check())
 
+    def test_chat_ban_unban_and_ai_action_invalidate_cache(self):
+        import asyncio
+        bans = {}
+        srv = ws.MiniAppServer({
+            "bans": bans,
+            "set_chat_ban": lambda cid, b, nm="": bans.__setitem__(str(cid), nm or str(cid)) if b else bans.pop(str(cid), None),
+            "_ai_manual_pause_until": {},
+            "_ai_muted_until": {},
+            "_ai_escalated": {},
+        })
+
+        async def _run():
+            srv._cache["chats:all"] = (9999999999.0, [])
+            srv._cache["chats_analysis"] = (9999999999.0, {})
+            r_ban = await srv._api_chat_ban(777, True, "ROPZ3737")
+            self.assertTrue(r_ban["banned"])
+            self.assertEqual(bans.get("777"), "ROPZ3737")
+            self.assertNotIn("chats:all", srv._cache)
+            self.assertNotIn("chats_analysis", srv._cache)
+
+            r_unban = await srv._api_chat_ban(777, False, "ROPZ3737")
+            self.assertFalse(r_unban["banned"])
+            self.assertNotIn("777", bans)
+
+            r_pause = await srv._api_chat_ai_action(777, "pause")
+            self.assertGreater(r_pause["ai_paused_sec"], 1700)
+            r_res = await srv._api_chat_ai_action(777, "resume")
+            self.assertEqual(r_res["ai_paused_sec"], 0)
+            self.assertEqual(r_res["ai_muted_sec"], 0)
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
