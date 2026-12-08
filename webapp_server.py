@@ -1157,54 +1157,84 @@ class MiniAppServer:
             "server_time": int(time.time()),
         }
 
-    def _remember_balance(self, bal: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _bal_has_value(bal: dict[str, Any] | None) -> bool:
+        if not isinstance(bal, dict):
+            return False
+        return any(float(bal.get(k, 0) or 0) > 0 for k in ("rub", "usd", "eur", "avail_rub"))
+
+    def _remember_balance(self, bal: dict[str, Any], *, confirmed_zero: bool = False) -> dict[str, Any]:
         out = dict(bal)
-        out.setdefault("ok", True)
-        out["stale"] = False
-        self._last_good_balance = out
-        return out
+        if self._bal_has_value(out):
+            out["ok"] = True
+            out["stale"] = False
+            out.pop("confirmed_zero", None)
+            self._last_good_balance = out
+            return out
+        if confirmed_zero:
+            out["ok"] = True
+            out["stale"] = False
+            out["confirmed_zero"] = True
+            self._last_good_balance = out
+            return out
+        if self._last_good_balance is not None and self._bal_has_value(self._last_good_balance):
+            return {**self._last_good_balance, "stale": True}
+        return {"rub": 0.0, "usd": 0.0, "eur": 0.0, "avail_rub": 0.0, "ok": False, "stale": True}
 
     async def _load_balance_cached(self, ttl: float = 15.0, stale_ttl: float = 90.0, force: bool = False) -> dict:
         val = await self._cached_swr("balance", ttl, stale_ttl, self._load_balance, force=force)
         # Никогда не залипаем на stale / временном 0.00 ₽ в кэше
-        if isinstance(val, dict) and (val.get("stale") or not val.get("ok")):
+        if isinstance(val, dict) and (val.get("stale") or not val.get("ok") or (not self._bal_has_value(val) and not val.get("confirmed_zero"))):
             self._cache.pop("balance", None)
         return val
 
-    def _balance_from_html_safe(self, html_text: str) -> dict | None:
+    def _extract_raw_balance_from_html(self, html_text: str) -> dict[str, Any] | None:
         parse_fn = self.ctx.get("_parse_balance_from_html")
         if callable(parse_fn):
             try:
                 bobj = parse_fn(html_text)
                 if bobj is not None:
-                    return self._remember_balance({
+                    return {
                         "rub": float(getattr(bobj, "total_rub", 0) or 0),
                         "usd": float(getattr(bobj, "total_usd", 0) or 0),
                         "eur": float(getattr(bobj, "total_eur", 0) or 0),
                         "avail_rub": float(getattr(bobj, "available_rub", 0) or 0),
-                    })
+                    }
             except Exception:
                 pass
         try:
             soup = BeautifulSoup(html_text or "", "html.parser")
             if not soup.find("div", {"class": "user-link-name"}):
                 return None
-            el = soup.select_one(".balances-value, span.badge-balance")
-            if el:
+            els = list(soup.select(".balances-value")) + list(soup.select("span.badge-balance"))
+            ordered_els = sorted(
+                els,
+                key=lambda el: (0 if ("₽" in el.get_text(" ", strip=True) or "р" in el.get_text(" ", strip=True).lower()) else 1),
+            )
+            for el in ordered_els:
                 raw_txt = el.get_text(" ", strip=True).replace("\xa0", " ").replace(" ", "")
+                if ("$" in raw_txt or "€" in raw_txt) and "₽" not in raw_txt:
+                    continue
                 m = re.search(r"(\d+(?:[.,]\d+)?)", raw_txt)
                 if m:
                     rub = float(m.group(1).replace(",", "."))
-                    return self._remember_balance({"rub": rub, "usd": 0.0, "eur": 0.0, "avail_rub": rub})
+                    return {"rub": rub, "usd": 0.0, "eur": 0.0, "avail_rub": rub}
         except Exception:
             pass
         return None
+
+    def _balance_from_html_safe(self, html_text: str) -> dict | None:
+        raw = self._extract_raw_balance_from_html(html_text)
+        if raw is None:
+            return None
+        return self._remember_balance(raw, confirmed_zero=False)
 
     async def _load_balance(self) -> dict:
         acc = self._acc()
         if not acc:
             return dict(self._last_good_balance, stale=True) if self._last_good_balance else {"rub": 0.0, "usd": 0.0, "eur": 0.0, "ok": False, "stale": True}
         b = None
+        saw_zero = False
         fn = self.ctx.get("_get_balance_safe")
         if callable(fn):
             try:
@@ -1213,33 +1243,44 @@ class MiniAppServer:
                 b = None
         if b is not None:
             if isinstance(b, (int, float)):
-                return self._remember_balance({"rub": float(b), "usd": 0.0, "eur": 0.0})
-            return self._remember_balance({
-                "rub": float(getattr(b, "total_rub", 0) or 0),
-                "usd": float(getattr(b, "total_usd", 0) or 0),
-                "eur": float(getattr(b, "total_eur", 0) or 0),
-                "avail_rub": float(getattr(b, "available_rub", 0) or 0),
-            })
+                raw_b = {"rub": float(b), "usd": 0.0, "eur": 0.0}
+            else:
+                raw_b = {
+                    "rub": float(getattr(b, "total_rub", 0) or 0),
+                    "usd": float(getattr(b, "total_usd", 0) or 0),
+                    "eur": float(getattr(b, "total_eur", 0) or 0),
+                    "avail_rub": float(getattr(b, "available_rub", 0) or 0),
+                }
+            if self._bal_has_value(raw_b):
+                return self._remember_balance(raw_b)
+            saw_zero = True
         try:
             r_bal = await asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True)
-            parsed = self._balance_from_html_safe(r_bal.content.decode("utf-8", "replace"))
-            if parsed is not None:
-                return parsed
+            raw_parsed = self._extract_raw_balance_from_html(r_bal.content.decode("utf-8", "replace"))
+            if raw_parsed is not None:
+                if self._bal_has_value(raw_parsed):
+                    return self._remember_balance(raw_parsed)
+                if saw_zero or self._last_good_balance is None:
+                    return self._remember_balance(raw_parsed, confirmed_zero=True)
         except Exception:
             pass
         try:
             bobj = await asyncio.to_thread(acc.get_balance)
             if bobj is not None:
-                return self._remember_balance({
+                raw_obj = {
                     "rub": float(getattr(bobj, "total_rub", getattr(bobj, "rub", 0)) or 0),
                     "usd": float(getattr(bobj, "total_usd", getattr(bobj, "usd", 0)) or 0),
                     "eur": float(getattr(bobj, "total_eur", getattr(bobj, "eur", 0)) or 0),
                     "avail_rub": float(getattr(bobj, "available_rub", 0) or 0),
-                })
+                }
+                if self._bal_has_value(raw_obj):
+                    return self._remember_balance(raw_obj)
         except Exception:
             pass
-        if self._last_good_balance is not None:
+        if self._last_good_balance is not None and self._bal_has_value(self._last_good_balance):
             return {**self._last_good_balance, "stale": True}
+        if saw_zero:
+            return self._remember_balance({"rub": 0.0, "usd": 0.0, "eur": 0.0, "avail_rub": 0.0}, confirmed_zero=True)
         return {"rub": 0.0, "usd": 0.0, "eur": 0.0, "ok": False, "stale": True}
 
     # ---- Chats ----
@@ -3026,6 +3067,23 @@ class MiniAppServer:
 
     # ---- Profile, Finance & Bot Controls ----
 
+    def _balance_unhealthy(self, bal: dict[str, Any] | None) -> bool:
+        return (
+            not isinstance(bal, dict)
+            or bool(bal.get("stale"))
+            or not bal.get("ok")
+            or (not self._bal_has_value(bal) and not bal.get("confirmed_zero"))
+        )
+
+    def _resolve_html_balance_fallback(self, bal: dict[str, Any] | None, html_text: str) -> dict[str, Any]:
+        if self._balance_unhealthy(bal):
+            fallback_bal = self._balance_from_html_safe(html_text)
+            if fallback_bal is not None and (self._bal_has_value(fallback_bal) or not self._bal_has_value(bal)):
+                bal = fallback_bal
+                if not self._balance_unhealthy(bal):
+                    self._cache["balance"] = (time.time(), bal)
+        return bal if isinstance(bal, dict) else {"rub": 0.0, "usd": 0.0, "eur": 0.0, "ok": False, "stale": True}
+
     async def _api_profile(self, force: bool) -> dict:
         if not force and "profile" in self._cache:
             c_val = self._cache["profile"][1]
@@ -3076,11 +3134,7 @@ class MiniAppServer:
             # Топ серверов сразу берёт свежий _raw_sells_cache за 0.001 с, не конкурируя с collect_stats
             top = await _safe_top()
             prof_html = r_prof.content.decode("utf-8", "replace")
-            if isinstance(bal, dict) and (bal.get("stale") or not bal.get("ok")):
-                fallback_bal = self._balance_from_html_safe(prof_html)
-                if fallback_bal is not None:
-                    bal = fallback_bal
-                    self._cache["balance"] = (time.time(), bal)
+            bal = self._resolve_html_balance_fallback(bal, prof_html)
             rev_info = parse_profile_reviews_html(prof_html)
             out = {
                 "username": getattr(acc, "username", ""),
@@ -3097,8 +3151,8 @@ class MiniAppServer:
             return out
 
         res = await self._cached_swr("profile", 15.0, 90.0, _load, force=force)
-        # Никогда не держим в кэше профиль с пустой статистикой после таймаута
-        if isinstance(res, dict) and not (res.get("stats") or {}):
+        # Никогда не держим в кэше профиль с пустой статистикой или временным/нулевым сбойным балансом
+        if isinstance(res, dict) and (not (res.get("stats") or {}) or self._balance_unhealthy(res.get("balance"))):
             self._cache.pop("profile", None)
         return res
 
@@ -3110,17 +3164,16 @@ class MiniAppServer:
                 self._load_balance_cached(15.0, 90.0, force=force),
             )
             fin_html = r.content.decode("utf-8", "replace")
-            if isinstance(bal, dict) and (bal.get("stale") or not bal.get("ok")):
-                fallback_bal = self._balance_from_html_safe(fin_html)
-                if fallback_bal is not None:
-                    bal = fallback_bal
-                    self._cache["balance"] = (time.time(), bal)
+            bal = self._resolve_html_balance_fallback(bal, fin_html)
             return {
                 "balance": bal,
                 "transactions": parse_finance_html(fin_html),
                 "updated_at": int(time.time()),
             }
-        return await self._cached_swr("finance", 20.0, 120.0, _load, force=force)
+        res = await self._cached_swr("finance", 20.0, 120.0, _load, force=force)
+        if isinstance(res, dict) and self._balance_unhealthy(res.get("balance")):
+            self._cache.pop("finance", None)
+        return res
 
     async def _api_bot_status(self) -> dict:
         now = time.time()

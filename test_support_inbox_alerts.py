@@ -1470,6 +1470,90 @@ class TestMiniAppFixes(unittest.TestCase):
         finally:
             bot._order_paid_ts = orig_ts
 
+    def test_zero_balance_glitch_does_not_overwrite_last_good_or_poison_cache(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        # 1) HTML-парсер игнорирует пустой data-balance-total-rub="" и не путает "0 $" с RUB
+        self.assertIsNone(bot._parse_balance_from_html(
+            '<div class="user-link-name">Salomen3000</div>'
+            '<select name="method" data-balance-total-rub="" data-balance-rub=""></select>'
+        ))
+        b_rub = bot._parse_balance_from_html(
+            '<div class="user-link-name">Salomen3000</div>'
+            '<div class="balances-value">0 $</div>'
+            '<div class="balances-value">7 319.51 ₽</div>'
+        )
+        self.assertIsNotNone(b_rub)
+        self.assertAlmostEqual(b_rub.total_rub, 7319.51)
+
+        # 2) Временный возврат 0.00 при сбое account/balance не затирает _last_good_balance и не кэширует профиль с 0.00
+        async def _check():
+            calls = [0]
+            def _bal_fn():
+                calls[0] += 1
+                if calls[0] == 1:
+                    return SimpleNamespace(total_rub=7319.51, total_usd=0.0, total_eur=0.0, available_rub=6636.51)
+                return SimpleNamespace(total_rub=0.0, total_usd=0.0, total_eur=0.0, available_rub=0.0)
+
+            acc_mock = SimpleNamespace(
+                id=11552367,
+                username="Salomen3000",
+                method=lambda m, ep, *a, **kw: SimpleNamespace(
+                    content=b'<div class="user-link-name">Salomen3000</div><div class="chat"></div>'
+                ) if "users/" in ep else (_ for _ in ()).throw(RuntimeError("transient error")),
+                get_balance=lambda *a, **kw: SimpleNamespace(total_rub=0.0, total_usd=0.0, total_eur=0.0, available_rub=0.0),
+            )
+            srv = ws.MiniAppServer({
+                "acc": acc_mock,
+                "get_acc": lambda: acc_mock,
+                "_get_balance_safe": _bal_fn,
+                "collect_stats": lambda: {"today": {"revenue": 154, "sold": 7}},
+                "collect_top": lambda days=30: [],
+            })
+            r1 = await srv._load_balance_cached(force=True)
+            self.assertAlmostEqual(r1["rub"], 7319.51)
+            self.assertFalse(r1["stale"])
+
+            # На втором запросе _get_balance_safe и acc.get_balance ошибочно возвращают 0.0:
+            # _last_good_balance должен сохраниться как stale=True и НЕ закэшироваться в profile/balance
+            prof = await srv._api_profile(force=True)
+            self.assertAlmostEqual(prof["balance"]["rub"], 7319.51)
+            self.assertTrue(prof["balance"]["stale"])
+            self.assertNotIn("balance", srv._cache)
+            self.assertNotIn("profile", srv._cache)
+
+            # На холодном старте без _last_good_balance разовый сбойный 0.0 возвращает ok=False, stale=True (без confirmed_zero)
+            srv_cold = ws.MiniAppServer({
+                "acc": acc_mock,
+                "get_acc": lambda: acc_mock,
+                "_get_balance_safe": lambda: None,
+            })
+            b_cold = srv_cold._remember_balance({"rub": 0.0, "usd": 0.0, "eur": 0.0}, confirmed_zero=False)
+            self.assertFalse(b_cold["ok"])
+            self.assertTrue(b_cold["stale"])
+
+            # Если оба источника (offer + account/balance) честно подтвердили 0.00 ₽, confirmed_zero=True принимается
+            acc_zero = SimpleNamespace(
+                id=11552367,
+                username="Salomen3000",
+                method=lambda m, ep, *a, **kw: SimpleNamespace(
+                    content=b'<div class="user-link-name">Salomen3000</div><div class="balances-value">0 \xe2\x82\xbd</div>'
+                ),
+                get_balance=lambda *a, **kw: SimpleNamespace(total_rub=0.0, total_usd=0.0, total_eur=0.0, available_rub=0.0),
+            )
+            srv_zero = ws.MiniAppServer({
+                "acc": acc_zero,
+                "get_acc": lambda: acc_zero,
+                "_get_balance_safe": lambda: SimpleNamespace(total_rub=0.0, total_usd=0.0, total_eur=0.0, available_rub=0.0),
+            })
+            b_zero = await srv_zero._load_balance_cached(force=True)
+            self.assertTrue(b_zero["ok"])
+            self.assertFalse(b_zero["stale"])
+            self.assertTrue(b_zero["confirmed_zero"])
+            self.assertAlmostEqual(b_zero["rub"], 0.0)
+        asyncio.run(_check())
+
 
 if __name__ == "__main__":
     unittest.main()

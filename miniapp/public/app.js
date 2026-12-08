@@ -3745,12 +3745,37 @@
     });
   }
 
+  function balHasValue(b) {
+    if (!b || typeof b !== "object") return false;
+    return Number(b.rub || 0) > 0 || Number(b.usd || 0) > 0 || Number(b.eur || 0) > 0 || Number(b.avail_rub || 0) > 0;
+  }
+
+  function bestCachedBalance(prevBal) {
+    const candidates = [
+      prevBal,
+      state.profile?.balance,
+      state.bootstrap?.balance,
+      state.finance?.balance,
+      getCached("profile")?.balance,
+      getCached("bootstrap")?.balance,
+      getCached("finance")?.balance,
+    ];
+    return candidates.find((b) => balHasValue(b)) || null;
+  }
+
   function preserveBalance(nextBal, prevBal) {
-    if (!nextBal || typeof nextBal !== "object") return prevBal || { rub: 0, usd: 0, eur: 0 };
-    const nextRub = Number(nextBal.rub || 0);
-    const prevRub = Number(prevBal?.rub || 0);
-    if ((nextBal.ok === false || (nextBal.stale && nextRub <= 0)) && prevRub > 0) {
-      return { ...prevBal, stale: true };
+    const fallback = bestCachedBalance(prevBal);
+    if (!nextBal || typeof nextBal !== "object") {
+      return fallback ? { ...fallback, stale: true } : { rub: 0, usd: 0, eur: 0, ok: false, stale: true };
+    }
+    if (balHasValue(nextBal)) {
+      if (state.bootstrap && typeof state.bootstrap === "object") {
+        state.bootstrap.balance = nextBal;
+      }
+      return nextBal;
+    }
+    if (!nextBal.confirmed_zero && fallback) {
+      return { ...fallback, stale: true };
     }
     return nextBal;
   }
@@ -3820,7 +3845,7 @@
     const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
     const updTs = p.updated_at ? new Date(Number(p.updated_at) * 1000) : new Date();
     const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}`;
-    const balStale = p.balance && p.balance.stale ? ` <span class="small muted">(кэш)</span>` : "";
+    const balStale = p.balance && (p.balance.stale || p.balance.ok === false) ? ` <span class="small muted">(кэш)</span>` : "";
     redrawStable(box, JSON.stringify(p), `
       <div class="card">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
@@ -3870,9 +3895,7 @@
         p.stats = cached.stats;
         if (!(p.top_servers || []).length && (cached.top_servers || []).length) p.top_servers = cached.top_servers;
       }
-      if (cached && cached.balance) {
-        p.balance = preserveBalance(p.balance, cached.balance);
-      }
+      p.balance = preserveBalance(p.balance, cached?.balance);
       state.profile = p;
       if (newStatsOk || !prevStatsOk) setCached("profile", p);
       if (state.tab === "more" && state.moreSub === "overview" && !state.subView) {
@@ -3913,9 +3936,7 @@
     }
     try {
       const f = await api(`/api/finance?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 45000 });
-      if (cached && cached.balance) {
-        f.balance = preserveBalance(f.balance, cached.balance);
-      }
+      f.balance = preserveBalance(f.balance, cached?.balance);
       state.finance = f;
       setCached("finance", f);
       if (state.tab === "more" && state.moreSub === "finance" && !state.subView) {
@@ -3951,9 +3972,7 @@
     }
     try {
       const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 45000 });
-      if (cached && cached.balance) {
-        p.balance = preserveBalance(p.balance, cached.balance);
-      }
+      p.balance = preserveBalance(p.balance, cached?.balance);
       state.profile = p;
       setCached("profile", p);
       if (state.tab === "more" && state.moreSub === "reviews" && !state.subView) {
@@ -4320,6 +4339,7 @@
     if (cachedBlru) { state.blruState = cachedBlru; updateBlruBadge(cachedBlru); }
 
     api("/api/bootstrap").then((b) => {
+      if (b && typeof b === "object") b.balance = preserveBalance(b.balance, cachedBoot?.balance);
       state.bootstrap = b;
       setCached("bootstrap", b);
       if (state.tab === "chats" && !state.subView && topSub) {

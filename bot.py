@@ -2825,6 +2825,15 @@ _last_good_balance = None
 _last_good_balance_lot_id: int | None = None
 
 
+def _balance_is_positive(bal) -> bool:
+    if bal is None:
+        return False
+    return any(
+        float(getattr(bal, attr, 0) or 0) > 0
+        for attr in ("total_rub", "total_usd", "total_eur", "available_rub", "available_usd", "available_eur")
+    )
+
+
 def _parse_balance_from_html(html_text: str):
     """Извлекает баланс со страницы FunPay (offer / account/balance / navbar .badge-balance)."""
     if not html_text:
@@ -2835,17 +2844,26 @@ def _parse_balance_from_html(html_text: str):
             return None
         sel = soup.find("select", {"name": "method"})
         if sel is not None and sel.has_attr("data-balance-total-rub"):
-            return types.Balance(
-                float(sel.get("data-balance-total-rub") or 0),
-                float(sel.get("data-balance-rub") or 0),
-                float(sel.get("data-balance-total-usd") or 0),
-                float(sel.get("data-balance-usd") or 0),
-                float(sel.get("data-balance-total-eur") or 0),
-                float(sel.get("data-balance-eur") or 0),
-            )
-        bal_el = soup.select_one(".balances-value, span.badge-balance")
-        if bal_el:
+            raw_total = str(sel.get("data-balance-total-rub") or "").strip().replace(",", ".")
+            if re.fullmatch(r"-?\d+(?:\.\d+)?", raw_total):
+                return types.Balance(
+                    float(raw_total),
+                    float(str(sel.get("data-balance-rub") or raw_total).strip().replace(",", ".") or 0),
+                    float(str(sel.get("data-balance-total-usd") or 0).strip().replace(",", ".") or 0),
+                    float(str(sel.get("data-balance-usd") or 0).strip().replace(",", ".") or 0),
+                    float(str(sel.get("data-balance-total-eur") or 0).strip().replace(",", ".") or 0),
+                    float(str(sel.get("data-balance-eur") or 0).strip().replace(",", ".") or 0),
+                )
+        bal_els = list(soup.select(".balances-value")) + list(soup.select("span.badge-balance"))
+        # Предпочитаем элемент с рублевым знаком ₽, чтобы не схватить "0 $" / "0 €" как RUB
+        ordered_els = sorted(
+            bal_els,
+            key=lambda el: (0 if ("₽" in el.get_text(" ", strip=True) or "р" in el.get_text(" ", strip=True).lower()) else 1),
+        )
+        for bal_el in ordered_els:
             raw_txt = bal_el.get_text(" ", strip=True).replace("\xa0", " ").replace(" ", "")
+            if ("$" in raw_txt or "€" in raw_txt) and "₽" not in raw_txt:
+                continue
             m = re.search(r"(\d+(?:[.,]\d+)?)", raw_txt)
             if m:
                 rub = float(m.group(1).replace(",", "."))
@@ -2858,7 +2876,7 @@ def _parse_balance_from_html(html_text: str):
 def _get_balance_safe():
     """Баланс: сначала живой активный лот (с точными копейками и USD/EUR),
     затем надёжный fallback на account/balance без зависимости от конкретного offer_id.
-    При временной ошибке сети возвращает последний валидный баланс (не 0)."""
+    При временной ошибке сети или неподтверждённом 0 возвращает последний валидный баланс."""
     global _last_good_balance, _last_good_balance_lot_id
     candidates: list[int] = []
     if _last_good_balance_lot_id:
@@ -2892,12 +2910,15 @@ def _get_balance_safe():
         except Exception as e:
             log.warning("Статистика: не удалось получить лоты для баланса: %s", e)
 
+    saw_zero_offer = False
     for lid in candidates[:2]:
         try:
             bal = acc.get_balance(lid)
-            _last_good_balance = bal
-            _last_good_balance_lot_id = lid
-            return bal
+            if _balance_is_positive(bal):
+                _last_good_balance = bal
+                _last_good_balance_lot_id = lid
+                return bal
+            saw_zero_offer = True
         except Exception as e:
             if lid == _last_good_balance_lot_id:
                 _last_good_balance_lot_id = None
@@ -2908,8 +2929,25 @@ def _get_balance_safe():
         r = acc.method("get", "account/balance", {}, {}, False, True)
         bal = _parse_balance_from_html(r.content.decode("utf-8", "replace"))
         if bal is not None:
-            _last_good_balance = bal
-            return bal
+            if _balance_is_positive(bal):
+                _last_good_balance = bal
+                return bal
+            if _last_good_balance is None or not _balance_is_positive(_last_good_balance) or saw_zero_offer:
+                _last_good_balance = bal
+                return bal
+            # Если раньше баланс был > 0, перепроверяем профиль, чтобы не затереть его ложным 0
+            try:
+                rp = acc.method("get", f"users/{acc.id}/", {}, {}, False, True)
+                bal_p = _parse_balance_from_html(rp.content.decode("utf-8", "replace"))
+                if bal_p is not None and _balance_is_positive(bal_p):
+                    _last_good_balance = bal_p
+                    return bal_p
+                if bal_p is not None and not _balance_is_positive(bal_p):
+                    _last_good_balance = bal
+                    return bal
+            except Exception:
+                pass
+            return _last_good_balance
     except Exception as e:
         log.warning("Статистика: баланс через account/balance не удался: %s", e)
 
