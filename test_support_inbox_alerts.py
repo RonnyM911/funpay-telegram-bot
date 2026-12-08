@@ -1767,6 +1767,25 @@ class TestMiniAppFixes(unittest.TestCase):
             self.assertEqual(r_res["ai_muted_sec"], 0)
         asyncio.run(_run())
 
+    def test_live_pulse_and_invalidate_bump_revisions(self):
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: SimpleNamespace(username="Salomen3000", id=1),
+        })
+        srv._cache["chats_list"] = (9999999999.0, [SimpleNamespace(unread=True), SimpleNamespace(unread=False), SimpleNamespace(unread=True)])
+        p1 = srv._api_live_pulse()
+        self.assertTrue(p1["bot_running"])
+        self.assertEqual(p1["unread_total"], 2)
+        rev0 = dict(p1["rev"])
+
+        srv._invalidate("chats_list", "sells:", "tickets_list", "all_lots_br", "balance")
+        p2 = srv._api_live_pulse()
+        self.assertGreater(p2["rev"]["chats"], rev0["chats"])
+        self.assertGreater(p2["rev"]["orders"], rev0["orders"])
+        self.assertGreater(p2["rev"]["tickets"], rev0["tickets"])
+        self.assertGreater(p2["rev"]["lots"], rev0["lots"])
+        self.assertGreater(p2["rev"]["profile"], rev0["profile"])
+        self.assertGreater(p2["all"], p1["all"])
+
 
 if __name__ == "__main__":
     unittest.main()

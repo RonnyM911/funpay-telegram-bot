@@ -648,6 +648,18 @@ class MiniAppServer:
         self._chat_problem_cache: dict[int, tuple[float, tuple, dict]] = {}
         self._order_review_cache: dict[str, tuple[float, int | None, str]] = {}
         self._last_good_balance: dict[str, Any] | None = None
+        self._live_rev: dict[str, int] = {
+            "chats": 1,
+            "orders": 1,
+            "lots": 1,
+            "blru": 1,
+            "tickets": 1,
+            "profile": 1,
+            "bot": 1,
+            "analysis": 1,
+        }
+        self._live_all: int = 1
+        self._last_log_sig: tuple[int, float] | None = None
 
     def _cget(self, key: str, default=None):
         val = self.ctx.get(key, default)
@@ -697,10 +709,43 @@ class MiniAppServer:
                 return val
         return await self._cached(key, ttl, loader, force=force)
 
+    def _bump_live(self, *topics: str):
+        bumped = False
+        for t in topics:
+            k = str(t or "").strip().lower()
+            if k in self._live_rev:
+                self._live_rev[k] += 1
+                bumped = True
+        if bumped or not topics:
+            self._live_all += 1
+
     def _invalidate(self, *prefixes: str):
         for k in list(self._cache):
             if any(k.startswith(p) for p in prefixes):
                 self._cache.pop(k, None)
+        topic_map = {
+            "chats_list": "chats",
+            "chats:": "chats",
+            "chats_analysis": "analysis",
+            "sells": "orders",
+            "purchases": "orders",
+            "orders": "orders",
+            "all_lots": "lots",
+            "tickets": "tickets",
+            "balance": "profile",
+            "profile": "profile",
+            "finance": "profile",
+            "blru": "blru",
+            "bot": "bot",
+        }
+        topics = []
+        for p in prefixes:
+            pl = str(p or "").lower()
+            for pref, topic in topic_map.items():
+                if pl.startswith(pref):
+                    topics.append(topic)
+        if topics:
+            self._bump_live(*set(topics))
 
     # ---- HTTP protocol handler ----
 
@@ -959,9 +1004,12 @@ class MiniAppServer:
     async def _route(self, method: str, path: str, qs: dict[str, str], body: dict) -> tuple[int, dict]:
         force = qs.get("refresh") in ("1", "true")
 
-        # 1. Bootstrap
+        # 1. Bootstrap & Live pulse
         if method == "GET" and path == "/api/bootstrap":
             return 200, {"ok": True, "data": await self._api_bootstrap(force)}
+
+        if method == "GET" and path == "/api/live/pulse":
+            return 200, {"ok": True, "data": self._api_live_pulse()}
 
         # 2. Chats
         if method == "GET" and path == "/api/chats":
@@ -1145,7 +1193,7 @@ class MiniAppServer:
 
     async def _api_bootstrap(self, force: bool = False) -> dict:
         acc = self._acc()
-        bal = await self._load_balance_cached(15.0, 90.0, force=force)
+        bal = await self._load_balance_cached(5.0, 90.0, force=force)
         get_llm = self.ctx.get("get_llm_enabled", lambda: False)
         presets = list(self.ctx.get("PRESETS", []))
         return {
@@ -1181,7 +1229,7 @@ class MiniAppServer:
             return {**self._last_good_balance, "stale": True}
         return {"rub": 0.0, "usd": 0.0, "eur": 0.0, "avail_rub": 0.0, "ok": False, "stale": True}
 
-    async def _load_balance_cached(self, ttl: float = 15.0, stale_ttl: float = 90.0, force: bool = False) -> dict:
+    async def _load_balance_cached(self, ttl: float = 5.0, stale_ttl: float = 90.0, force: bool = False) -> dict:
         val = await self._cached_swr("balance", ttl, stale_ttl, self._load_balance, force=force)
         # Никогда не залипаем на stale / временном 0.00 ₽ в кэше
         if isinstance(val, dict) and (val.get("stale") or not val.get("ok") or (not self._bal_has_value(val) and not val.get("confirmed_zero"))):
@@ -1291,7 +1339,7 @@ class MiniAppServer:
     )
 
     async def _api_chats(self, query: str, flt: str, force: bool) -> dict:
-        raw_chats = await self._cached("chats_list", 4.0, self._load_chats_raw, force=force)
+        raw_chats = await self._cached("chats_list", 2.5, self._load_chats_raw, force=force)
         now = time.time()
         esc_map = self.ctx.get("_ai_escalated", {})
         pause_map = self.ctx.get("_ai_manual_pause_until", {})
@@ -2361,7 +2409,7 @@ class MiniAppServer:
             async def _fetch_p():
                 r = await asyncio.to_thread(acc.method, "get", "orders/", {}, {}, False, True)
                 return parse_purchases_html(r.content.decode("utf-8", "replace"))
-            items = await self._cached_swr("purchases:list", 30.0, 300.0, _fetch_p, force=force)
+            items = await self._cached_swr("purchases:list", 10.0, 300.0, _fetch_p, force=force)
             if state:
                 items = [x for x in items if x["state"] == state]
             if q:
@@ -2373,7 +2421,7 @@ class MiniAppServer:
         key = f"sells:{st_arg}:{start_from}"
         async def _fetch():
             return await asyncio.to_thread(acc.get_sells, start_from or None, True, True, True, None, None, None, st_arg)
-        nxt, orders = await self._cached_swr(key, 20.0, 300.0, _fetch, force=force)
+        nxt, orders = await self._cached_swr(key, 6.0, 300.0, _fetch, force=force)
         orders_cache = self.ctx.get("orders_acc_cache", {})
         out = []
         for o in (orders or []):
@@ -2519,7 +2567,7 @@ class MiniAppServer:
     async def _api_lots(self, query: str, state: str, node_filter: str, force: bool, scope: str = "br") -> dict:
         only_br = scope != "all"
         cache_key = "all_lots_br" if only_br else "all_lots_full"
-        data = await self._cached_swr(cache_key, 120.0, 900.0, lambda: self._load_all_lots_safe(only_br=only_br), force=force)
+        data = await self._cached_swr(cache_key, 15.0, 900.0, lambda: self._load_all_lots_safe(only_br=only_br), force=force)
         q = (query or "").strip().lower()
         items = []
         for it in data["lots"]:
@@ -2903,7 +2951,7 @@ class MiniAppServer:
         async def _load():
             r, _, _ = await self._support_get("https://support.funpay.com/tickets")
             return await asyncio.to_thread(parse_tickets_list_html, r.content.decode("utf-8", "replace"))
-        tickets = await self._cached_swr("tickets_list", 60.0, 600.0, _load, force=force)
+        tickets = await self._cached_swr("tickets_list", 10.0, 600.0, _load, force=force)
         return {"tickets": tickets}
 
     async def _api_ticket_detail(self, ticket_id: int) -> dict:
@@ -3134,7 +3182,7 @@ class MiniAppServer:
                     return []
 
             bal, stats, r_prof = await asyncio.gather(
-                self._load_balance_cached(15.0, 90.0, force=force),
+                self._load_balance_cached(5.0, 90.0, force=force),
                 _safe_stats(),
                 asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
             )
@@ -3157,7 +3205,7 @@ class MiniAppServer:
             }
             return out
 
-        res = await self._cached_swr("profile", 15.0, 90.0, _load, force=force)
+        res = await self._cached_swr("profile", 5.0, 90.0, _load, force=force)
         # Никогда не держим в кэше профиль с пустой статистикой или временным/нулевым сбойным балансом
         if isinstance(res, dict) and (not (res.get("stats") or {}) or self._balance_unhealthy(res.get("balance"))):
             self._cache.pop("profile", None)
@@ -3168,7 +3216,7 @@ class MiniAppServer:
             acc = self._acc()
             r, bal = await asyncio.gather(
                 asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True),
-                self._load_balance_cached(15.0, 90.0, force=force),
+                self._load_balance_cached(5.0, 90.0, force=force),
             )
             fin_html = r.content.decode("utf-8", "replace")
             bal = self._resolve_html_balance_fallback(bal, fin_html)
@@ -3177,7 +3225,7 @@ class MiniAppServer:
                 "transactions": parse_finance_html(fin_html),
                 "updated_at": int(time.time()),
             }
-        res = await self._cached_swr("finance", 20.0, 120.0, _load, force=force)
+        res = await self._cached_swr("finance", 8.0, 120.0, _load, force=force)
         if isinstance(res, dict) and self._balance_unhealthy(res.get("balance")):
             self._cache.pop("finance", None)
         return res
@@ -3238,9 +3286,51 @@ class MiniAppServer:
             "bans": ban_list,
         }
 
+    def _api_live_pulse(self) -> dict:
+        """Сверхлёгкий real-time пульс из RAM: ревизии тем + размер лога + счётчики."""
+        log_file = self.ctx.get("LOG_FILE")
+        if log_file and os.path.isfile(log_file):
+            try:
+                st = os.stat(log_file)
+                sig = (int(st.st_size), round(float(st.st_mtime), 2))
+                if self._last_log_sig is not None and sig != self._last_log_sig:
+                    self._live_rev["bot"] += 1
+                    self._live_all += 1
+                self._last_log_sig = sig
+            except Exception:
+                pass
+
+        unread_total = None
+        c_hit = self._cache.get("chats_list")
+        if c_hit and isinstance(c_hit[1], list):
+            try:
+                unread_total = sum(1 for c in c_hit[1] if getattr(c, "unread", False))
+            except Exception:
+                pass
+
+        blru_ready = None
+        mgr = self.ctx.get("blru_manager")
+        if mgr is not None:
+            try:
+                bst = mgr.get_state_for_miniapp()
+                cnt = (bst or {}).get("counts") or {}
+                blru_ready = int(cnt.get("eligible_ready") if "eligible_ready" in cnt else cnt.get("ready") or 0)
+            except Exception:
+                pass
+
+        return {
+            "rev": dict(self._live_rev),
+            "all": self._live_all,
+            "bot_running": True,
+            "unread_total": unread_total,
+            "blru_ready": blru_ready,
+            "ts": round(time.time(), 2),
+        }
+
     async def _api_bot_ai_toggle(self, enabled) -> dict:
         fn = self.ctx.get("set_llm_enabled")
         val = fn(enabled) if callable(fn) else bool(enabled)
+        self._bump_live("bot")
         return {"ai_enabled": bool(val)}
 
     async def _api_bot_ai_test(self, text: str, has_order: bool) -> dict:
@@ -3261,6 +3351,7 @@ class MiniAppServer:
     async def _api_bot_purge_toggle(self, enabled) -> dict:
         fn = self.ctx.get("set_purge_enabled")
         val = fn(enabled) if callable(fn) else bool(enabled)
+        self._bump_live("bot")
         return {"purge_enabled": bool(val)}
 
     async def _api_bot_purge_empty(self) -> dict:
@@ -3318,6 +3409,7 @@ class MiniAppServer:
         sched = self.ctx.get("_schedule_blru_reconcile")
         if callable(sched) and mgr.is_enabled():
             sched(1.0)
+        self._bump_live("blru")
         return res
 
     async def _api_blru_state(self) -> dict:
@@ -3335,7 +3427,9 @@ class MiniAppServer:
         fp_key = str(body.get("fp_key") or "").strip()
         if not fp_key:
             raise ValueError("Укажите fp_key")
-        return await asyncio.to_thread(mgr.update_account_fields, fp_key, body)
+        res = await asyncio.to_thread(mgr.update_account_fields, fp_key, body)
+        self._bump_live("blru")
+        return res
 
     async def _api_blru_settings(self, body: dict) -> dict:
         mgr = self._blru_mgr()
@@ -3343,6 +3437,7 @@ class MiniAppServer:
         sched = self.ctx.get("_schedule_blru_reconcile")
         if callable(sched) and settings.get("enabled"):
             sched(0.5)
+        self._bump_live("blru")
         return {"settings": settings, "counts": mgr.get_state_for_miniapp()["counts"]}
 
     async def _api_blru_account_price(self, body: dict) -> dict:

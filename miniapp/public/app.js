@@ -76,20 +76,24 @@
     blruSig: "",
     shellSig: "",
     orderSig: "",
+    lastRevs: null,
   };
 
-  // Как часто (мс) открытый экран сам подтягивает свежие данные — без перезагрузки страницы.
-  // Интервалы не меньше серверного кэша соответствующего запроса, чтобы не дёргать FunPay зря.
+  // Реальное время: push-пульс (/api/live/pulse раз в 2 с из RAM) мгновенно триггерит
+  // обновление открытого экрана при любом событии бота, плюс частый фоновый fallback.
   const LIVE = {
-    chat: 3000,     // открытый чат — почти вживую
-    chats: 5000,    // список чатов (сервер кэширует на 4 с + сбрасывает по событиям)
-    blru: 4000,     // очередь автовыставления — локальная база, дёшево
-    orders: 8000,
-    order: 12000,
-    lots: 60000,
-    tickets: 45000,
-    stats: 15000,
-    bot: 12000,
+    pulse: 2000,     // ревизии событий из RAM (0 запросов в FunPay)
+    chat: 2000,      // открытый чат
+    chats: 3500,     // список чатов
+    blru: 2500,      // очередь автовыставления BlRu
+    orders: 5000,    // заказы
+    order: 5000,     // карточка заказа
+    lots: 15000,     // лоты
+    tickets: 10000,  // список заявок
+    ticket: 4000,    // переписка тикета
+    stats: 5000,     // профиль / финансы / отзывы
+    bot: 2500,       // статус и логи бота
+    analysis: 15000, // анализ проблемных чатов
   };
 
   function updateBlruBadge(data) {
@@ -1013,17 +1017,20 @@
     return `${d} ${d % 10 === 1 && d % 100 !== 11 ? "день" : (d % 10 >= 2 && d % 10 <= 4 && (d % 100 < 10 || d % 100 >= 20) ? "дня" : "дней")} назад`;
   }
 
-  async function openAnalysis(force = false) {
-    haptic("light");
-    stopPolling();
-    if (!state.subView || state.subView.type !== "analysis") {
-      state.listScroll = view.scrollTop;
+  async function openAnalysis(force = false, silent = false) {
+    if (!silent) {
+      haptic("light");
+      stopPolling();
+      if (!state.subView || state.subView.type !== "analysis") {
+        state.listScroll = view.scrollTop;
+      }
+      state.subView = { type: "analysis" };
+      state.activeChatId = null;
+      view.classList.remove("chat-mode");
     }
-    state.subView = { type: "analysis" };
-    state.activeChatId = null;
-    view.classList.remove("chat-mode");
 
     const draw = (data) => {
+      if (!state.subView || state.subView.type !== "analysis") return;
       const allItems = data.items || [];
       const flt = state.analysisFilter || "all";
       const matchF = (it) => {
@@ -1057,15 +1064,18 @@
             <button class="pill ${flt === "answered" ? "active" : ""}" data-af="answered">🟡 Отвечено (${cntAns})</button>
           </div>
         </div>`;
+      const prevTop = view.scrollTop;
       if (!allItems.length) {
-        view.innerHTML = pillsHtml + `<div class="center-msg">✅ Нерешённых споров нет среди ${esc(data.scanned || "?")} чатов.<br><span class="small muted">Проверяются жалобы, скриншоты, неотвеченные вопросы, эскалации ИИ, запросы подтверждения FunPay и открытые метки.</span></div>`;
+        redrawStable(view, `an:empty:${flt}:${allItems.length}:${data.scanned}`, pillsHtml + `<div class="center-msg">✅ Нерешённых споров нет среди ${esc(data.scanned || "?")} чатов.<br><span class="small muted">Проверяются жалобы, скриншоты, неотвеченные вопросы, эскалации ИИ, запросы подтверждения FunPay и открытые метки.</span></div>`);
       } else if (!items.length) {
-        view.innerHTML = pillsHtml + `<div class="center-msg">В этом фильтре пусто. Нажми «Все (${allItems.length})».</div>`;
+        redrawStable(view, `an:flt:${flt}:${allItems.length}:${data.scanned}`, pillsHtml + `<div class="center-msg">В этом фильтре пусто. Нажми «Все (${allItems.length})».</div>`);
       } else {
-        view.innerHTML = pillsHtml + `<div class="list">` + items.map(analysisCard).join("") + `</div>`;
+        redrawStable(view, `an:list:${flt}:${JSON.stringify(items.map((x) => [x.id, x.tag, x.note, (x.problem || {}).kind, x.unread]))}`, pillsHtml + `<div class="list">` + items.map(analysisCard).join("") + `</div>`);
         if (state.restoreScroll !== null) {
           view.scrollTop = state.restoreScroll;
           state.restoreScroll = null;
+        } else if (silent) {
+          view.scrollTop = prevTop;
         }
         view.querySelectorAll("[data-an-chat]").forEach((b) => {
           b.onclick = () => {
@@ -1104,18 +1114,28 @@
         };
       });
       const ref = $("an-ref");
-      if (ref) ref.onclick = () => openAnalysis(true);
+      if (ref) ref.onclick = () => openAnalysis(true, false);
     };
 
+    const startAnalysisPolling = () => startLiveRefresh(
+      () => openAnalysis(false, true),
+      LIVE.analysis,
+      typingGuard,
+      () => Boolean(state.subView) && state.subView.type === "analysis",
+    );
+
     const fresh = state.analysis && Date.now() - Number(state.analysis.generated_at || 0) * 1000 < 300000;
-    if (!force && fresh) {
+    if (!force && !silent && fresh) {
       draw(state.analysis);
+      startAnalysisPolling();
       return;
     }
-    setHeader("🔎 Анализ чатов", "Запускаю проверку…", "", true);
-    view.innerHTML = `<div id="an-prog" class="center-msg">🔎 Проверяю последние чаты, арбитраж, заметки и статусы покупателей…</div>`;
+    if (!silent) {
+      setHeader("🔎 Анализ чатов", "Запускаю проверку…", "", true);
+      view.innerHTML = `<div id="an-prog" class="center-msg">🔎 Проверяю последние чаты, арбитраж, заметки и статусы покупателей…</div>`;
+    }
     try {
-      let data = await api(`/api/chats/analysis?refresh=${force ? 1 : 0}&async=1`, { timeout: 30000 });
+      let data = await api(`/api/chats/analysis?refresh=${force ? 1 : 0}&async=1`, { timeout: silent ? 20000 : 30000 });
       if (data && data.async && data.job_id) {
         const jid = data.job_id;
         for (let step = 0; ; step++) {
@@ -1123,7 +1143,7 @@
           await new Promise((r) => setTimeout(r, step === 0 ? 180 : 550));
           if (!state.subView || state.subView.type !== "analysis") return;
           const j = await api(`/api/jobs/${jid}`, { timeout: 20000 });
-          const pEl = $("an-prog");
+          const pEl = !silent ? $("an-prog") : null;
           if (pEl && j.total) {
             pEl.textContent = `🔎 Проверяю чаты: ${j.done || 0} / ${j.total}...`;
             setHeader("🔎 Анализ чатов", `Проверено ${j.done || 0} из ${j.total}…`, "", true);
@@ -1140,10 +1160,11 @@
       if (!state.subView || state.subView.type !== "analysis") return;
       state.analysis = data;
       draw(data);
+      if (!silent) startAnalysisPolling();
     } catch (e) {
-      if (!state.subView || state.subView.type !== "analysis") return;
+      if (silent || !state.subView || state.subView.type !== "analysis") return;
       view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}<br><button class="chip-btn" id="an-retry" style="margin-top:10px">Повторить</button></div>`;
-      $("an-retry").onclick = () => openAnalysis(true);
+      $("an-retry").onclick = () => openAnalysis(true, false);
     }
   }
 
@@ -3693,20 +3714,23 @@
     }
   }
 
-  async function openTicketDetail(ticketId) {
-    haptic("light");
-    stopPolling();
-    state.listScroll = view.scrollTop;
-    state.subView = { type: "ticket", ticketId };
-    setHeader(`Заявка #${ticketId}`, "support.funpay.com", `<button class="icon-btn" id="td-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
-    $("td-ref").onclick = () => openTicketDetail(ticketId);
-    view.innerHTML = `<div class="center-msg">Загружаю переписку тикета #${ticketId}...</div>`;
+  async function openTicketDetail(ticketId, silent = false) {
+    if (!silent) {
+      haptic("light");
+      stopPolling();
+      state.listScroll = view.scrollTop;
+      state.subView = { type: "ticket", ticketId };
+      setHeader(`Заявка #${ticketId}`, "support.funpay.com", `<button class="icon-btn" id="td-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
+      $("td-ref").onclick = () => openTicketDetail(ticketId, false);
+      view.innerHTML = `<div class="center-msg">Загружаю переписку тикета #${ticketId}...</div>`;
+    }
     try {
-      const t = await api(`/api/tickets/${ticketId}`);
+      const t = await api(`/api/tickets/${ticketId}`, { timeout: silent ? 15000 : 45000 });
+      if (!state.subView || state.subView.type !== "ticket" || Number(state.subView.ticketId) !== Number(ticketId)) return;
       const stBkt = ticketStatusBucket(t.status);
       const stCls = stBkt === "done" ? "ok" : stBkt === "wait" ? "pause" : "esc";
-      setHeader(`Заявка #${t.id}`, t.status || "Поддержка", `<button class="icon-btn" id="td-ref2" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
-      $("td-ref2").onclick = () => openTicketDetail(ticketId);
+      setHeader(`Заявка #${t.id}`, `${t.status || "Поддержка"} • в реальном времени`, `<button class="icon-btn" id="td-ref2" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
+      if ($("td-ref2")) $("td-ref2").onclick = () => openTicketDetail(ticketId, false);
       const myName = (state.bootstrap?.username || "").toLowerCase();
       const msgsHtml = (t.comments || []).map((c) => {
         const aLow = String(c.author || "").toLowerCase();
@@ -3727,6 +3751,26 @@
       const orderBtnsHtml = (t.orders || []).length
         ? `<div class="row-actions">${t.orders.map((o) => `<button class="chip-btn" type="button" data-toid="${esc(o)}">📦 #${esc(o)}</button>`).join("")}</div>`
         : "";
+      const headHtml = `
+        <div class="card ticket-card st-${stBkt}">
+          <div class="ticket-top">
+            <div class="card-title" style="overflow-wrap:anywhere">${esc(t.title)}</div>
+            ${t.status ? `<span class="tag ${stCls}">${esc(t.status)}</span>` : ""}
+          </div>
+          ${orderBtnsHtml}
+        </div>`;
+
+      // При тихом обновлении обновляем только шапку и комментарии, не трогая форму набора ответа
+      const headBox = silent ? $("td-head-box") : null;
+      const msgsBox = silent ? $("td-msgs-box") : null;
+      if (silent && headBox && msgsBox) {
+        redrawStable(headBox, JSON.stringify([t.status, t.title, t.orders]), headHtml);
+        redrawStable(msgsBox, JSON.stringify(t.comments || []), msgsHtml);
+        view.querySelectorAll("[data-att]").forEach((b) => { b.onclick = () => viewTicketAttachment(b.dataset.att); });
+        view.querySelectorAll("[data-toid]").forEach((b) => { b.onclick = () => openOrderDetail(b.dataset.toid, { type: "ticket", ticketId }); });
+        return;
+      }
+
       const quickTemplates = [
         ["⏳ Не подтверждает", "Здравствуйте! Покупатель так и не вышел на связь и не подтвердил заказ, прошу закрыть заказ в нашу пользу."],
         ["📎 Добавил детали", "Здравствуйте! Прикрепляю дополнительные скриншоты и пояснения по заказу."],
@@ -3748,14 +3792,8 @@
         </div>` : `<div class="center-msg">Тикет закрыт для ответов</div>`;
       view.innerHTML = `
         <div class="list">
-          <div class="card ticket-card st-${stBkt}">
-            <div class="ticket-top">
-              <div class="card-title" style="overflow-wrap:anywhere">${esc(t.title)}</div>
-              ${t.status ? `<span class="tag ${stCls}">${esc(t.status)}</span>` : ""}
-            </div>
-            ${orderBtnsHtml}
-          </div>
-          ${msgsHtml}
+          <div id="td-head-box" data-sig="${esc(JSON.stringify([t.status, t.title, t.orders]))}">${headHtml}</div>
+          <div id="td-msgs-box" data-sig="${esc(JSON.stringify(t.comments || []))}">${msgsHtml}</div>
           ${replyForm}
         </div>
       `;
@@ -3789,11 +3827,18 @@
           $("tr-send").disabled = true;
           try {
             await api(`/api/tickets/${ticketId}/reply`, { method: "POST", body: { message: $("tr-msg").value, attachments: queuedAtts } });
-            haptic("ok"); toast("✅ Ответ отправлен!"); openTicketDetail(ticketId);
+            haptic("ok"); toast("✅ Ответ отправлен!"); openTicketDetail(ticketId, false);
           } catch (e) { $("tr-send").disabled = false; toast(`⚠️ ${e.message}`); }
         };
       }
+      startLiveRefresh(
+        () => openTicketDetail(ticketId, true),
+        LIVE.ticket,
+        typingGuard,
+        () => Boolean(state.subView) && state.subView.type === "ticket" && Number(state.subView.ticketId) === Number(ticketId),
+      );
     } catch (e) {
+      if (silent) return;
       view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
     }
   }
@@ -3879,7 +3924,7 @@
 
   // ==================== TAB 5: PROFILE / FINANCE / REVIEWS / BOT / SETTINGS ====================
   async function renderMoreTab(force = false) {
-    const subTxt = state.bootstrap?.username ? `${state.bootstrap.username} • автообновление 15 с` : "";
+    const subTxt = state.bootstrap?.username ? `${state.bootstrap.username} • в реальном времени` : "в реальном времени";
     setHeader("Профиль и бот", subTxt, `<button class="icon-btn" id="m-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="m-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("m-settings").onclick = () => { state.moreSub = "settings"; renderMoreTab(false); };
     $("m-ref").onclick = () => renderMoreTab(true);
@@ -3941,7 +3986,7 @@
     const moSum = mo.revenue ?? mo.sum ?? 0;
     const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
     const updTs = p.updated_at ? new Date(Number(p.updated_at) * 1000) : new Date();
-    const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}`;
+    const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}:${String(updTs.getSeconds()).padStart(2, "0")}`;
     const balStale = p.balance && (p.balance.stale || p.balance.ok === false) ? ` <span class="small muted">(кэш)</span>` : "";
     redrawStable(box, JSON.stringify(p), `
       <div class="card">
@@ -3953,7 +3998,7 @@
               <div class="small muted">⭐ ${esc(p.rating || "—")} • ${esc(p.reviews_count || "")}</div>
             </div>
           </div>
-          <span class="small muted" style="white-space:nowrap">🟢 ${updStr}</span>
+          <span class="small muted" style="white-space:nowrap;display:inline-flex;align-items:center;gap:5px"><span class="live-dot"></span>${updStr}</span>
         </div>
         <div class="cred-box" style="margin-top:10px">
           <div class="cred-line"><span>Баланс ₽${balStale}</span><b style="font-size:17px">${(p.balance?.rub || 0).toFixed(2)} ₽</b></div>
@@ -4005,7 +4050,7 @@
 
   function renderFinanceBox(box, f) {
     if (!box || !f) return;
-    box.innerHTML = `
+    const changed = redrawStable(box, JSON.stringify(f), `
       <div class="card">
         <div class="card-title">Баланс: ${(f.balance?.rub || 0).toFixed(2)} ₽</div>
         <div class="small muted" style="margin-top:4px">История операций с FunPay (вывод выполняется на сайте из-за подтверждения по почте).</div>
@@ -4019,8 +4064,8 @@
           </div>
           <div class="small muted">${esc(t.date)} • ${esc(t.status)}</div>
         </div>`).join("") || `<div class="center-msg">Операций нет</div>`}
-    `;
-    box.querySelectorAll("[data-foid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.foid); });
+    `);
+    if (changed) box.querySelectorAll("[data-foid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.foid); });
   }
 
   async function drawFinance(force, silent = false) {
@@ -4046,7 +4091,8 @@
 
   function renderReviewsBox(box, p) {
     if (!box || !p) return;
-    box.innerHTML = (p.reviews || []).map((r) => `
+    const revs = p.reviews || [];
+    const changed = redrawStable(box, JSON.stringify(revs), revs.map((r) => `
       <div class="card" ${r.order_id ? `data-roid="${esc(r.order_id)}" style="cursor:pointer"` : ""}>
         <div style="display:flex;justify-content:space-between">
           <b>${esc(r.author || "Покупатель")}</b>
@@ -4055,8 +4101,8 @@
         <div class="small muted">${r.order_id ? `#${esc(r.order_id)} • ` : ""}${esc(r.date)} • ${esc(r.detail)}</div>
         <div style="margin-top:6px">${esc(r.text || "(без текста)")}</div>
         ${r.reply ? `<div class="cred-box small"><b>Твой ответ:</b> ${esc(r.reply)}</div>` : ""}
-      </div>`).join("") || `<div class="center-msg">Отзывов нет</div>`;
-    box.querySelectorAll("[data-roid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.roid); });
+      </div>`).join("") || `<div class="center-msg">Отзывов нет</div>`);
+    if (changed) box.querySelectorAll("[data-roid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.roid); });
   }
 
   async function drawReviews(force, silent = false) {
@@ -4082,6 +4128,9 @@
 
   function renderBotCtrlBox(box, st, logs, keepLogTop) {
     if (!box || !st) return;
+    const botSig = JSON.stringify([st.ai_enabled, st.purge_enabled, st.ram_mb, st.ai_chats, st.bans, logs.lines || []]);
+    if (box.dataset.botSig === botSig && $("log-box")) return;
+    box.dataset.botSig = botSig;
     const upMin = Math.floor((st.uptime_sec || 0) / 60);
     box.innerHTML = `
       <div class="card">
@@ -4442,7 +4491,7 @@
       if (state.tab === "chats" && !state.subView && topSub) {
         topSub.textContent = `${b.username} • ${Math.round(b.balance?.rub || 0)} ₽`;
       } else if (state.tab === "more" && !state.subView && topSub) {
-        topSub.textContent = b.username || "";
+        topSub.textContent = b.username ? `${b.username} • в реальном времени` : "в реальном времени";
       }
     }).catch((e) => {
       if (!state.bootstrap) toast(`⚠️ ${e.message}`, 4000);
@@ -4457,26 +4506,83 @@
     applyDeepLink(true);
     window.addEventListener("hashchange", () => { applyDeepLink(false); });
 
-    // Периодически обновляем счётчики чатов и BlRu в фоне без перезагрузки
-    setInterval(() => {
-      if (document.hidden) return;
-      api("/api/blru/state").then((bs) => {
-        state.blruState = bs;
-        setCached("blru:state", bs);
-        updateBlruBadge(bs);
-      }).catch(() => {});
-      if (state.tab !== "chats" || state.subView) {
-        api("/api/chats?filter=all&q=&refresh=0", { timeout: 15000 }).then((cd) => {
+    // Real-time поток событий (/api/live/pulse каждые 2 с из RAM):
+    // при любом изменении на бэкенде мгновенно обновляет открытый экран и бейджи.
+    let pulseBusy = false;
+    const activeLiveTopics = () => {
+      if (state.subView) {
+        if (state.subView.type === "chat") return ["chats"];
+        if (state.subView.type === "order") return ["orders", "profile"];
+        if (state.subView.type === "ticket") return ["tickets"];
+        if (state.subView.type === "analysis") return ["analysis", "chats"];
+      }
+      if (state.tab === "chats") return ["chats", "profile"];
+      if (state.tab === "orders") return ["orders"];
+      if (state.tab === "lots") return ["lots"];
+      if (state.tab === "blru") return ["blru"];
+      if (state.tab === "tickets") return ["tickets"];
+      if (state.tab === "more") return state.moreSub === "bot" ? ["bot"] : ["profile"];
+      return [];
+    };
+    const runPulse = async () => {
+      if (pulseBusy || document.hidden) return;
+      pulseBusy = true;
+      try {
+        const p = await api("/api/live/pulse", { timeout: 4500 });
+        if (!p || !p.rev) return;
+        if (typeof p.unread_total === "number") {
           const b = $("badge-chats");
-          if (b && cd) {
-            if (cd.unread_total > 0) {
-              b.textContent = cd.unread_total > 99 ? "99+" : String(cd.unread_total);
+          if (b) {
+            if (p.unread_total > 0) {
+              b.textContent = p.unread_total > 99 ? "99+" : String(p.unread_total);
               b.classList.remove("hidden");
             } else b.classList.add("hidden");
           }
-        }).catch(() => {});
+        }
+        if (typeof p.blru_ready === "number") {
+          const eb = $("badge-blru");
+          if (eb) {
+            if (p.blru_ready > 0) {
+              eb.textContent = p.blru_ready > 99 ? "99+" : String(p.blru_ready);
+              eb.classList.remove("hidden");
+            } else eb.classList.add("hidden");
+          }
+        }
+        const prev = state.lastRevs;
+        state.lastRevs = p.rev;
+        if (!prev) return;
+
+        if (p.rev.blru !== prev.blru && state.tab !== "blru") {
+          api("/api/blru/state", { timeout: 6000 }).then((bs) => {
+            state.blruState = bs;
+            setCached("blru:state", bs);
+            updateBlruBadge(bs);
+          }).catch(() => {});
+        }
+        if (p.rev.profile !== prev.profile && state.tab === "chats" && !state.subView) {
+          api("/api/bootstrap", { timeout: 6000 }).then((b) => {
+            if (b && typeof b === "object") {
+              b.balance = preserveBalance(b.balance, state.bootstrap?.balance);
+              state.bootstrap = b;
+              setCached("bootstrap", b);
+              if (state.tab === "chats" && !state.subView && topSub) {
+                topSub.textContent = `${b.username} • ${Math.round(b.balance?.rub || 0)} ₽`;
+              }
+            }
+          }).catch(() => {});
+        }
+        const topics = activeLiveTopics();
+        if (topics.some((t) => p.rev[t] !== prev[t]) && state.liveRun) {
+          state.liveRun();
+        }
+      } catch (_) {
+        // Пульс молчит при кратковременных сбоях сети
+      } finally {
+        pulseBusy = false;
       }
-    }, 20000);
+    };
+    setInterval(runPulse, LIVE.pulse);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) runPulse(); });
   }
 
   init();
