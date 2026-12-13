@@ -1972,10 +1972,38 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertFalse(ok_code)
         self.assertEqual(bad_code, "")
 
-        # 2) Предпродажные вопросы про дату/место рег и торг — без [NEED_SELLER]
+        # 2) Предпродажные и постпродажные вопросы про место регистрации, дату рег и торг — без [NEED_SELLER]
+        for msg_loc, has_ord in (
+            ("Какое место регистрации?", False),
+            ("Где аккаунт зарегистрирован?", False),
+            ("Подскажи город регистрации", True),
+            ("Где регался акк?", True),
+            ("Откуда аккаунт?", False),
+        ):
+            r_loc = bot._ai_route_by_rules(msg_loc, has_order=has_ord)
+            self.assertIsNotNone(r_loc, msg=msg_loc)
+            self.assertFalse(r_loc[1], msg=msg_loc)
+            self.assertIn("самарской области", r_loc[0].lower(), msg=msg_loc)
+
+        r_loc_en = bot._ai_route_by_rules("Where was the account registered?", has_order=True)
+        self.assertIsNotNone(r_loc_en)
+        self.assertFalse(r_loc_en[1])
+        self.assertIn("samara oblast", r_loc_en[0].lower())
+
         r_reg = bot._ai_route_by_rules("Какая дата регистрации и город?", has_order=False)
         self.assertIsNotNone(r_reg)
         self.assertFalse(r_reg[1])
+        self.assertIn("самарской области", r_reg[0].lower())
+        self.assertIn("дата регистрации", r_reg[0].lower())
+
+        r_date = bot._ai_route_by_rules("Какая дата регистрации аккаунта?", has_order=False)
+        self.assertIsNotNone(r_date)
+        self.assertFalse(r_date[1])
+        self.assertNotIn("место регистрации", r_date[0].lower())
+
+        r_disp_loc = bot._ai_route_by_rules("Акк в бане, верни деньги, какое место регистрации?", has_order=True)
+        self.assertIsNotNone(r_disp_loc)
+        self.assertTrue(r_disp_loc[1])
 
         r_barg = bot._ai_route_by_rules("Можно дешевле, за 15р отдашь?", has_order=False)
         self.assertIsNotNone(r_barg)
