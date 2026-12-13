@@ -1810,6 +1810,74 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertGreater(p2["rev"]["profile"], rev0["profile"])
         self.assertGreater(p2["all"], p1["all"])
 
+    def test_order_dispute_preview_and_chat_id_resolution(self):
+        import asyncio
+        orig_acc = bot.acc
+        orig_names = dict(bot.chat_names)
+        try:
+            bot.chat_names.clear()
+            order_html = (
+                '<html><body>'
+                '<div class="chat chat-float" data-id="987654">'
+                '<div class="chat-msg-item"><div class="chat-msg-author-link">оповещение</div><div class="chat-msg-text">Покупатель Salimtopiee оплатил заказ #HKJEWKZW.</div></div>'
+                '<div class="chat-msg-item"><div class="chat-msg-author-link">Salomen3000</div><div class="chat-msg-text">Данные: Ник A Пароль B</div></div>'
+                '<div class="chat-msg-item"><div class="chat-msg-author-link">Salimtopiee</div><div class="chat-msg-text">Неверный пароль, хочу возврат средств!</div></div>'
+                '</div>'
+                '</body></html>'
+            )
+            fake_acc = SimpleNamespace(
+                username="Salomen3000",
+                id=11552367,
+                get_order=lambda oid: SimpleNamespace(
+                    id=oid,
+                    status=SimpleNamespace(name="PAID"),
+                    short_description="Test Lot",
+                    full_description="Long desc " * 30,
+                    sum=21.0,
+                    currency="₽",
+                    buyer_username="Salimtopiee",
+                    buyer_id=42,
+                    seller_username="Salomen3000",
+                    chat_id=None,
+                    html=order_html,
+                    review=None,
+                ),
+                get_chat_by_name=lambda name, make=True: SimpleNamespace(id=555111, name=name),
+            )
+            bot.acc = fake_acc
+            cat, reason = bot._classify_support_order("HKJEWKZW", "Salimtopiee", set())
+            self.assertEqual(cat, "dispute")
+            self.assertIn("Неверный пароль", reason)
+            self.assertEqual(bot.chat_names.get(987654), "Salimtopiee")
+
+            # Когда chat_names пуст, _support_item_buttons всё равно резолвит чат через get_chat_by_name
+            bot.chat_names.clear()
+            with patch.object(bot, "_webapp_btn", side_effect=lambda lbl, qs="": f"BTN:{lbl}:{qs}"):
+                rows = bot._support_item_buttons("⚠️ Заказ #HKJEWKZW (Salimtopiee) исключён из мульти-заявки: спор/жалоба в переписке")
+            flat_rows = [b for row in rows for b in row]
+            self.assertTrue(any(isinstance(b, str) and "tab=chat&chat_id=555111" in b for b in flat_rows))
+
+            # MiniApp _api_order_detail возвращает chat_id и chat_preview
+            bot.chat_names.clear()
+            srv = ws.MiniAppServer({
+                "get_acc": lambda: fake_acc,
+                "chat_names": bot.chat_names,
+                "remember_chat": bot.remember_chat,
+                "_find_chat_id_by_name": bot._find_chat_id_by_name,
+                "_extract_chat_id_from_order_html": bot._extract_chat_id_from_order_html,
+                "get_note": lambda key: {},
+            })
+            detail = asyncio.run(srv._api_order_detail("HKJEWKZW"))
+            self.assertEqual(detail["chat_id"], 987654)
+            self.assertGreaterEqual(len(detail["chat_preview"]), 2)
+            self.assertEqual(detail["chat_preview"][-1]["author"], "Salimtopiee")
+            self.assertIn("Неверный пароль", detail["chat_preview"][-1]["text"])
+            self.assertFalse(detail["chat_preview"][-1]["is_mine"])
+        finally:
+            bot.acc = orig_acc
+            bot.chat_names.clear()
+            bot.chat_names.update(orig_names)
+
 
 if __name__ == "__main__":
     unittest.main()

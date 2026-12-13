@@ -1580,6 +1580,34 @@ def _is_hard_support_dispute_reason(reason: str) -> bool:
     )
 
 
+def _short_support_snippet(text: str, limit: int = 85) -> str:
+    """Короткая однострочная выдержка сообщения для уведомления о споре/жалобе."""
+    s = " ".join(str(text or "").split())
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _extract_chat_id_from_order_html(html_raw: str) -> int | None:
+    """Извлекает numeric chat node id со страницы заказа FunPay /orders/<id>/."""
+    if not html_raw:
+        return None
+    for pat in (
+        r'href=["\'][^"\']*?/chat/\?node=(\d{4,12})',
+        r'<div[^>]+class=["\'][^"\']*\bchat(?:-float)?\b[^"\']*["\'][^>]+data-(?:id|node)=["\'](\d{4,12})["\']',
+        r'data-node=["\'](\d{4,12})["\']',
+    ):
+        m = re.search(pat, html_raw, re.I)
+        if m:
+            try:
+                val = int(m.group(1))
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return None
+
+
 def _llm_assess_support_dialog(
     oid: str,
     buyer: str,
@@ -1683,6 +1711,10 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
         return open_cat, f"метка продавца «{note_tag_label(note_tag)}»"
 
     html_raw = getattr(order, "html", None) or ""
+    if buyer and html_raw:
+        _cid_from_order = _extract_chat_id_from_order_html(html_raw)
+        if _cid_from_order:
+            remember_chat(_cid_from_order, buyer)
     soup = BeautifulSoup(html_raw, "html.parser") if html_raw else None
     if soup is None:
         return "ambiguous", "нет истории чата"
@@ -1749,7 +1781,8 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
                 or _HARD_DISPUTE_RE.search(txt)
                 or _SUPPORT_DISPUTE_RE.search(txt)
             ):
-                return "dispute", "сообщение поддержки/арбитража в чате"
+                snip = _short_support_snippet(txt)
+                return "dispute", (f"сообщение поддержки/арбитража в чате: «{snip}»" if snip else "сообщение поддержки/арбитража в чате")
             continue
 
         if cur_author in NOTIFY_IGNORE_USERS:
@@ -1857,15 +1890,19 @@ def _classify_support_order(oid: str, buyer: str, dispute_oids: set[str]) -> tup
             return llm_res
 
     if hard_disputes:
+        snip = _short_support_snippet(hard_disputes[-1])
         if seller_sent_fix_after_hard and not seller_refused_after_hard and not unanswered_buyer_msgs:
             return "clean", "продавец выдал замену/решение, возражений нет"
         if seller_replied_after_hard:
-            return "dispute", "спор/возврат не подтверждён как решённый после ответа"
-        return "dispute", "спор/жалоба в переписке"
+            return "dispute", (f"спор/возврат не подтверждён как решённый после ответа: «{snip}»" if snip else "спор/возврат не подтверждён как решённый после ответа")
+        return "dispute", (f"спор/жалоба в переписке: «{snip}»" if snip else "спор/жалоба в переписке")
     if soft_disputes:
-        return "dispute", "спор/жалоба в переписке"
+        snip = _short_support_snippet(soft_disputes[-1])
+        return "dispute", (f"спор/жалоба в переписке: «{snip}»" if snip else "спор/жалоба в переписке")
     if ai_escalated_waiting:
-        return "dispute", "ИИ позвал продавца / ожидается разбор проблемы"
+        buyer_turns = [t.get("text") or "" for t in turns if t.get("role") == "buyer" and (t.get("text") or t.get("is_img"))]
+        snip = _short_support_snippet(buyer_turns[-1]) if buyer_turns else ""
+        return "dispute", (f"ИИ позвал продавца / ждёт разбор: «{snip}»" if snip else "ИИ позвал продавца / ожидается разбор проблемы")
     if unanswered_buyer_msgs:
         return "ambiguous", f"неотвеченный вопрос покупателя: {unanswered_buyer_msgs[-1][:60]}"
     return "clean", "товар выдан, претензий нет"
@@ -2849,7 +2886,7 @@ def _support_item_buttons(item_html: str) -> list | None:
     tid = tid_m.group(1) if tid_m else ""
     buyer_m = re.search(r"#(?:[A-Za-z0-9]{5,})\s*\(([^)]+)\)", plain)
     buyer = buyer_m.group(1).strip() if buyer_m else ""
-    chat_id = _find_chat_id_by_name(buyer) if buyer else None
+    chat_id = _find_chat_id_by_name(buyer, resolve=True) if buyer else None
     rows: list[list] = []
     if chat_id:
         r1 = [Button.inline("✉️ Ответить", f"reply:{chat_id}".encode())]
@@ -2885,7 +2922,8 @@ async def support_loop():
             if SUPPORT_TEXT:
                 done = await asyncio.to_thread(check_support_tickets)
                 for item in done:
-                    await notify(item, buttons=_support_item_buttons(item))
+                    btns = await asyncio.to_thread(_support_item_buttons, item)
+                    await notify(item, buttons=btns)
             inbox_alerts = await asyncio.to_thread(_check_support_inbox_alerts)
             for tid, alert_txt in inbox_alerts:
                 wb = _webapp_btn("📱 Открыть тикет", f"tab=ticket&ticket_id={tid}")
@@ -4372,14 +4410,28 @@ def funpay_sweep() -> list:
     return hits
 
 
-def _find_chat_id_by_name(username: str) -> int | None:
-    """Ищет chat_id покупателя в кэше имён чатов без лишних запросов к FunPay."""
+def _find_chat_id_by_name(username: str, html_raw: str = "", resolve: bool = False) -> int | None:
+    """Ищет chat_id покупателя в кэше имён, HTML заказа или через FunPay API."""
     target = (username or "").strip().lower()
     if not target:
         return None
     for cid, cname in list(chat_names.items()):
         if (cname or "").strip().lower() == target:
             return cid
+    if html_raw:
+        cid = _extract_chat_id_from_order_html(html_raw)
+        if cid:
+            remember_chat(cid, username)
+            return cid
+    if resolve and "acc" in globals() and hasattr(acc, "get_chat_by_name"):
+        try:
+            ch = acc.get_chat_by_name(username, True)
+            cid = int(getattr(ch, "id", 0) or 0) if ch else 0
+            if cid > 0:
+                remember_chat(cid, str(getattr(ch, "name", None) or username))
+                return cid
+        except Exception as e:
+            log.debug("Не удалось найти chat_id для %s: %s", username, e)
     return None
 
 
@@ -10638,6 +10690,7 @@ async def main():
                 "_cache_sold_order_by_id": _cache_sold_order_by_id,
                 "_parse_sold_order_html": _parse_sold_order_html,
                 "_find_chat_id_by_name": _find_chat_id_by_name,
+                "_extract_chat_id_from_order_html": _extract_chat_id_from_order_html,
                 "_ai_escalated": _ai_escalated,
                 "_ai_manual_pause_until": _ai_manual_pause_until,
                 "_ai_muted_until": _ai_muted_until,

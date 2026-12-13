@@ -2499,10 +2499,10 @@ class MiniAppServer:
             except Exception:
                 pass
 
-        # Также подтягиваем выданные строки прямо из объекта Order (secrets/delivered)
+        # Также подтягиваем выданные строки прямо из объекта Order (secrets/delivered) и мини-ленту чата
         raw_delivery = "\n".join(c["raw"] for c in creds if c.get("raw"))
-        if not raw_delivery and html_raw:
-            soup = BeautifulSoup(html_raw, "html.parser")
+        soup = BeautifulSoup(html_raw, "html.parser") if html_raw else None
+        if not raw_delivery and soup is not None:
             sec_el = soup.select_one(".secret-placeholder, .order-secrets")
             if sec_el:
                 raw_delivery = sec_el.get_text("\n", strip=True)
@@ -2518,10 +2518,82 @@ class MiniAppServer:
             }
 
         find_chat = self.ctx.get("_find_chat_id_by_name")
+        extract_cid = self.ctx.get("_extract_chat_id_from_order_html")
         buyer = str(getattr(o, "buyer_username", "") or "")
-        chat_id = find_chat(buyer) if callable(find_chat) and buyer else None
+        chat_id = None
+        if callable(extract_cid) and html_raw:
+            chat_id = extract_cid(html_raw)
+        if not chat_id and html_raw:
+            m_cid = re.search(r'href=["\'][^"\']*?/chat/\?node=(\d{4,12})', html_raw, re.I) or re.search(r'data-(?:id|node)=["\'](\d{4,12})["\']', html_raw, re.I)
+            if m_cid:
+                chat_id = int(m_cid.group(1))
+        if not chat_id and callable(find_chat) and buyer:
+            try:
+                chat_id = find_chat(buyer, html_raw) if "html_raw" in getattr(find_chat, "__code__", type("", (), {"co_varnames": ()})).co_varnames else find_chat(buyer)
+            except Exception:
+                chat_id = find_chat(buyer)
         if not chat_id:
             chat_id = getattr(o, "chat_id", None)
+        if not chat_id and buyer and acc and hasattr(acc, "get_chat_by_name"):
+            try:
+                ch = await asyncio.to_thread(acc.get_chat_by_name, buyer, True)
+                if ch and getattr(ch, "id", None):
+                    chat_id = int(ch.id)
+            except Exception as e:
+                log.debug("order_detail get_chat_by_name(%s) failed: %s", buyer, e)
+        if chat_id and buyer:
+            rem_fn = self.ctx.get("remember_chat")
+            if callable(rem_fn):
+                rem_fn(int(chat_id), buyer)
+            elif isinstance(self.ctx.get("chat_names"), dict):
+                self.ctx["chat_names"][int(chat_id)] = buyer
+
+        chat_preview: list[dict] = []
+        if soup is not None:
+            my_name = str(getattr(acc, "username", "") or "").strip().lower()
+            cur_author = ""
+            cur_is_mine = False
+            cur_is_staff = False
+            cur_is_sys = False
+            all_items: list[dict] = []
+            paid_idx = -1
+            oid_low = f"#{order_id.lower()}"
+            for el in soup.select(".chat-msg-item"):
+                auth_links = el.select(".chat-msg-author-link")
+                auth_labels = el.select(".chat-msg-author-label")
+                if auth_links or auth_labels:
+                    link_txt = " ".join(" ".join(x.get_text(" ", strip=True) for x in auth_links).split())
+                    lbl_txt = " ".join(" ".join(x.get_text(" ", strip=True) for x in auth_labels).split())
+                    cur_author = f"{link_txt} ({lbl_txt})".strip() if (link_txt and lbl_txt) else (link_txt or lbl_txt)
+                    auth_low = f"{link_txt} {lbl_txt}".lower()
+                    cur_is_sys = "оповещение" in auth_low or "funpay" in auth_low and not lbl_txt
+                    cur_is_staff = bool(re.search(r"\b(?:support|поддержка|арбитраж|модератор|администратор)\b", auth_low))
+                    cur_is_mine = bool(my_name and link_txt.strip().lower().startswith(my_name) and not cur_is_staff)
+                body_el = el.select_one(".chat-msg-text")
+                txt = " ".join((body_el or el).get_text(" ", strip=True).split())
+                is_img = bool(el.select_one("img, a[href*='sfunpay.com']"))
+                if not txt and not is_img:
+                    continue
+                date_el = el.select_one(".chat-msg-date")
+                tm = date_el.get_text(" ", strip=True) if date_el else ""
+                if oid_low in txt.lower() and ("оплатил заказ" in txt.lower() or "paid for order" in txt.lower()):
+                    paid_idx = len(all_items)
+                if len(txt) > 320:
+                    txt = txt[:319].rstrip() + "…"
+                all_items.append({
+                    "author": cur_author or buyer or "Чат",
+                    "text": txt,
+                    "is_mine": cur_is_mine,
+                    "is_staff": cur_is_staff,
+                    "is_sys": cur_is_sys,
+                    "is_img": is_img,
+                    "time": tm,
+                })
+            if paid_idx >= 0:
+                sliced = all_items[paid_idx:]
+            else:
+                sliced = all_items
+            chat_preview = sliced[-12:]
 
         return {
             "id": order_id,
@@ -2533,7 +2605,8 @@ class MiniAppServer:
             "buyer": buyer,
             "buyer_id": getattr(o, "buyer_id", None),
             "seller": str(getattr(o, "seller_username", "") or ""),
-            "chat_id": chat_id,
+            "chat_id": int(chat_id) if chat_id else None,
+            "chat_preview": chat_preview,
             "credentials": creds,
             "raw_delivery": raw_delivery,
             "review": review_data,

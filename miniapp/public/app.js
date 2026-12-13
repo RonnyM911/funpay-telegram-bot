@@ -1993,19 +1993,54 @@
           </div>
         </div>` : "";
 
+      const descHtml = o.full_description
+        ? (o.full_description.length > 180
+          ? `<details class="ord-desc-details"><summary>📄 Описание лота</summary><div class="small muted" style="margin-top:6px">${esc(o.full_description)}</div></details>`
+          : `<div class="small muted" style="margin-top:8px">${esc(o.full_description)}</div>`)
+        : "";
+
+      const previewMsgs = Array.isArray(o.chat_preview) ? o.chat_preview : [];
+      const chatPreviewHtml = (previewMsgs.length || o.chat_id) ? `
+        <div class="card">
+          <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <span>💬 Переписка по заказу</span>
+            ${previewMsgs.length ? `<span class="small muted">последние ${previewMsgs.length}</span>` : ""}
+          </div>
+          ${previewMsgs.length ? `
+            <div class="ord-chat-list">
+              ${previewMsgs.map((m) => {
+                const cls = m.is_staff ? "staff" : (m.is_sys ? "sys" : (m.is_mine ? "mine" : "buyer"));
+                const body = `${m.is_img ? "📸 [скриншот] " : ""}${m.text || ""}`.trim();
+                return `
+                  <div class="ord-chat-msg ${cls}">
+                    <div class="ord-chat-meta">
+                      <b>${esc(m.author || (m.is_mine ? "Вы" : o.buyer))}</b>
+                      ${m.time ? `<span class="muted">${esc(m.time)}</span>` : ""}
+                    </div>
+                    <div class="ord-chat-txt">${esc(body)}</div>
+                  </div>`;
+              }).join("")}
+            </div>` : `<div class="small muted">Сообщений в карточке заказа не найдено — открой полный чат.</div>`}
+          ${o.chat_id ? `
+            <div class="row-actions" style="margin-top:10px">
+              <button class="chip-btn primary" id="btn-ord-chat-2">💬 Открыть весь чат и ответить</button>
+            </div>` : ""}
+        </div>` : "";
+
       setViewHtml(`
         <div class="card">
           <div class="card-title">${esc(o.title || "Заказ")}</div>
           <div class="card-row"><span class="muted">Покупатель</span><b>${esc(o.buyer)}</b></div>
           <div class="card-row"><span class="muted">Сумма</span><b>${o.sum} ${esc(o.currency)}</b></div>
           <div class="card-row"><span class="muted">Статус</span><b>${esc(o.status)}</b></div>
-          ${o.full_description ? `<div class="small muted" style="margin-top:8px">${esc(o.full_description)}</div>` : ""}
           <div class="row-actions">
             ${o.chat_id ? `<button class="chip-btn primary" id="btn-ord-chat">💬 Открыть чат</button>` : ""}
             <button class="chip-btn" id="btn-ord-ticket">🎫 Заявка в поддержку</button>
             ${o.status !== "REFUNDED" ? `<button class="chip-btn danger" id="btn-ord-refund">💸 Вернуть деньги</button>` : ""}
           </div>
+          ${descHtml}
         </div>
+        ${chatPreviewHtml}
         <div class="card">
           <div class="card-title">🔑 Данные аккаунта / автовыдача</div>
           ${credsHtml || `<div class="small muted">${o.raw_delivery ? esc(o.raw_delivery) : "Нет распарсенных данных"}</div>`}
@@ -2020,7 +2055,9 @@
         ${revHtml}
       `);
       view.querySelectorAll("[data-copy]").forEach((b) => { b.onclick = () => copyText(b.dataset.copy, b.dataset.lbl); });
-      if ($("btn-ord-chat")) $("btn-ord-chat").onclick = () => openChat(Number(o.chat_id), o.buyer);
+      const goChat = () => openChat(Number(o.chat_id), o.buyer, "", { type: "order", orderId: o.id });
+      if ($("btn-ord-chat")) $("btn-ord-chat").onclick = goChat;
+      if ($("btn-ord-chat-2")) $("btn-ord-chat-2").onclick = goChat;
       $("btn-ord-ticket").onclick = () => openNewTicketModal(o.id, o.buyer);
       if ($("btn-ord-note")) {
         $("btn-ord-note").onclick = () => openNoteModal("orders", o.id, `заказ #${o.id}`, { note: o.note || "", tag: o.tag || "" }, () => openOrderDetail(o.id));
