@@ -1878,6 +1878,81 @@ class TestMiniAppFixes(unittest.TestCase):
             bot.chat_names.clear()
             bot.chat_names.update(orig_names)
 
+    def test_support_routes_non_hard_disputes_to_list2_by_default(self):
+        orig_acc = bot.acc
+        orig_rem = dict(bot.reminders_last)
+        orig_inc = bot.SUPPORT_INCLUDE_AMBIGUOUS
+        submitted: list[dict] = []
+
+        class _FakeTicketSess:
+            def __init__(self):
+                self.headers = {}
+
+            def get(self, url, timeout=15):
+                if url.endswith("/tickets/new/1"):
+                    return SimpleNamespace(status_code=200, content=b'<input name="ticket[_token]" value="tok123">')
+                return SimpleNamespace(status_code=200, content=b'<a href="/tickets/777">')
+
+            def post(self, url, data=None, timeout=15):
+                submitted.append(dict(data or {}))
+                return SimpleNamespace(status_code=200, content=b"{}")
+
+        try:
+            bot.SUPPORT_INCLUDE_AMBIGUOUS = True
+            bot.reminders_last.clear()
+            paid_ts = 1_000_000.0
+            now_ts = paid_ts + 30 * 3600
+            orders = [
+                SimpleNamespace(id="CLN99999", buyer_username="CleanBuyer", html="", date=None),
+                SimpleNamespace(id="HKJEWKZW", buyer_username="Salimtopiee", html="", date=None),
+                SimpleNamespace(id="BLBM51GE", buyer_username="Davidezy5", html="", date=None),
+                SimpleNamespace(id="BADREV01", buyer_username="AngryBuyer", html="", date=None),
+                SimpleNamespace(id="EXT00001", buyer_username="OldTicket", html="", date=None),
+            ]
+            bot.acc = SimpleNamespace(username="Salomen3000", get_sells=lambda state="paid": (None, orders))
+            fake_s = _FakeTicketSess()
+
+            def _fake_cls(oid, buyer, disp):
+                if oid == "EXT00001":
+                    return "dispute", "уже есть тикет/арбитраж"
+                if oid == "BADREV01":
+                    return "dispute", "негативный отзыв (1★)"
+                if oid == "HKJEWKZW":
+                    return "dispute", "спор/жалоба в переписке: «Закинь возырат пш»"
+                if oid == "BLBM51GE":
+                    return "dispute", "AI-оценка: Проблема со входом не решена"
+                return "clean", "товар выдан, претензий нет"
+
+            with patch.object(bot.time, "time", return_value=now_ts), \
+                 patch.object(bot, "_order_paid_ts", return_value=paid_ts), \
+                 patch.object(bot, "_support_session", return_value=(fake_s, lambda _: None)), \
+                 patch.object(bot, "_inspect_support_tickets", return_value=(set(), {}, {"EXT00001"})), \
+                 patch.object(bot, "_save_reminders", lambda: None), \
+                 patch.object(bot, "_ticket_list_ids", side_effect=[{700}, {700, 777}]), \
+                 patch.object(bot, "_classify_support_order", side_effect=_fake_cls):
+                events = bot.check_support_tickets()
+
+            self.assertEqual(len(submitted), 1)
+            ids_sent = submitted[0]["ticket[fields][2]"]
+            self.assertIn("CLN99999", ids_sent)
+            self.assertIn("HKJEWKZW", ids_sent)
+            self.assertIn("BLBM51GE", ids_sent)
+            self.assertNotIn("BADREV01", ids_sent)
+            self.assertNotIn("EXT00001", ids_sent)
+            body = submitted[0]["ticket[comment][body_html]"]
+            self.assertIn("1. Список", body)
+            self.assertIn("2. Список", body)
+            self.assertTrue(any("тикет <b>#777</b>" in e for e in events))
+            self.assertTrue(any("#HKJEWKZW" in e and "Список 2" in e for e in events))
+            self.assertTrue(any("#BLBM51GE" in e and "Список 2" in e for e in events))
+            self.assertTrue(bot.reminders_last.get("BADREV01:support_skip_hard"))
+            self.assertTrue(bot.reminders_last.get("EXT00001:support_skip_hard"))
+        finally:
+            bot.SUPPORT_INCLUDE_AMBIGUOUS = orig_inc
+            bot.reminders_last.clear()
+            bot.reminders_last.update(orig_rem)
+            bot.acc = orig_acc
+
 
 if __name__ == "__main__":
     unittest.main()

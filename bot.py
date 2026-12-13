@@ -111,9 +111,9 @@ REMINDER_INTERVAL_HOURS = float(os.getenv("REMINDER_INTERVAL_HOURS", "4"))
 SUPPORT_CONFIRM_HOURS = float(os.getenv("SUPPORT_CONFIRM_HOURS", "24"))
 # Как часто (в минутах) проверять: не перевалил ли какой-то заказ за срок
 SUPPORT_CHECK_MINUTES = float(os.getenv("SUPPORT_CHECK_MINUTES", "10"))
-# Автоотправка неоднозначных заказов (где есть неотвеченные вопросы покупателя) выключена по умолчанию,
-# иначе FunPay сразу переводит такие заказы в арбитраж на 3-5 суток. 1 = включать в авто-тикет.
-SUPPORT_INCLUDE_AMBIGUOUS = os.getenv("SUPPORT_INCLUDE_AMBIGUOUS", "0").strip().lower() in ("1", "true", "yes")
+# Автоотправка неоднозначных и переписочных спорных заказов (кроме уже имеющих тикет/арбитраж или <=3★ отзыв)
+# в Список 2 заявки: поддержка/арбитраж рассмотрит и закроет такие заказы вместо вечного ожидания. 0 = отключает.
+SUPPORT_INCLUDE_AMBIGUOUS = os.getenv("SUPPORT_INCLUDE_AMBIGUOUS", "1").strip().lower() in ("1", "true", "yes")
 PURGE_INTERVAL_MINUTES = float(os.getenv("PURGE_INTERVAL_MINUTES", "60"))
 PURGE_ENABLED = int(os.getenv("PURGE_ENABLED", "1"))
 TG_REMOTE_DEDUP = int(os.getenv("TG_REMOTE_DEDUP", "0"))
@@ -1969,8 +1969,8 @@ def send_support_ticket(
         raise RuntimeError("не удалось получить CSRF-токен формы заявки")
 
     ids_str = ", ".join(oid for oid, _ in all_orders)
-    if len(all_orders) == 1:
-        single_oid, single_buyer = all_orders[0]
+    if len(clean_orders) == 1 and not ambiguous_orders:
+        single_oid, single_buyer = clean_orders[0]
         body = SUPPORT_TEXT.format(
             order=single_oid, buyer=single_buyer, hours=SUPPORT_CONFIRM_HOURS
         )
@@ -2261,25 +2261,29 @@ def check_support_tickets() -> list[str]:
     events_out: list[str] = []
     clean_orders: list[tuple[str, str]] = []
     ambiguous_orders: list[tuple[str, str]] = []
+    routed_disputes: list[tuple[str, str, str]] = []
     mature.sort()
 
     for paid, oid, buyer in mature:
         cat, reason = _classify_support_order(oid, buyer, dispute_oids)
         if cat == "dispute":
-            if _is_hard_support_dispute_reason(reason):
-                reminders_last[f"{oid}:support_skip_hard"] = now
-                reminders_last[f"{oid}:support_skip"] = now
-            sig = f"dispute:{reason[:70]}"
-            if reminders_last.get(f"{oid}:skip_sig") != sig:
-                reminders_last[f"{oid}:skip_sig"] = sig
-                _save_reminders()
-                log.info("Поддержка: заказ #%s (%s) исключён из мульти-заявки (%s)", oid, buyer, reason)
-                events_out.append(f"⚠️ Заказ <b>#{oid}</b> ({esc(buyer)}) исключён из мульти-заявки: {esc(reason)}")
-            else:
-                log.debug("Поддержка: заказ #%s (%s) всё ещё исключён (%s)", oid, buyer, reason)
-            continue
+            is_hard = _is_hard_support_dispute_reason(reason)
+            if is_hard or not SUPPORT_INCLUDE_AMBIGUOUS:
+                if is_hard:
+                    reminders_last[f"{oid}:support_skip_hard"] = now
+                    reminders_last[f"{oid}:support_skip"] = now
+                sig = f"dispute:{reason[:70]}"
+                if reminders_last.get(f"{oid}:skip_sig") != sig:
+                    reminders_last[f"{oid}:skip_sig"] = sig
+                    _save_reminders()
+                    log.info("Поддержка: заказ #%s (%s) исключён из мульти-заявки (%s)", oid, buyer, reason)
+                    events_out.append(f"⚠️ Заказ <b>#{oid}</b> ({esc(buyer)}) исключён из мульти-заявки: {esc(reason)}")
+                else:
+                    log.debug("Поддержка: заказ #%s (%s) всё ещё исключён (%s)", oid, buyer, reason)
+                continue
+            routed_disputes.append((oid, buyer, reason))
 
-        if cat != "clean" and not SUPPORT_INCLUDE_AMBIGUOUS:
+        if cat == "ambiguous" and not SUPPORT_INCLUDE_AMBIGUOUS:
             sig = f"{cat}:{reason[:70]}"
             if reminders_last.get(f"{oid}:skip_sig") != sig and not reminders_last.get(f"{oid}:ambiguous_notified"):
                 reminders_last[f"{oid}:skip_sig"] = sig
@@ -2350,6 +2354,13 @@ def check_support_tickets() -> list[str]:
     summary = " | ".join(parts)
     log.info("Мульти-тикет отправлен (%s): тикет #%s", summary, ticket_id)
     events_out.append(f"📨 Мульти-заявка отправлена (тикет <b>#{ticket_id}</b>): {esc(summary)}")
+    amb_oids = {oid for oid, _ in ambiguous_orders}
+    for oid, buyer, reason in routed_disputes:
+        if oid in amb_oids:
+            events_out.append(
+                f"⚖️ Заказ <b>#{oid}</b> ({esc(buyer)}) включён в Список 2 тикета <b>#{ticket_id}</b> "
+                f"(на разбор арбитражу): {esc(reason)}"
+            )
     return events_out
 
 
