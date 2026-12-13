@@ -1229,7 +1229,7 @@ class MiniAppServer:
             return {**self._last_good_balance, "stale": True}
         return {"rub": 0.0, "usd": 0.0, "eur": 0.0, "avail_rub": 0.0, "ok": False, "stale": True}
 
-    async def _load_balance_cached(self, ttl: float = 5.0, stale_ttl: float = 90.0, force: bool = False) -> dict:
+    async def _load_balance_cached(self, ttl: float = 10.0, stale_ttl: float = 90.0, force: bool = False) -> dict:
         val = await self._cached_swr("balance", ttl, stale_ttl, self._load_balance, force=force)
         # Никогда не залипаем на stale / временном 0.00 ₽ в кэше
         if isinstance(val, dict) and (val.get("stale") or not val.get("ok") or (not self._bal_has_value(val) and not val.get("confirmed_zero"))):
@@ -1255,18 +1255,32 @@ class MiniAppServer:
             if not soup.find("div", {"class": "user-link-name"}):
                 return None
             els = list(soup.select(".balances-value")) + list(soup.select("span.badge-balance"))
+            rub_val = None
+            usd_val = 0.0
+            eur_val = 0.0
             ordered_els = sorted(
                 els,
                 key=lambda el: (0 if ("₽" in el.get_text(" ", strip=True) or "р" in el.get_text(" ", strip=True).lower()) else 1),
             )
             for el in ordered_els:
                 raw_txt = el.get_text(" ", strip=True).replace("\xa0", " ").replace(" ", "")
-                if ("$" in raw_txt or "€" in raw_txt) and "₽" not in raw_txt:
-                    continue
                 m = re.search(r"(\d+(?:[.,]\d+)?)", raw_txt)
-                if m:
-                    rub = float(m.group(1).replace(",", "."))
-                    return {"rub": rub, "usd": 0.0, "eur": 0.0, "avail_rub": rub}
+                if not m:
+                    continue
+                num = float(m.group(1).replace(",", "."))
+                if "$" in raw_txt:
+                    if usd_val == 0.0:
+                        usd_val = num
+                    continue
+                if "€" in raw_txt:
+                    if eur_val == 0.0:
+                        eur_val = num
+                    continue
+                if rub_val is None:
+                    rub_val = num
+            if rub_val is not None or usd_val > 0 or eur_val > 0:
+                rv = float(rub_val or 0.0)
+                return {"rub": rv, "usd": usd_val, "eur": eur_val, "avail_rub": rv}
         except Exception:
             pass
         return None
@@ -1289,7 +1303,7 @@ class MiniAppServer:
                 b = await asyncio.to_thread(fn)
             except Exception:
                 b = None
-        if b is not None:
+        if b is not None and not getattr(b, "_is_stale", False):
             if isinstance(b, (int, float)):
                 raw_b = {"rub": float(b), "usd": 0.0, "eur": 0.0}
             else:
@@ -1302,6 +1316,16 @@ class MiniAppServer:
             if self._bal_has_value(raw_b):
                 return self._remember_balance(raw_b)
             saw_zero = True
+        elif b is not None and getattr(b, "_is_stale", False):
+            # Живой запрос баланса не удался, сохраним stale только как резерв после свежих проверок
+            stale_b = {
+                "rub": float(getattr(b, "total_rub", 0) or 0),
+                "usd": float(getattr(b, "total_usd", 0) or 0),
+                "eur": float(getattr(b, "total_eur", 0) or 0),
+                "avail_rub": float(getattr(b, "available_rub", 0) or 0),
+            }
+            if self._bal_has_value(stale_b) and not self._last_good_balance:
+                self._last_good_balance = {**stale_b, "ok": True, "stale": True}
         try:
             r_bal = await asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True)
             raw_parsed = self._extract_raw_balance_from_html(r_bal.content.decode("utf-8", "replace"))
@@ -3228,7 +3252,7 @@ class MiniAppServer:
             top_fn = self.ctx.get("collect_top")
             # Статистика и топ серверов шарят _raw_sells_cache: даём реальный бюджет,
             # чтобы холодный старт не кэшировал нули при таймауте
-            stats_budget = 22.0 if force else 15.0
+            stats_budget = 26.0 if force else 20.0
 
             async def _safe_stats():
                 try:
@@ -3246,21 +3270,21 @@ class MiniAppServer:
                 try:
                     if not callable(top_fn):
                         return []
-                    return await asyncio.wait_for(asyncio.to_thread(top_fn, 30), timeout=stats_budget)
+                    return await asyncio.wait_for(asyncio.to_thread(top_fn, 30), timeout=12.0)
                 except asyncio.TimeoutError:
-                    log.debug("profile collect_top deferred (budget %.1fs)", stats_budget)
+                    log.debug("profile collect_top deferred")
                     return []
                 except Exception as e:
                     log.debug("profile collect_top failed: %s", e)
                     return []
 
             bal, stats, r_prof = await asyncio.gather(
-                self._load_balance_cached(5.0, 90.0, force=force),
+                self._load_balance_cached(10.0, 90.0, force=force),
                 _safe_stats(),
                 asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
             )
-            # Топ серверов сразу берёт свежий _raw_sells_cache за 0.001 с, не конкурируя с collect_stats
-            top = await _safe_top()
+            # Топ серверов сразу берёт свежий _raw_sells_cache за 0.001 с, только если _safe_stats не упал по таймауту
+            top = await _safe_top() if stats else []
             prof_html = r_prof.content.decode("utf-8", "replace")
             bal = self._resolve_html_balance_fallback(bal, prof_html)
             rev_info = parse_profile_reviews_html(prof_html)
@@ -3278,7 +3302,7 @@ class MiniAppServer:
             }
             return out
 
-        res = await self._cached_swr("profile", 5.0, 90.0, _load, force=force)
+        res = await self._cached_swr("profile", 30.0, 180.0, _load, force=force)
         # Никогда не держим в кэше профиль с пустой статистикой или временным/нулевым сбойным балансом
         if isinstance(res, dict) and (not (res.get("stats") or {}) or self._balance_unhealthy(res.get("balance"))):
             self._cache.pop("profile", None)
@@ -3289,7 +3313,7 @@ class MiniAppServer:
             acc = self._acc()
             r, bal = await asyncio.gather(
                 asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True),
-                self._load_balance_cached(5.0, 90.0, force=force),
+                self._load_balance_cached(10.0, 90.0, force=force),
             )
             fin_html = r.content.decode("utf-8", "replace")
             bal = self._resolve_html_balance_fallback(bal, fin_html)
@@ -3298,7 +3322,7 @@ class MiniAppServer:
                 "transactions": parse_finance_html(fin_html),
                 "updated_at": int(time.time()),
             }
-        res = await self._cached_swr("finance", 8.0, 120.0, _load, force=force)
+        res = await self._cached_swr("finance", 20.0, 150.0, _load, force=force)
         if isinstance(res, dict) and self._balance_unhealthy(res.get("balance")):
             self._cache.pop("finance", None)
         return res

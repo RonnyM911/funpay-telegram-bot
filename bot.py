@@ -3268,19 +3268,34 @@ def _parse_balance_from_html(html_text: str):
                     float(str(sel.get("data-balance-eur") or 0).strip().replace(",", ".") or 0),
                 )
         bal_els = list(soup.select(".balances-value")) + list(soup.select("span.badge-balance"))
-        # Предпочитаем элемент с рублевым знаком ₽, чтобы не схватить "0 $" / "0 €" как RUB
+        # Предпочитаем элемент с рублевым знаком ₽, чтобы не схватить "0 $" / "0 €" как RUB,
+        # а USD/EUR также сохраняем отдельно.
+        rub_val = None
+        usd_val = 0.0
+        eur_val = 0.0
         ordered_els = sorted(
             bal_els,
             key=lambda el: (0 if ("₽" in el.get_text(" ", strip=True) or "р" in el.get_text(" ", strip=True).lower()) else 1),
         )
         for bal_el in ordered_els:
             raw_txt = bal_el.get_text(" ", strip=True).replace("\xa0", " ").replace(" ", "")
-            if ("$" in raw_txt or "€" in raw_txt) and "₽" not in raw_txt:
-                continue
             m = re.search(r"(\d+(?:[.,]\d+)?)", raw_txt)
-            if m:
-                rub = float(m.group(1).replace(",", "."))
-                return types.Balance(rub, rub, 0.0, 0.0, 0.0, 0.0)
+            if not m:
+                continue
+            num = float(m.group(1).replace(",", "."))
+            if "$" in raw_txt:
+                if usd_val == 0.0:
+                    usd_val = num
+                continue
+            if "€" in raw_txt:
+                if eur_val == 0.0:
+                    eur_val = num
+                continue
+            if rub_val is None:
+                rub_val = num
+        if rub_val is not None or usd_val > 0 or eur_val > 0:
+            rv = float(rub_val or 0.0)
+            return types.Balance(rv, rv, usd_val, usd_val, eur_val, eur_val)
     except Exception:
         return None
     return None
@@ -3324,7 +3339,7 @@ def _get_balance_safe():
             log.warning("Статистика: не удалось получить лоты для баланса: %s", e)
 
     saw_zero_offer = False
-    for lid in candidates[:2]:
+    for lid in candidates[:1]:
         try:
             bal = acc.get_balance(lid)
             if _balance_is_positive(bal):
@@ -3360,10 +3375,20 @@ def _get_balance_safe():
                     return bal
             except Exception:
                 pass
+            if _last_good_balance is not None:
+                try:
+                    setattr(_last_good_balance, "_is_stale", True)
+                except Exception:
+                    pass
             return _last_good_balance
     except Exception as e:
         log.warning("Статистика: баланс через account/balance не удался: %s", e)
 
+    if _last_good_balance is not None:
+        try:
+            setattr(_last_good_balance, "_is_stale", True)
+        except Exception:
+            pass
     return _last_good_balance
 
 
@@ -3407,11 +3432,11 @@ def _get_sells_since(since_ts: float, max_pages: int = 15, time_budget: float = 
             ]
             return orders, cached[2]
 
-        # Инкрементальный режим: база за период уже скачана (до 6 ч назад),
+        # Инкрементальный режим: база за период уже скачана (до 30 мин назад),
         # догружаем только 1-2 свежие страницы (пока не встретим знакомые старые заказы)
         if (
             cached is not None
-            and (now_s - cached[0] < 21600.0)
+            and (now_s - cached[0] < 1800.0)
             and cached[1] <= since_ts + 60.0
             and len(cached[3]) >= 10
         ):
@@ -3472,14 +3497,19 @@ def _get_sells_since(since_ts: float, max_pages: int = 15, time_budget: float = 
             nf, batch = acc.get_sells(start_from=next_from)
             if not batch:
                 break
-            older = False
+            tail_flags: list[bool] = []
             for o in batch:
                 ts = _order_paid_ts(o)
                 if ts is not None and ts >= since_ts:
                     collected.append(o)
+                    tail_flags.append(False)
                 elif ts is not None:
-                    older = True
-            if older or nf is None:
+                    tail_flags.append(True)
+            # Не обрываем обход страницы из-за 1-2 старых переоткрытых заказов вверху:
+            # останавливаемся только когда хвост страницы целиком старше since_ts.
+            tail_window = tail_flags[-5:]
+            all_tail_old = bool(tail_window) and all(tail_window)
+            if all_tail_old or nf is None:
                 break
             next_from = nf
         else:
@@ -3521,7 +3551,7 @@ def collect_stats(progress=None) -> dict:
         # Запускаем баланс, историю продаж и неподтверждённые заказы (до 2 параллельно, чтобы не рвало TLS)
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_bal = pool.submit(_get_balance_safe)
-            f_sells = pool.submit(_get_sells_since, fetch_since, 12, 10.0, progress)
+            f_sells = pool.submit(_get_sells_since, fetch_since, 25, 20.0, progress)
             f_paid = pool.submit(_fetch_paid)
             balance = f_bal.result()
             raw_orders, early_stop = f_sells.result()

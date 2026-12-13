@@ -2005,6 +2005,66 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertIn("ошиблись сервером", r_wrong[0])
         self.assertNotIn("youtube", r_wrong[0].lower())
 
+    def test_balance_staleness_and_sells_since_out_of_order(self):
+        import asyncio
+        # 1) _parse_balance_from_html извлекает ₽, $ и € одновременно
+        bal = bot._parse_balance_from_html(
+            '<div class="user-link-name">Salomen3000</div>'
+            '<div class="balances-value">438.51 ₽</div>'
+            '<div class="balances-value">2.50 $</div>'
+            '<div class="balances-value">1.20 €</div>'
+        )
+        self.assertIsNotNone(bal)
+        self.assertAlmostEqual(bal.total_rub, 438.51)
+        self.assertAlmostEqual(bal.total_usd, 2.50)
+        self.assertAlmostEqual(bal.total_eur, 1.20)
+
+        # 2) Помеченный _is_stale баланс от _get_balance_safe не выдаётся за свежий
+        stale_obj = SimpleNamespace(total_rub=438.51, total_usd=0.0, total_eur=0.0, available_rub=400.0, _is_stale=True)
+        acc_fail = SimpleNamespace(
+            id=1, username="Salomen3000",
+            method=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("net")),
+            get_balance=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("net")),
+        )
+        srv = ws.MiniAppServer({"get_acc": lambda: acc_fail, "_get_balance_safe": lambda: stale_obj})
+        res = asyncio.run(srv._load_balance())
+        self.assertTrue(res["stale"])
+        self.assertAlmostEqual(res["rub"], 438.51)
+
+        # 3) _get_sells_since не обрезает месяц на первой странице из-за 1 старого заказа вперемешку
+        orig_acc = bot.acc
+        orig_raw = bot._raw_sells_cache
+        orig_stale = bot._raw_sells_stale
+        try:
+            bot._raw_sells_cache = None
+            bot._raw_sells_stale = False
+            since_ts = 1_000_000.0
+            p1_orders = [SimpleNamespace(id="OLD_TOP", _ts=since_ts - 5000)] + [
+                SimpleNamespace(id=f"D1_{i}", _ts=since_ts + 1000 + i) for i in range(6)
+            ]
+            p2_orders = [
+                SimpleNamespace(id=f"D2_{i}", _ts=since_ts + 500 + i) for i in range(5)
+            ] + [
+                SimpleNamespace(id=f"END_{i}", _ts=since_ts - 1000 - i) for i in range(6)
+            ]
+
+            def _fake_sells(start_from=None):
+                if start_from is None:
+                    return "p2", p1_orders
+                if start_from == "p2":
+                    return "p3", p2_orders
+                return None, []
+
+            bot.acc = SimpleNamespace(get_sells=_fake_sells)
+            with patch.object(bot, "_order_paid_ts", side_effect=lambda o: o._ts):
+                res_orders, early = bot._get_sells_since(since_ts, max_pages=10, time_budget=10.0)
+            self.assertFalse(early)
+            self.assertEqual(len(res_orders), 11)
+        finally:
+            bot.acc = orig_acc
+            bot._raw_sells_cache = orig_raw
+            bot._raw_sells_stale = orig_stale
+
 
 if __name__ == "__main__":
     unittest.main()

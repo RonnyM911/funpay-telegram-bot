@@ -91,8 +91,8 @@
     lots: 15000,     // лоты
     tickets: 10000,  // список заявок
     ticket: 4000,    // переписка тикета
-    stats: 5000,     // профиль / финансы / отзывы
-    bot: 2500,       // статус и логи бота
+    stats: 30000,    // профиль / финансы / отзывы (событийно обновляется через pulse)
+    bot: 3000,       // статус и логи бота
     analysis: 15000, // анализ проблемных чатов
   };
 
@@ -3964,22 +3964,41 @@
     const subTxt = state.bootstrap?.username ? `${state.bootstrap.username} • в реальном времени` : "в реальном времени";
     setHeader("Профиль и бот", subTxt, `<button class="icon-btn" id="m-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="m-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("m-settings").onclick = () => { state.moreSub = "settings"; renderMoreTab(false); };
-    $("m-ref").onclick = () => renderMoreTab(true);
 
-    setViewHtml(`
-      <div class="sticky-tools">
-        <div class="pills pills-wrap" style="padding-top:0">
-          <button class="pill ${state.moreSub === "overview" ? "active" : ""}" data-ms="overview">📊 Профиль</button>
-          <button class="pill ${state.moreSub === "finance" ? "active" : ""}" data-ms="finance">💳 Финансы</button>
-          <button class="pill ${state.moreSub === "reviews" ? "active" : ""}" data-ms="reviews">⭐ Отзывы</button>
-          <button class="pill ${state.moreSub === "bot" ? "active" : ""}" data-ms="bot">🤖 Бот и AI</button>
-          <button class="pill ${state.moreSub === "settings" ? "active" : ""}" data-ms="settings">🎨 Настройки</button>
+    const loadCurrentSub = async (isForce) => {
+      const s = state.moreSub;
+      const btn = $("m-ref");
+      if (isForce && btn) btn.classList.add("spinning");
+      try {
+        if (s === "overview") await drawProfileOverview(isForce);
+        else if (s === "finance") await drawFinance(isForce);
+        else if (s === "reviews") await drawReviews(isForce);
+        else if (s === "settings") drawSettings();
+        else await drawBotControl();
+      } finally {
+        if ($("m-ref")) $("m-ref").classList.remove("spinning");
+      }
+    };
+    $("m-ref").onclick = () => loadCurrentSub(true);
+
+    if (!$("more-body")) {
+      setViewHtml(`
+        <div class="sticky-tools">
+          <div class="pills pills-wrap" style="padding-top:0">
+            <button class="pill ${state.moreSub === "overview" ? "active" : ""}" data-ms="overview">📊 Профиль</button>
+            <button class="pill ${state.moreSub === "finance" ? "active" : ""}" data-ms="finance">💳 Финансы</button>
+            <button class="pill ${state.moreSub === "reviews" ? "active" : ""}" data-ms="reviews">⭐ Отзывы</button>
+            <button class="pill ${state.moreSub === "bot" ? "active" : ""}" data-ms="bot">🤖 Бот и AI</button>
+            <button class="pill ${state.moreSub === "settings" ? "active" : ""}" data-ms="settings">🎨 Настройки</button>
+          </div>
         </div>
-      </div>
-      <div id="more-body"><div class="center-msg">Загружаю...</div></div>
-    `, true);
+        <div id="more-body"><div class="center-msg">Загружаю...</div></div>
+      `, true);
+    } else {
+      view.querySelectorAll("[data-ms]").forEach((b) => { b.classList.toggle("active", b.dataset.ms === state.moreSub); });
+    }
     view.querySelectorAll("[data-ms]").forEach((b) => {
-      b.onclick = () => { haptic("light"); stopPolling(); state.subView = null; state.activeChatId = null; view.scrollTop = 0; state.moreSub = b.dataset.ms; renderMoreTab(false); };
+      b.onclick = () => { haptic("light"); stopPolling(); state.subView = null; state.activeChatId = null; view.scrollTop = 0; state.moreSub = b.dataset.ms; if ($("more-body")) $("more-body").innerHTML = `<div class="center-msg">Загружаю...</div>`; renderMoreTab(false); };
     });
 
     // Запускаем автообновление сразу, не дожидаясь ответа сети
@@ -3990,17 +4009,7 @@
     else if (sub === "reviews") startLiveRefresh(() => drawReviews(false, true), LIVE.stats, typingGuard, here);
     else if (sub === "bot") startLiveRefresh(() => drawBotControl(true), LIVE.bot, botControlGuard, here);
 
-    const refBtn = $("m-ref");
-    if (force && refBtn) refBtn.classList.add("spinning");
-    try {
-      if (sub === "overview") await drawProfileOverview(force);
-      else if (sub === "finance") await drawFinance(force);
-      else if (sub === "reviews") await drawReviews(force);
-      else if (sub === "settings") drawSettings();
-      else await drawBotControl();
-    } finally {
-      if ($("m-ref")) $("m-ref").classList.remove("spinning");
-    }
+    await loadCurrentSub(force);
   }
 
   // Пока идёт тест ответа ИИ (ввели фразу или читают результат) — панель не перерисовываем
@@ -4025,6 +4034,12 @@
     const updTs = p.updated_at ? new Date(Number(p.updated_at) * 1000) : new Date();
     const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}:${String(updTs.getSeconds()).padStart(2, "0")}`;
     const balStale = p.balance && (p.balance.stale || p.balance.ok === false) ? ` <span class="small muted">(кэш)</span>` : "";
+    const rubTotal = Number(p.balance?.rub || 0);
+    const hasAvail = p.balance && p.balance.avail_rub != null && Number.isFinite(Number(p.balance.avail_rub));
+    const rubAvail = hasAvail ? Number(p.balance.avail_rub) : rubTotal;
+    const rubHold = Math.max(0, rubTotal - rubAvail);
+    const showSplit = hasAvail && Math.abs(rubTotal - rubAvail) >= 0.01;
+    const moHint = st.early_stop ? ` (неполн.)` : "";
     redrawStable(box, JSON.stringify(p), `
       <div class="card">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
@@ -4038,7 +4053,9 @@
           <span class="small muted" style="white-space:nowrap;display:inline-flex;align-items:center;gap:5px"><span class="live-dot"></span>${updStr}</span>
         </div>
         <div class="cred-box" style="margin-top:10px">
-          <div class="cred-line"><span>Баланс ₽${balStale}</span><b style="font-size:17px">${(p.balance?.rub || 0).toFixed(2)} ₽</b></div>
+          <div class="cred-line"><span>Баланс ₽${balStale}</span><b style="font-size:17px">${rubTotal.toFixed(2)} ₽</b></div>
+          ${showSplit ? `<div class="cred-line"><span class="small muted">Доступно к выводу</span><b>${rubAvail.toFixed(2)} ₽</b></div>` : ""}
+          ${showSplit && rubHold >= 0.01 ? `<div class="cred-line"><span class="small muted">В удержании</span><span class="small muted">${rubHold.toFixed(2)} ₽</span></div>` : ""}
           ${p.balance?.usd ? `<div class="cred-line"><span>USD</span><b>${p.balance.usd.toFixed(2)} $</b></div>` : ""}
           ${p.balance?.eur ? `<div class="cred-line"><span>EUR</span><b>${p.balance.eur.toFixed(2)} €</b></div>` : ""}
         </div>
@@ -4046,7 +4063,7 @@
       <div class="stat-grid">
         <div class="stat-card"><div class="small muted">Сегодня</div><div class="stat-val">${hasStats ? Math.round(daySum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (day.sold || 0) + " продаж" : "обновляю…"}</div></div>
         <div class="stat-card"><div class="small muted">За неделю</div><div class="stat-val">${hasStats ? Math.round(calWkSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (calWk.sold || 0) + " продаж" : "обновляю…"}</div></div>
-        <div class="stat-card"><div class="small muted">За месяц</div><div class="stat-val">${hasStats ? Math.round(moSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo.sold || 0) + " продаж" : "обновляю…"}</div></div>
+        <div class="stat-card"><div class="small muted">За месяц${moHint}</div><div class="stat-val">${hasStats ? Math.round(moSum) + " ₽" : "…"}</div><div class="small muted">${hasStats ? (mo.sold || 0) + " продаж" : "обновляю…"}</div></div>
         <div class="stat-card"><div class="small muted">Неподтвержд.</div><div class="stat-val">${hasStats ? pendCnt : "…"}</div><div class="small muted">${hasStats ? "в ожидании" : "обновляю…"}</div></div>
       </div>
       <div class="card">
@@ -4080,7 +4097,9 @@
       if (state.tab === "more" && state.moreSub === "overview" && !state.subView) {
         renderProfileBox($("more-body"), p);
       }
+      if (force) toast("✅ Профиль обновлён", 1500);
     } catch (e) {
+      if (force) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached && $("more-body")) redrawStable($("more-body"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
     }
   }
