@@ -2026,6 +2026,21 @@ class TestMiniAppFixes(unittest.TestCase):
             self.assertIn("IRKUTSK", r_srv_num[0])
             self.assertFalse(r_srv_num[1])
 
+            for q_avail in ("еще продается?", "актуально?", "не продан?", "можно купить?"):
+                r_avail = bot._ai_route_by_rules(q_avail, has_order=False)
+                self.assertIsNotNone(r_avail, msg=q_avail)
+                self.assertFalse(r_avail[1], msg=q_avail)
+                self.assertIn("да,", r_avail[0].lower(), msg=q_avail)
+                self.assertNotIn("irkutsk", r_avail[0].lower(), msg=q_avail)
+
+            r_cat = bot._ai_route_by_rules("Какие серверы есть в продаже?", has_order=False)
+            self.assertIsNotNone(r_cat)
+            self.assertIn("IRKUTSK", r_cat[0])
+
+            r_barg2 = bot._ai_route_by_rules("за 15р можно купить?", has_order=False)
+            self.assertIsNotNone(r_barg2)
+            self.assertIn("фиксированные", r_barg2[0].lower())
+
         # 4) Признание «не то оплатил / ошибся сервером» цитирует правило без просьбы видео
         r_wrong = bot._ai_route_by_rules("Я не то оплатил, ошибся сервером, верни деньги", has_order=True)
         self.assertIsNotNone(r_wrong)
