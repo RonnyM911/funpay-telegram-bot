@@ -1953,6 +1953,58 @@ class TestMiniAppFixes(unittest.TestCase):
             bot.reminders_last.update(orig_rem)
             bot.acc = orig_acc
 
+    def test_ai_chat_log_improvements(self):
+        # 1) Оффтоп/код/сторонние игры пресекаются без расхода LLM и без вызова продавца
+        r_py = bot._ai_route_by_rules("Напиши калькулятор на Python", has_order=False)
+        self.assertIsNotNone(r_py)
+        self.assertIn("Отвечаю только по заказам и товарам на FunPay", r_py[0])
+        self.assertFalse(r_py[1])
+
+        r_ff = bot._ai_route_by_rules("помоги выбрать раскладку для Free Fire на телефон Nubia", has_order=False)
+        self.assertIsNotNone(r_ff)
+        self.assertFalse(r_ff[1])
+
+        bad_code, ok_code = bot._ai_verify_reply_rules(
+            f"{bot.AI_TAG_RU} Вот код:\n```python\na = float(input())\n```",
+            "напиши код",
+            has_order=False,
+        )
+        self.assertFalse(ok_code)
+        self.assertEqual(bad_code, "")
+
+        # 2) Предпродажные вопросы про дату/место рег и торг — без [NEED_SELLER]
+        r_reg = bot._ai_route_by_rules("Какая дата регистрации и город?", has_order=False)
+        self.assertIsNotNone(r_reg)
+        self.assertFalse(r_reg[1])
+
+        r_barg = bot._ai_route_by_rules("Можно дешевле, за 15р отдашь?", has_order=False)
+        self.assertIsNotNone(r_barg)
+        self.assertFalse(r_barg[1])
+        self.assertIn("фиксированные", r_barg[0].lower())
+
+        # 3) Номера серверов Black Russia (например №38 / «38» после вопроса про сервер -> IRKUTSK)
+        self.assertEqual(bot._extract_br_server("на 38 сервер есть?"), "IRKUTSK")
+        self.assertEqual(bot._extract_br_server("№38"), "IRKUTSK")
+        with patch.object(
+            bot, "_get_shop_live_lots",
+            return_value=[{"id": 1, "title": "🔥 IRKUTSK | 3 УРОВЕНЬ | БАЛАНС 150К", "price": 21.0}],
+        ):
+            r_srv_num = bot._ai_route_by_rules(
+                "38",
+                recent_msgs=[{"role": "assistant", "content": "Привет! Подскажите, какой именно сервер вас интересует?"}],
+                has_order=False,
+            )
+            self.assertIsNotNone(r_srv_num)
+            self.assertIn("IRKUTSK", r_srv_num[0])
+            self.assertFalse(r_srv_num[1])
+
+        # 4) Признание «не то оплатил / ошибся сервером» цитирует правило без просьбы видео
+        r_wrong = bot._ai_route_by_rules("Я не то оплатил, ошибся сервером, верни деньги", has_order=True)
+        self.assertIsNotNone(r_wrong)
+        self.assertTrue(r_wrong[1])
+        self.assertIn("ошиблись сервером", r_wrong[0])
+        self.assertNotIn("youtube", r_wrong[0].lower())
+
 
 if __name__ == "__main__":
     unittest.main()
