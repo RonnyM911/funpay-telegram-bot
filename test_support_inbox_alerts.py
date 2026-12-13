@@ -1204,7 +1204,9 @@ class TestMiniAppFixes(unittest.TestCase):
             r_ret2 = bot._ai_route_by_rules("Закинь возырат пш", has_order=True)
             self.assertIsNotNone(r_ret2)
             self.assertTrue(r_ret2[1])
-            self.assertIsNone(bot._ai_route_by_rules("Какой возраст аккаунта?", has_order=False))
+            r_age_q = bot._ai_route_by_rules("Какой возраст аккаунта?", has_order=False)
+            self.assertIsNotNone(r_age_q)
+            self.assertFalse(r_age_q[1])
 
             # 8) Вставка короткого заголовка, затем полного описания лота не считается зацикливанием
             bot._ai_recent_buyer_msgs[9991] = [bot._norm(card)]
@@ -2047,6 +2049,80 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertTrue(r_wrong[1])
         self.assertIn("ошиблись сервером", r_wrong[0])
         self.assertNotIn("youtube", r_wrong[0].lower())
+
+        # 5) Аудит 107 чатов: БЕЗ ПРИВЯЗОК, Почта, Добыча (Планшет), провайдер/рег, слэнг «ворк», склейка, молчаливый скип
+        no_bind_ctx = [{"role": "user", "content": "[Событие FunPay: Покупатель оплатил заказ #F2632GUH 🔥 MAKHACHKALA | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК]", "is_system": True}]
+        for q_bind in ("точно без привязок?", "Почта"):
+            rb = bot._ai_route_by_rules(q_bind, recent_msgs=no_bind_ctx, has_order=True)
+            self.assertIsNotNone(rb, msg=q_bind)
+            self.assertFalse(rb[1], msg=q_bind)
+            self.assertIn("без привязок", rb[0].lower(), msg=q_bind)
+
+        r_mail_err = bot._ai_route_by_rules("Там надо по почте брат", recent_msgs=no_bind_ctx, has_order=True)
+        self.assertIsNotNone(r_mail_err)
+        self.assertIn("новая авторизация", r_mail_err[0].lower())
+
+        r_how_old = bot._ai_route_by_rules(
+            "Как",
+            recent_msgs=[{"role": "assistant", "content": "[ПРОДАВЕЦ ЛИЧНО]: Старую регистрацию включи", "is_seller": True}],
+            has_order=True,
+        )
+        self.assertIsNotNone(r_how_old)
+        self.assertFalse(r_how_old[1])
+        self.assertIn("новая авторизация", r_how_old[0].lower())
+
+        r_where_loot = bot._ai_route_by_rules("А где находится добыча", has_order=True)
+        self.assertIsNotNone(r_where_loot)
+        self.assertFalse(r_where_loot[1])
+        self.assertIn("планшет", r_where_loot[0].lower())
+
+        r_reg_slang = bot._ai_route_by_rules("рег", has_order=True)
+        self.assertIsNotNone(r_reg_slang)
+        self.assertFalse(r_reg_slang[1])
+        self.assertIn("самарской области", r_reg_slang[0].lower())
+
+        r_prov = bot._ai_route_by_rules("я про место где регали\nпровайдер", has_order=True)
+        self.assertIsNotNone(r_prov)
+        self.assertFalse(r_prov[1])
+        self.assertIn("самарской области", r_prov[0].lower())
+        self.assertIn("провайдер", r_prov[0].lower())
+
+        r_days = bot._ai_route_by_rules("Сколько аккаунту дней?", has_order=False)
+        self.assertIsNotNone(r_days)
+        self.assertFalse(r_days[1])
+
+        r_trade = bot._ai_route_by_rules("Я первый дам норм 7 лвл акк 2 аккаунта дам без привязок", has_order=False)
+        self.assertIsNotNone(r_trade)
+        self.assertFalse(r_trade[1])
+        self.assertIn("не скупаем и не обмениваем", r_trade[0].lower())
+
+        r_vork = bot._ai_route_by_rules("Пароль не ворк", has_order=True)
+        self.assertIsNotNone(r_vork)
+        self.assertTrue(r_vork[1])
+
+        r_vague = bot._ai_route_by_rules("не подходит верните", has_order=True)
+        self.assertIsNotNone(r_vague)
+        self.assertTrue(r_vague[1])
+        self.assertIn("что именно не подходит", r_vague[0].lower())
+
+        deduped = bot._dedup_ai_sentences("Продавец проверит ситуацию.Пришли, пожалуйста, видео проверки добычи.")
+        self.assertEqual(deduped.count("."), 2)
+        self.assertNotIn(".П", deduped)
+        self.assertEqual(bot._dedup_ai_sentences("Продавец проверит ситуацию.Продавец проверит ситуацию."), "Продавец проверит ситуацию.")
+
+        self.assertIsNotNone(bot._ai_should_skip_silent("Сообщение скрыто.", has_order=False))
+        self.assertIsNotNone(bot._ai_should_skip_silent("Здравствуйте! Вам ответил менеджер AbsolutMarket", has_order=True))
+        self.assertIsNotNone(bot._ai_should_skip_silent("стяни ебло чрка. Ща репорт кину", has_order=False))
+        self.assertIsNotNone(bot._ai_should_skip_silent(
+            "ага",
+            recent_msgs=[{"role": "user", "content": "[Событие FunPay: Покупатель подтвердил выполнение заказа #U3SKRG2J]", "is_system": True}],
+            has_order=True,
+        ))
+        self.assertIsNotNone(bot._ai_should_skip_silent(
+            "хорошо ща",
+            recent_msgs=[{"role": "assistant", "content": "[ПРОДАВЕЦ ЛИЧНО]: Включи старую регистрацию", "is_seller": True}],
+            has_order=True,
+        ))
 
     def test_balance_staleness_and_sells_since_out_of_order(self):
         import asyncio

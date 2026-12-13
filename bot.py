@@ -8244,16 +8244,19 @@ AI_SYSTEM_PROMPT = (
     "  • «Баланс» — это игровые деньги на счёте аккаунта.\n"
     "  • «Имущество» — примерная суммарная стоимость вещей в хранилище/инвентаре аккаунта (машины, скины, аксессуары). "
     "НИЧЕГО отдельно ботом после оплаты на аккаунт не доначисляется и не пополняется — все деньги, лвл и вещи уже находятся на выданном аккаунте!\n"
-    "  • Промокоды (включая YouTube), привязки, донат и т.п.: заранее по всем аккаунтам не гарантируем — на одних аккаунтах промокоды и привязки отсутствуют, на других уже могли использоваться ранее, всё зависит от конкретного аккаунта и описания лота. НИКОГДА не пиши категорично «промокоды не вводились» или «привязок точно нет»!\n\n"
+    "  • Промокоды (включая YouTube), донат и т.п.: заранее по всем аккаунтам не гарантируем — на одних промокоды не вводились, на других уже могли использоваться ранее. Если в названии лота или в заказе в чате указано «БЕЗ ПРИВЯЗОК» — смело подтверждай, что почта и соцсети к аккаунту не привязаны! В остальных случаях не давай 100% гарантий по привязкам и промокодам.\n\n"
     "КАК ОТВЕЧАТЬ НА ЧАСТЫЕ ВОПРОСЫ ПОКУПАТЕЛЕЙ:\n"
     "- «тут / ещё продаётся / актуально / в наличии / можно купить / как купить?» -> «Да, ещё в продаже! Если кнопка «Купить» на лоте активна — можно смело оплачивать, автовыдача 24/7 сразу пришлёт данные в чат.» (НЕ перечисляй все серверы и цены, если покупатель просто спросил, продаётся ли ещё / актуально ли!).\n"
     "- «после оплаты сразу выдаст?» -> «Да, бот сразу через пару секунд после оплаты скинет данные в этот чат.»\n"
-    "- «промо юзаный / ютуб промо вводил / есть ли привязки / без банов?» -> «Точно по всем аккаунтам не подскажу: где-то промокоды и привязки не трогались, а где-то уже могут быть — всё зависит от конкретного лота. Ориентируйтесь на описание товара, либо уточните нужный лот у продавца!»\n"
-    "- «как зайти / такого аккаунта нет / учётная запись не найдена / требует привязку?» -> «Чаще всего это из-за включённой «Новой авторизации» в клиенте игры. Нажми «Я гость» → шестерёнка (Настройки) → «Безопасность» → «Информация» → в самом низу выключи «Новая авторизация», проверь сервер и войди по нику и паролю из заказа. Если проблема останется — залей видео с момента покупки на YouTube/Диск и скинь сюда!»\n"
-    "- Если «Новая авторизация» уже упоминалась, а покупатель пишет «не помогает / всё равно не заходит» -> сначала попроси проверить 1) что при копировании ника и пароля нет лишнего пробела и сохранён точный регистр (ник с «_»), 2) что выбран нужный сервер из заказа; попроси написать точную ошибку на экране и залить видео с покупки, только тогда ставь [NEED_SELLER].\n"
-    "- «на акке меньше денег / 3 лвл вместо 4 / где баланс?» -> «Проверь раздел «Добыча» (Награды) в игре — вирты, XP для уровня и вещи обычно лежат там! Если там пусто — скинь видео с момента покупки на YouTube/Диск, позову продавца.» [NEED_SELLER]\n"
-    "- «место/город/область/страна регистрации, где зарегистрирован аккаунт, откуда аккаунт?» -> "
-    "Отвечай спокойно и коротко БЕЗ [NEED_SELLER]: «Место регистрации — в Самарской области.» (не выдумывай конкретный город или провайдера).\n"
+    "- «точно без привязок / есть ли почта?» -> Если в заказе/лоте есть «БЕЗ ПРИВЯЗОК», подтверди: «Да, этот аккаунт идёт БЕЗ ПРИВЯЗОК — ни почта, ни соцсети не привязаны.» Иначе: «Точно по всем аккаунтам не подскажу — всё зависит от описания конкретного лота.»\n"
+    "- «промо юзаный / ютуб промо вводил?» -> «Точно по всем аккаунтам не подскажу: где-то промокоды не трогались, а где-то уже могут быть — всё зависит от конкретного лота.»\n"
+    "- «как зайти / такого аккаунта нет / учётная запись не найдена / требует привязку / просит по почте / что такое старая регистрация?» -> «Это из-за включённой «Новой авторизации» в клиенте игры. Нажми «Я гость» → шестерёнка (Настройки) → «Безопасность» → «Информация» → в самом низу выключи «Новая авторизация» (это и включает старую регистрацию/обычный вход по нику и паролю), проверь сервер и войди по данным из заказа.»\n"
+    "- Если «Новая авторизация» или «Старая регистрация» уже упоминались, а покупатель пишет «не помогает / всё равно не заходит» -> сначала попроси проверить 1) что при копировании ника и пароля нет лишнего пробела и сохранён точный регистр (ник с «_»), 2) что выбран нужный сервер из заказа; попроси написать точную ошибку на экране и залить видео с покупки, только тогда ставь [NEED_SELLER].\n"
+    "- «где находится Добыча / как открыть Добычу?» -> «Открой Планшет в игре — там есть раздел «Добыча» (Награды), вирты, XP и вещи обычно лежат там!» (БЕЗ [NEED_SELLER]).\n"
+    "- «на акке меньше денег / 3 лвл вместо 4 / где баланс?» -> «Проверь Планшет → «Добыча» (Награды) в игре — вирты, XP для уровня и вещи обычно лежат там! Если там пусто — скинь видео с момента покупки на YouTube/Диск, позову продавца.» [NEED_SELLER]\n"
+    "- НИКОГДА не пиши «Добычу вы уже проверили», если сам покупатель прямо не написал, что уже проверил «Добычу» и там пусто!\n"
+    "- «рег / рег данные / место/город/область/страна регистрации, где зарегистрирован аккаунт, откуда аккаунт, провайдер?» -> "
+    "Отвечай спокойно и коротко БЕЗ [NEED_SELLER]: «Место регистрации — в Самарской области.» (если спрашивают провайдера — добавь, что точный провайдер заранее не фиксируется; не выдумывай конкретный город или провайдера).\n"
     "- «дата регистрации, возраст аккаунта, родная почта, какая именно машина/скины сверх заголовка, скриншот до покупки, бронь, торг/скидка?» -> "
     "ДО ПОКУПКИ: отвечай спокойно и вежливо БЕЗ [NEED_SELLER]! Торга и скидок нет, цены фиксированные. "
     "Через автовыдачу 24/7 уходит случайный аккаунт из базы под описание лота: дата регистрации, точный возраст, не указанные в лоте детали, доп. скриншоты и бронь до оплаты не проверяются и не делаются — всё, что гарантируется, указано в названии и описании лота.\n\n"
@@ -8920,7 +8923,12 @@ _RE_BUYER_NO_VIDEO = re.compile(
 )
 _RE_BUYER_LOGIN_ERROR = re.compile(
     r"(?:такого\s+аккаунт\w*\s+нет\w*|уч[её]тн\w+\s+запис\w+\s+не\s+найден\w*|аккаунт\w*\s+не\s+найден\w*|"
-    r"требует\s+привязк\w*|нужна\s+привязк\w*|уже\s+привязан\w*|кикнул\w*|кикает|не\s+могу\s+(?:войти|зайти))",
+    r"(?:просит|требует|нужна?|надо(?:\s+по)?|через|код\s+(?:с|на))\s*(?:почт\w*|емейл\w*|e-?mail|вк\b|vk\b|тг\b|телеграм\w*|привязк\w*)|"
+    r"\bпо\s+почт[еу]\b|уже\s+привязан\w*|кикнул\w*|кикает|не\s+могу\s+(?:войти|зайти))",
+    re.I,
+)
+_RE_BUYER_WHERE_LOOT = re.compile(
+    r"(?:(?:где|как|куда)\s+(?:находит\w*|искать|эта|взять|посмотреть|открыть|найти|лежит|зайти\s+в)?\s*добыч\w*|что\s+(?:за|такое)\s+добыч\w*)",
     re.I,
 )
 _RE_BUYER_MISSING_ASSETS = re.compile(
@@ -8932,16 +8940,17 @@ _RE_BUYER_MISSING_ASSETS = re.compile(
     re.I,
 )
 _RE_ORDER_PROBLEM_HINT = re.compile(
-    r"(?:проблем\w*|ошибк\w*|помог\w*|не\s+(?:работа\w*|заход\w*|подход\w*|вижу|выдал\w*|пришл\w*)|почему|заказ)",
+    r"(?:проблем\w*|ошибк\w*|помог\w*|не\s+(?:ворк\w*|работа\w*|заход\w*|подход\w*|вижу|выдал\w*|пришл\w*)|почему|заказ)",
     re.I,
 )
 _RE_BUYER_PRESALE_PROMO = re.compile(
-    r"(?:промо(?:код)?|ютуб\s*промо|привяз\w*)",
+    r"(?:промо(?:код)?|ютуб\s*промо|привяз\w*|почт[аыуе])",
     re.I,
 )
 _RE_BUYER_COND_RETURN = re.compile(r"(?:возврат|верн[еёу]\w*|замен)", re.I)
 _RE_BUYER_SELL_TO_US = re.compile(
-    r"(?:(?:на\s+перепродажу|под\s+перепродажу)\s+нужен|скупаеш\w*|купишь\s+акк|продам\s+(?:тебе\s+)?акк)",
+    r"(?:(?:на\s+перепродажу|под\s+перепродажу)\s+нужен|скупаеш\w*|купишь\s+акк|продам\s+(?:тебе\s+)?акк|"
+    r"(?:сделать\s+|возможен\s+|го\s+)?обмен\w*|поменя\w*|(?:я\s+первый\s+дам|дам\s+(?:свой|норм|\d+|тебе))[^?!.\n]{0,35}акк)",
     re.I,
 )
 _RE_BUYER_GREETING = re.compile(
@@ -8975,6 +8984,8 @@ _RE_BUYER_REG_LOCATION = re.compile(
     r"|рег(?:\.|истр\w*)?\s+(?:мест[оа]|город\w*|област[ьи]?|регион\w*|данн\w*)"
     r"|(?:дата|дату)\s+(?:и\s+)?(?:место|город)\s+рег\w*"
     r"|рег\w*\s+и\s+(?:место|город|област\w*)"
+    r"|(?:^|[\s\n.,!?])рег(?:\s+данн\w*)?(?=$|[\s\n.,!?])"
+    r"|провайдер\w*"
     r"|(?:где|откуда|в\s+как(?:ом|ой)\s+(?:городе|области|регионе|стране|месте))[^?!.\n]{0,25}(?:рег(?:истр|а[лт]|и|н)?\w*|зарег\w*|созда(?:н|л|вал)\w*)"
     r"|откуда\s+(?:сам\s+|этот\s+)?акк(?:аунт\w*)?"
     r"|(?:registration|reg)\s+(?:location|place|city|region|area|country)"
@@ -8984,6 +8995,7 @@ _RE_BUYER_REG_LOCATION = re.compile(
 )
 _RE_BUYER_PRESALE_NO_CHECK = re.compile(
     r"(?:дат[аыу]\s+(?:и\s+(?:место|город)\s+)?рег|когда\s+(?:и\s+где\s+)?(?:создан|зарег)|"
+    r"возраст\w*\s+акк\w*|сколько\s+(?:аккаунт\w*|акк\w*|ему)\s+(?:дней|лет|месяц\w*|времен\w*)|давно\s+(?:создан|зарег\w*)|"
     r"родн\w*\s+почт\w*|скрины?\s+(?:акк|инвентар|машин|до\s+покуп)|скинь\s+скрин|покажи\s+(?:скрин|машин|инвентар|авто)|"
     r"посмотреть\s+до\s+(?:покуп|оплат)|проверить\s+до\s+(?:покуп|оплат)|забронир\w*|в\s+бронь|подержать\s+лот)",
     re.I,
@@ -8995,12 +9007,22 @@ _RE_BUYER_OFFTOPIC = re.compile(
     re.I,
 )
 _RE_BUYER_DISPUTE = re.compile(
-    r"(?:не\s*валид|невалид|не\s*подходит|не\s*(?:верн\w*|правильн\w*|правельн\w*|тот)\s+(?:п[ао]рол\w*|ник\w*|логин\w*)|"
-    r"п[ао]рол\w*\s+не\s*(?:подходит|верн\w*|правильн\w*|правельн\w*|работа\w*)|не\s+могу\s+(?:войти|зайти)|"
+    r"(?:не\s*валид|невалид|не\s*подходит|не\s*(?:ворк\w*|верн\w*|правильн\w*|правельн\w*|тот)\s+(?:п[ао]рол\w*|ник\w*|логин\w*)|"
+    r"(?:п[ао]рол\w*|ник\w*|акк\w*)\s+не\s*(?:подходит|ворк\w*|верн\w*|правильн\w*|правельн\w*|работа\w*)|не\s+могу\s+(?:войти|зайти)|"
     r"кто-?то\s+(?:на\s+акк|играет|сидит)|восстановили|вернули\s+акк|аккаунт\s+в\s+бан|дали\s+бан|забанен|в\s+бане\b|"
     r"верни(?:те)?\s+(?:деньги|средства|акк)|(?:можно|хочу|нужен|сделай\w*|оформи\w*|закинь\w*|дай\w*|го)\s+(?:возврат\w*|возрат\w*|возырат\w*|возраст\w*|вазврат\w*)|"
     r"(?:возврат\w*|возрат\w*|возырат\w*|возраст)\s+(?:сделай\w*|оформи\w*|пожал\w*|пж|пш|давай|го)\b|"
     r"\b(?:возврат|возрат\w*|возырат\w*|вазврат\w*|возврад\w*)\b|можно\s+вернуть(?:\s+акк\w*)?|вернуть\s+(?:акк\w*|деньги)|нужна?\s+замена|поменяй\w*|обманул\w*|скам|кинул\w*|арбитраж)",
+    re.I,
+)
+_RE_NON_BUYER_NOISE = re.compile(
+    r"(?:^\s*(?:сообщение\s+скрыто\.?|message\s+hidden\.?)\s*$|"
+    r"вам\s+ответил\s+менеджер|после\s+оформления\s+заказа\s+скидывайте|"
+    r"спасибо\s+за\s+обращение\s+в\s+наш\s+магазин)",
+    re.I,
+)
+_RE_PURE_ABUSE_NO_SHOP = re.compile(
+    r"(?:стяни\s+ебло|иди\s+на\s*х[уй]|пош[её]л\s+на\s*х[уй]|пидор\w*|долбо[её]б\w*|хуесос\w*|чмо\b|репорт\s+кин\w*)",
     re.I,
 )
 _RE_PREDISP_QUESTION = re.compile(r"(?:есть\s+ли\s+бан|без\s+бана|не\s+в\s+бане\?)", re.I)
@@ -9301,6 +9323,56 @@ def _recent_gave_loot_hint(recent_msgs: list | None) -> bool:
     return False
 
 
+def _order_has_no_bindings(recent_msgs: list | None) -> bool:
+    """True, если заказ/лот в истории чата явно помечен как БЕЗ ПРИВЯЗОК."""
+    for it in (recent_msgs or []):
+        role = it.get("role") if isinstance(it, dict) else None
+        is_sys = bool(it.get("is_system")) if isinstance(it, dict) else False
+        content = str(it.get("content") or "") if isinstance(it, dict) else str(getattr(it, "text", "") or "")
+        low = content.lower()
+        if (is_sys or low.lstrip().startswith("[событие funpay:") or role == "assistant") and "без привяз" in low:
+            return True
+    return False
+
+
+def _ai_should_skip_silent(
+    buyer_text: str,
+    recent_msgs: list | None = None,
+    has_order: bool | None = None,
+) -> str | None:
+    """Возвращает причину тихого пропуска AI-ответа (без сообщения в FunPay), либо None."""
+    txt = (buyer_text or "").strip()
+    if not txt:
+        return None
+    if _RE_NON_BUYER_NOISE.search(txt):
+        return "служебный шум FunPay / сторонний автоответчик"
+    has_order_ctx = bool(has_order) if has_order is not None else _recent_media_ctx(recent_msgs)[2]
+    _, _, was_conf, _ = _recent_ctx_flags(recent_msgs)
+    has_shop_words = bool(
+        re.search(r"(?:акк\w*|лот\w*|сервер\w*|заказ\w*|оплат\w*|парол\w*|ник\w*|возврат\w*|куп\w*|прод\w*|добыч\w*|рег\w*)", txt, re.I)
+    )
+    if not has_order_ctx and not has_shop_words and _RE_PURE_ABUSE_NO_SHOP.search(txt):
+        return "мат/флейм без вопроса по товарам"
+    if "?" not in txt and not _RE_BUYER_DISPUTE.search(txt) and not _RE_ORDER_PROBLEM_HINT.search(txt):
+        if was_conf and len(txt) <= 25 and re.match(
+            r"^(?:ага|ан|угу|ок|окей|норм|пон|понял\w*|ясн\w*|хорошо|ладно|да|неа|спс|спасибо|благодарю|👍|❤️|🤝|🔥|🙂)[!.\s👍❤️🤝🔥🙂]*$",
+            txt,
+            re.I,
+        ):
+            return "короткая реплика после закрытого/подтверждённого заказа"
+        last_ass = next(
+            (it for it in reversed(recent_msgs or []) if isinstance(it, dict) and it.get("role") == "assistant"),
+            None,
+        )
+        if last_ass and last_ass.get("is_seller") and len(txt) <= 45 and re.match(
+            r"^(?:хорошо(?:\s+ща[с]?)?|ок|окей|ладно|понял\w*|принял\w*|ща[с]?|сейчас|щя|ага|угу|спс|спасибо|буду\s+ждать|жду)[!.\s]*$",
+            txt,
+            re.I,
+        ):
+            return "короткое подтверждение покупателя сразу после ответа продавца"
+    return None
+
+
 def _ai_route_by_rules(
     buyer_text: str,
     has_image: bool = False,
@@ -9399,21 +9471,38 @@ def _ai_route_by_rules(
     # 4. Отказ от отзыва после напоминалки («не» / «нет») или короткое «спс» после подтверждения
     if was_rem and re.match(r"^(?:не|нет|не\s+буду|не\s+хочу|позже|потом)[!.\s]*$", txt, re.I):
         return f"{tag} Хорошо, без проблем! Если появятся вопросы — пишите.", False, "ответ на напоминание"
-    if was_conf and re.match(r"^(?:спс|спасибо|ок|норм|вс[её]\s+ок|благодарю)[!.\s]*$", txt, re.I):
+    if was_conf and re.match(r"^(?:спс|спасибо|благодарю)[!.\s]*$", txt, re.I):
         return f"{tag} Пожалуйста, приятной игры!", False, "благодарность после подтверждения"
 
-    # 5. Предпродажный вопрос про промокоды / привязки / возврат при несоответствии (без жёстких обещаний!)
-    # Не срабатывает на вставленную карточку лота («🔥 SERVER | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК ...») и на постпродажный спор без промо
+    # 4.5. Уточнение «на перепродажу нужен? / скупаете? / обмен» (до правил о привязках!)
+    if _RE_BUYER_SELL_TO_US.search(txt):
+        body = (
+            "We don't buy or trade accounts — if you want to purchase a listing from us, click 'Buy' on FunPay (24/7 auto-delivery)."
+            if is_en else
+            "Мы не скупаем и не обмениваем аккаунты — купить нужный лот можно только через кнопку «Купить» на FunPay (автовыдача 24/7)."
+        )
+        return f"{tag} {body}", False, "вопрос про перепродажу/скупку/обмен"
+
+    # 5. Вопрос про промокоды / привязки / почту (с учётом БЕЗ ПРИВЯЗОК в заказе и без ложных гарантий)
     if not pasted_card and not _RE_BUYER_LOGIN_ERROR.search(txt) and (
         _RE_BUYER_PRESALE_PROMO.search(txt) or (was_promo and not has_order_ctx and _RE_BUYER_COND_RETURN.search(txt))
     ):
-        if has_order_ctx and re.search(r"(?:уже\s*(?:юза|использова|введ|привязан)|тут\s+привязк|привязка\s+есть|промо\s*(?:юза|введ|использова))", txt, re.I):
+        is_binding_or_mail_q = bool(re.search(r"(?:привяз|почт[аыуе])", txt, re.I))
+        complains_bound = bool(re.search(r"(?:уже\s*(?:юза|использова|введ|привязан)|тут\s+привязк|привязка\s+есть|промо\s*(?:юза|введ|использова))", txt, re.I))
+        if has_order_ctx and complains_bound:
             body = (
                 "Please upload a video from the moment of purchase (showing login/promo check) to YouTube, Google Drive or Yandex Disk and send the link here — calling the seller to review!"
                 if is_en else
                 "Залей, пожалуйста, видео с момента покупки (с проверкой при входе) на YouTube, Google Диск или Яндекс Диск и отправь ссылку сюда в чат — сейчас позову продавца разобраться!"
             )
             return f"{tag} {body}", True, "постпродажный вопрос по промокоду/привязке"
+        if (has_order_ctx or was_promo) and is_binding_or_mail_q and _order_has_no_bindings(recent_msgs) and not _RE_BUYER_PRESALE_NO_CHECK.search(txt):
+            body = (
+                "Yes, this listing comes with NO BINDINGS (БЕЗ ПРИВЯЗОК) — no email or social accounts are linked. After logging in, you can bind your own in game settings!"
+                if is_en else
+                "Да, по лоту из заказа аккаунт идёт БЕЗ ПРИВЯЗОК — ни почта, ни соцсети не привязаны! При желании после входа сможете привязать свои данные в настройках игры."
+            )
+            return f"{tag} {body}", False, "гарантия без привязок по заказу"
         if _RE_BUYER_COND_RETURN.search(txt) or re.search(r"если\b.*\bвводил", txt, re.I):
             body = (
                 "I can't guarantee 100% across every account — on some promo codes and bindings weren't touched, while on others they might already exist depending on the exact account. Check the listing description; if a recording from purchase shows clear mismatches, the seller will review it."
@@ -9421,22 +9510,13 @@ def _ai_route_by_rules(
                 "Точно по всем аккаунтам не гарантирую: где-то промокоды и привязки не трогались, а где-то уже могут быть — всё зависит от конкретного аккаунта. Ориентируйтесь на описание лота, а при явных расхождениях с записью входа продавец посмотрит в чате."
             )
             return f"{tag} {body}", False, "предпродажная оговорка по промокоду"
-        if re.search(r"(?:промо|юза|вводил|привяз)", txt, re.I):
+        if re.search(r"(?:промо|юза|вводил|привяз|почт)", txt, re.I):
             body = (
                 "I can't say for sure for all accounts — some have no promo codes or bindings used, while others might already have them depending on the specific account. Please check the listing description, or ask the seller about a specific listing before buying!"
                 if is_en else
                 "Точно по всем аккаунтам не подскажу: на одних промокоды (включая YouTube) и привязки не использовались, на других уже могут быть — всё зависит от конкретного аккаунта. Ориентируйтесь на описание лота или уточните нужный лот у продавца!"
             )
             return f"{tag} {body}", False, "аккуратный ответ про промокоды/привязки"
-
-    # 6. Уточнение «на перепродажу нужен? / скупаете?»
-    if _RE_BUYER_SELL_TO_US.search(txt):
-        body = (
-            "If you want to buy a listing from us — just click Buy (instant auto-delivery). If you're offering your own account to sell — we don't buy accounts."
-            if is_en else
-            "Если хочешь купить аккаунт у нас — жми «Купить» на нужном лоте (автовыдача сразу). Если предлагаешь свой аккаунт — мы не скупаем."
-        )
-        return f"{tag} {body}", False, "вопрос про перепродажу/скупку"
 
     # 6.5. Защита от фейк-покупки («я купил / где мой пароль и никнейм») без реального заказа в истории
     if (
@@ -9468,7 +9548,19 @@ def _ai_route_by_rules(
             )
         return f"{tag} {body}", True, "нет записи покупки / вопрос по серверу"
 
-    # 8. Ошибка входа («такого аккаунта нет / учётная запись не найдена / требует привязку / кикнуло»)
+    # 8. Ошибка входа («такого аккаунта нет / учётная запись не найдена / требует привязку или почту / кикнуло»)
+    if gave_new_auth and len(txt) <= 45 and re.match(
+        r"^(?:и\s+)?(?:как|а\s+как|как\s+(?:это|е[её]|включить|выключить|отключить|сделать|найти|убрать)|где\s+(?:это|она|найти)|я\s+не\s+(?:знаю|понял|вижу)\s*(?:как|где)?|не\s+понял|куда\s+(?:жать|нажать|заходить))[?!.\s]*$",
+        txt,
+        re.I,
+    ):
+        body = (
+            "Tap 'I'm a guest' → Settings gear → Security → Information → scroll to the bottom and turn OFF 'New Authorization' (that enables old nick+password login). Then double-check the server and log in!"
+            if is_en else
+            "Нажми «Я гость» → шестерёнка (Настройки) → «Безопасность» → «Информация» → в самом низу выключи «Новая авторизация» (это и включает старый вход по нику и паролю). Затем проверь сервер и войди по данным заказа!"
+        )
+        return f"{tag} {body}", False, "пошаговая инструкция старой регистрации"
+
     if _RE_BUYER_LOGIN_ERROR.search(txt):
         if gave_new_auth:
             return None
@@ -9480,36 +9572,56 @@ def _ai_route_by_rules(
         need_esc = bool(re.search(r"(нету|нет\b|не\s+найден|кик|не\s+могу|уже\s+привязан)", txt, re.I))
         return f"{tag} {body}", need_esc, "инструкция входа / Новая авторизация"
 
+    # 8.4. Вопрос «где находится Добыча / как открыть Добычу?» (без жалобы, что там пусто)
+    if _RE_BUYER_WHERE_LOOT.search(txt) and not re.search(r"(?:пуст\w*|н[еи]чего\s+нет|нет[у]?\s+н[еи]чего)", txt, re.I):
+        body = (
+            "Open your in-game Tablet (Планшет) and tap 'Loot/Rewards' («Добыча») — currency, XP and items are stored there!"
+            if is_en else
+            "Открой Планшет в игре — там есть раздел «Добыча» (Награды), вирты, XP и вещи обычно хранятся там!"
+        )
+        return f"{tag} {body}", False, "как открыть Добычу (Планшет)"
+
     # 8.5. Вопрос после покупки про баланс / уровень / имущество / «там ничего нет»
     if _RE_BUYER_MISSING_ASSETS.search(txt):
         if gave_loot_hint:
             body = (
-                "Got it — since 'Loot/Rewards' ('Добыча') is also empty, please upload a video from the moment of purchase (showing login and empty 'Добыча') or a screenshot to YouTube / Google Drive and send the link here — calling the seller now!"
+                "Got it — since 'Loot/Rewards' (Tablet → «Добыча») is also empty, please upload a video from the moment of purchase (showing login and empty «Добыча») or a screenshot to YouTube / Google Drive and send the link here — calling the seller now!"
                 if is_en else
-                "Понял, раз в разделе «Добыча» тоже пусто — запишите или залейте видео с момента покупки (где виден вход и пустая «Добыча») на YouTube, Google Диск или Яндекс Диск и скиньте ссылку сюда, уже зову продавца!"
+                "Понял, раз в разделе «Добыча» (Планшет → «Добыча») тоже пусто — запишите или залейте видео с момента покупки (где виден вход и пустая «Добыча») на YouTube, Google Диск или Яндекс Диск и скиньте ссылку сюда, уже зову продавца!"
             )
             return f"{tag} {body}", True, "повторное уточнение по добыче"
         body = (
-            "Check the 'Loot/Rewards' ('Добыча') section in game first — currency, XP and items are often stored there! If it's empty or something doesn't match, upload a video from the moment of purchase (showing login and 'Добыча') to YouTube / Google Drive and send the link here — calling the seller now!"
+            "Open your in-game Tablet → 'Loot/Rewards' («Добыча») first — currency, XP and items are often stored there! If it's empty or something doesn't match, upload a video from the moment of purchase (showing login and «Добыча») to YouTube / Google Drive and send the link here — calling the seller now!"
             if is_en else
-            "Проверь сначала раздел «Добыча» (Награды) в игре — вирты, XP для уровня и вещи обычно лежат там! Если там пусто или данные не совпадают — залей видео с момента покупки (с проверкой входа и «Добычи») на YouTube, Google Диск или Яндекс Диск (доступ по ссылке) и отправь сюда в чат, я позвал продавца!"
+            "Проверь сначала Планшет → раздел «Добыча» (Награды) в игре — вирты, XP для уровня и вещи обычно лежат там! Если там пусто или данные не совпадают — залей видео с момента покупки (с проверкой входа и «Добычи») на YouTube, Google Диск или Яндекс Диск (доступ по ссылке) и отправь сюда в чат, я позвал продавца!"
         )
         return f"{tag} {body}", True, "вопрос по балансу/уровню/имуществу"
 
-    # 8.6. Вопрос про место/город/область регистрации аккаунта (до и после покупки, без спора/возврата)
+    # 8.6. Вопрос про место/город/область регистрации аккаунта или провайдера (до и после покупки, без спора/возврата)
     if not pasted_card and not _RE_BUYER_DISPUTE.search(txt) and _RE_BUYER_REG_LOCATION.search(txt):
         asks_presale_other = (not has_order_ctx or was_conf) and bool(_RE_BUYER_PRESALE_NO_CHECK.search(txt))
+        asks_provider = bool(re.search(r"провайдер", txt, re.I))
         if is_en:
-            body = (
-                "Registration location is Samara Oblast (Russia). All accounts are delivered automatically 24/7 — exact registration date, extra screenshots, or reservations before payment are not provided."
-                if asks_presale_other else
+            loc_str = (
+                "Registration location is Samara Oblast (Russia); exact ISP/provider is not tracked in advance."
+                if asks_provider else
                 "Registration location is Samara Oblast (Russia)."
             )
-        else:
             body = (
-                "Место регистрации — в Самарской области. Все аккаунты выдаются автоматически 24/7 — точная дата регистрации, доп. скриншоты и бронь до оплаты не делаются, всё гарантированное указано в названии и описании нужного лота!"
+                f"{loc_str} All accounts are delivered automatically 24/7 — exact registration date, extra screenshots, or reservations before payment are not provided."
                 if asks_presale_other else
+                loc_str
+            )
+        else:
+            loc_str = (
+                "Место регистрации — в Самарской области, точный провайдер заранее не фиксируется."
+                if asks_provider else
                 "Место регистрации — в Самарской области."
+            )
+            body = (
+                f"{loc_str} Все аккаунты выдаются автоматически 24/7 — точная дата регистрации, доп. скриншоты и бронь до оплаты не делаются, всё гарантированное указано в названии и описании нужного лота!"
+                if asks_presale_other else
+                loc_str
             )
         return f"{tag} {body}", False, "вопрос про место регистрации"
 
@@ -9578,6 +9690,11 @@ def _ai_route_by_rules(
 
     # 11. Критический спор / жалоба / бан / невалид / возврат (если это не предпродажный вопрос «без бана?»)
     if _RE_BUYER_DISPUTE.search(txt) and not _RE_PREDISP_QUESTION.search(txt):
+        is_vague_complaint = not re.search(
+            r"(?:парол|п[ао]рол|ник\b|логин|бан|забан|игра|сидит|восстанов|вернули\s+акк|привяз|баланс|вирт|лвл|уров|имущ)",
+            txt,
+            re.I,
+        )
         if prev_no_rec:
             body = (
                 "Got it — please send a screenshot of the error or upload a quick video of your current login attempt to YouTube / Google Drive, calling the seller now!"
@@ -9586,10 +9703,14 @@ def _ai_route_by_rules(
             )
         elif is_en:
             body = (
+                "Please clarify what exact issue you ran into and upload a screen video from the moment of purchase (showing login with the order details) to YouTube, Google Drive or Yandex Disk with link access here. I've called the seller — they'll review and sort it out!"
+                if is_vague_complaint else
                 "Please upload a screen video from the moment of purchase (showing login with the order details) to YouTube, Google Drive or Yandex Disk with link access and send the link here. I've called the seller — they'll review and sort it out!"
             )
         else:
             body = (
+                "Уточни, пожалуйста, что именно не подходит (ошибка входа, пароль, сервер или другое?), и запиши видео с момента покупки (с входом по данным заказа) на YouTube, Google Диск или Яндекс Диск с доступом по ссылке — отправь ссылку сюда в чат, уже позвал продавца!"
+                if is_vague_complaint else
                 "Пожалуйста, запиши и залей видео с момента покупки (с моментом входа по данным заказа) на YouTube, Google Диск или Яндекс Диск с доступом по ссылке и отправь сюда в чат — с видео всё проверим. Сейчас позвал продавца, он заглянет и разберётся!"
             )
         return f"{tag} {body}", True, "критическая жалоба/спор"
@@ -9660,7 +9781,8 @@ def _is_buyer_looping(chat_id: int, buyer_text: str) -> bool:
 
 def _dedup_ai_sentences(text: str) -> str:
     """Убирает дублирующиеся по смыслу предложения, которые иногда склеивает бесплатная LLM."""
-    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", (text or "").strip()) if p.strip()]
+    norm_spaces = re.sub(r"([.!?])([А-ЯЁA-Z])", r"\1 \2", (text or "").strip())
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", norm_spaces) if p.strip()]
     if len(parts) <= 1:
         return (text or "").strip()
     kept: list[str] = []
@@ -9798,16 +9920,13 @@ def _ai_safe_fallback_reply(
             )
             return f"{tag} {body}", True, "резервный вызов продавца по заказу"
         return None
-    # Предпродажный вопрос без заказа: никогда не бросаем покупателя молча
-    lots = [x for x in _get_shop_live_lots() if not _is_guide_lot_title(x.get("title", ""))]
-    prices = [float(x["price"]) for x in lots if x.get("price") is not None]
-    min_pr = fmt_price(min(prices)) if prices else None
+    # Предпродажный вопрос без заказа: никогда не бросаем покупателя молча (без навязчивой рекламы на оффтоп/флейм)
+    if _ai_should_skip_silent(txt, recent_msgs, has_order=False):
+        return None
     if is_en:
-        price_hint = f" Current listings start from {min_pr} ₽ with instant 24/7 auto-delivery." if min_pr else ""
-        body = f"I'll call the seller to clarify this for you here in chat!{price_hint}"
+        body = "I've passed this to the seller — they'll look into it and reply here in chat!"
     else:
-        price_hint = f" Сейчас в продаже лоты от {min_pr} ₽ (автовыдача 24/7)." if min_pr else ""
-        body = f"Передал вопрос продавцу — он скоро заглянет и ответит здесь в чате!{price_hint}"
+        body = "Передал сообщение продавцу — он скоро заглянет и ответит здесь в чате!"
     return f"{tag} {body}", True, "резервный предпродажный ответ"
 
 
@@ -9968,7 +10087,7 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                 return
 
             hist, latest_orders, seller_notes = _build_ai_history_and_context(
-                msgs, acc.id, chat_names.get(chat_id, ""), bot_char=bot_char, max_items=LLM_HISTORY
+                msgs, acc.id, chat_names.get(chat_id, ""), bot_char=bot_char, max_items=60
             )
             if not any(item["role"] == "user" for item in hist):
                 log.info("AI: чат %s пропущен — в истории нет сообщений покупателя (msgs=%d)", chat_id, len(msgs))
@@ -10016,8 +10135,12 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     for m in msgs
                 )
             )
-            _, _, media_order_ctx = _recent_media_ctx(hist[-12:])
+            _, _, media_order_ctx = _recent_media_ctx(hist)
             has_order_ctx = has_real_order or media_order_ctx or bool(_ai_video_state.get(chat_id))
+            silent_why = _ai_should_skip_silent(buyer_last, hist, has_order=has_order_ctx)
+            if silent_why and not only_image and not buyer_has_image:
+                log.info("AI: чат %s пропущен — %s", chat_id, silent_why)
+                return
             if not _get_shop_live_lots():
                 try:
                     await asyncio.wait_for(asyncio.to_thread(_refresh_ai_lots_snapshot_sync), timeout=6.0)
@@ -10026,7 +10149,7 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
             routed = _ai_route_by_rules(
                 buyer_last,
                 has_image=only_image or (escalated_active and buyer_has_image),
-                recent_msgs=hist[-12:],
+                recent_msgs=hist,
                 has_order=has_order_ctx,
                 has_manual_seller=has_manual_after_order,
             )
@@ -10039,6 +10162,8 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     "покупатель прислал видео/скриншот",
                     "покупатель прислал скриншот (подсказка + вызов продавца)",
                     "критическая жалоба/спор",
+                    "правила FunPay (запрет контактов/мессенджеров)",
+                    "гарантия без привязок по заказу",
                 )
                 if routed[2] not in critical_burst_rules:
                     rule_backup = routed
@@ -10305,6 +10430,9 @@ def _ai_schedule(chat_id: int, msg_text: str = "", author: str = "", raw_html: s
         return
     if _is_funpay_moderation_or_arb(msg_text, author, raw_html):
         log.info("AI: чат %s пропущен (арбитраж/модерация FunPay)", chat_id)
+        return
+    if not has_image and _RE_NON_BUYER_NOISE.search((msg_text or "").strip()):
+        log.info("AI: чат %s пропущен (служебное «Сообщение скрыто» или сторонний автоответчик)", chat_id)
         return
     now = time.time()
     manual_until = _ai_manual_pause_until.get(chat_id, 0)
