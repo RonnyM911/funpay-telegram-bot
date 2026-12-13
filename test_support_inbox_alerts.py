@@ -2065,6 +2065,29 @@ class TestMiniAppFixes(unittest.TestCase):
             bot._raw_sells_cache = orig_raw
             bot._raw_sells_stale = orig_stale
 
+    def test_acquire_lock_ignores_self_pid_and_dead_lock(self):
+        import os
+        import tempfile
+        orig_lock = bot.LOCK_FILE
+        orig_owned = bot._lock_owned
+        orig_fd = bot._lock_fd
+        tf = tempfile.NamedTemporaryFile(delete=False)
+        tf.close()
+        try:
+            bot.LOCK_FILE = tf.name
+            with open(tf.name, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            # Свой же PID после рестарта контейнера не должен блокировать запуск
+            self.assertFalse(bot._pid_alive(os.getpid()))
+            self.assertTrue(bot.acquire_lock())
+            bot.release_lock()
+        finally:
+            bot.LOCK_FILE = orig_lock
+            bot._lock_owned = orig_owned
+            bot._lock_fd = orig_fd
+            if os.path.exists(tf.name):
+                os.remove(tf.name)
+
 
 if __name__ == "__main__":
     unittest.main()

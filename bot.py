@@ -10590,27 +10590,64 @@ async def events_consumer(queue: asyncio.Queue):
 #                                   Запуск                                      #
 # ---------------------------------------------------------------------------- #
 
+_lock_fd = None
+
+
 def _pid_alive(pid: int) -> bool:
-    """Безопасная проверка: жив ли процесс (Windows — через WinAPI)."""
-    if pid <= 0:
+    """Безопасная проверка: жив ли другой экземпляр процесса бота (Windows + Linux/Docker)."""
+    if pid <= 0 or pid == os.getpid():
         return False
-    try:
-        import ctypes
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        k = ctypes.windll.kernel32
-        h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not h:
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                return False
+            k.CloseHandle(h)
+            return True
+        except Exception:
             return False
-        k.CloseHandle(h)
-        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
     except Exception:
-        return True  # не смогли проверить — считаем живым
+        return False
+    proc_cmd = f"/proc/{pid}/cmdline"
+    try:
+        with open(proc_cmd, "rb") as f:
+            cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "replace").lower()
+        return ("python" in cmd) or ("bot.py" in cmd)
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
 
 
 def acquire_lock() -> bool:
-    """True, если запуск единственный. Защита от двойного запуска."""
-    global _lock_owned
+    """True, если запуск единственный. Защита от двойного запуска (устойчивая к рестарту Docker/PID)."""
+    global _lock_owned, _lock_fd
     try:
+        if os.name != "nt":
+            try:
+                import fcntl
+                fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    os.close(fd)
+                    return False
+                os.ftruncate(fd, 0)
+                os.write(fd, str(os.getpid()).encode("ascii"))
+                _lock_fd = fd
+                _lock_owned = True
+                return True
+            except Exception:
+                pass
         if os.path.exists(LOCK_FILE):
             try:
                 pid = int(open(LOCK_FILE).read().strip())
@@ -10631,7 +10668,13 @@ def acquire_lock() -> bool:
 
 def release_lock():
     """Удаляет lock только если этот процесс его создал."""
-    global _lock_owned
+    global _lock_owned, _lock_fd
+    if _lock_fd is not None:
+        try:
+            os.close(_lock_fd)
+        except OSError:
+            pass
+        _lock_fd = None
     if not _lock_owned:
         return
     try:
