@@ -490,12 +490,19 @@
     return true;
   }
 
+  // Полная замена контейнера с очисткой подписи redrawStable, чтобы возврат на прошлый экран не пропускал перерисовку.
+  function resetBoxHtml(box, html) {
+    if (!box) return;
+    delete box.dataset.redrawSig;
+    box.innerHTML = html;
+  }
+
   // Полная замена экрана. defer=true — прокрутку возвращаем не сейчас (экран ещё пустой),
   // а при первой перерисовке списка внутри него.
   function setViewHtml(html, defer = false) {
     const top = state.restoreScroll !== null ? state.restoreScroll : view.scrollTop;
     state.restoreScroll = defer ? top : null;
-    view.innerHTML = html;
+    resetBoxHtml(view, html);
     if (!defer) view.scrollTop = top;
   }
 
@@ -1075,12 +1082,13 @@
           </div>
         </div>`;
       const prevTop = view.scrollTop;
+      if (!$("an-root")) delete view.dataset.redrawSig;
       if (!allItems.length) {
-        redrawStable(view, `an:empty:${flt}:${allItems.length}:${data.scanned}`, pillsHtml + `<div class="center-msg">✅ Нерешённых споров нет среди ${esc(data.scanned || "?")} чатов.<br><span class="small muted">Проверяются жалобы, скриншоты, неотвеченные вопросы, эскалации ИИ, запросы подтверждения FunPay и открытые метки.</span></div>`);
+        redrawStable(view, `an:empty:${flt}:${allItems.length}:${data.scanned}`, `<div id="an-root">` + pillsHtml + `<div class="center-msg">✅ Нерешённых споров нет среди ${esc(data.scanned || "?")} чатов.<br><span class="small muted">Проверяются жалобы, скриншоты, неотвеченные вопросы, эскалации ИИ, запросы подтверждения FunPay и открытые метки.</span></div></div>`);
       } else if (!items.length) {
-        redrawStable(view, `an:flt:${flt}:${allItems.length}:${data.scanned}`, pillsHtml + `<div class="center-msg">В этом фильтре пусто. Нажми «Все (${allItems.length})».</div>`);
+        redrawStable(view, `an:flt:${flt}:${allItems.length}:${data.scanned}`, `<div id="an-root">` + pillsHtml + `<div class="center-msg">В этом фильтре пусто. Нажми «Все (${allItems.length})».</div></div>`);
       } else {
-        redrawStable(view, `an:list:${flt}:${JSON.stringify(items.map((x) => [x.id, x.tag, x.note, (x.problem || {}).kind, x.unread]))}`, pillsHtml + `<div class="list">` + items.map(analysisCard).join("") + `</div>`);
+        redrawStable(view, `an:list:${flt}:${JSON.stringify(items.map((x) => [x.id, x.tag, x.note, (x.problem || {}).kind, x.unread]))}`, `<div id="an-root">` + pillsHtml + `<div class="list">` + items.map(analysisCard).join("") + `</div></div>`);
         if (state.restoreScroll !== null) {
           view.scrollTop = state.restoreScroll;
           state.restoreScroll = null;
@@ -1142,7 +1150,7 @@
     }
     if (!silent) {
       setHeader("🔎 Анализ чатов", "Запускаю проверку…", "", true);
-      view.innerHTML = `<div id="an-prog" class="center-msg">🔎 Проверяю последние чаты, арбитраж, заметки и статусы покупателей…</div>`;
+      resetBoxHtml(view, `<div id="an-prog" class="center-msg">🔎 Проверяю последние чаты, арбитраж, заметки и статусы покупателей…</div>`);
     }
     try {
       let data = await api(`/api/chats/analysis?refresh=${force ? 1 : 0}&async=1`, { timeout: silent ? 20000 : 30000 });
@@ -1173,7 +1181,7 @@
       if (!silent) startAnalysisPolling();
     } catch (e) {
       if (silent || !state.subView || state.subView.type !== "analysis") return;
-      view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}<br><button class="chip-btn" id="an-retry" style="margin-top:10px">Повторить</button></div>`;
+      resetBoxHtml(view, `<div class="center-msg">⚠️ ${esc(e.message)}<br><button class="chip-btn" id="an-retry" style="margin-top:10px">Повторить</button></div>`);
       $("an-retry").onclick = () => openAnalysis(true, false);
     }
   }
@@ -1400,7 +1408,7 @@
     $("btn-chat-creds").onclick = () => openChatOrdersDrawer(chatId, state.activeChatName);
     $("btn-chat-menu").onclick = () => openChatActionsModal(chatId, state.activeChatName);
 
-    view.innerHTML = `
+    resetBoxHtml(view, `
       <div id="msg-list" class="msg-list"><div class="center-msg">Загружаю переписку...</div></div>
       <div id="attach-bar" class="attach-bar hidden"></div>
       <div class="composer">
@@ -1410,7 +1418,7 @@
         <textarea id="chat-input" rows="1" placeholder="Написать сообщение..."></textarea>
         <button id="btn-send" class="send-btn" title="Отправить">${SVG_ICONS.send}</button>
       </div>
-    `;
+    `);
 
     const inp = $("chat-input");
     const resizeInp = () => {
@@ -1973,7 +1981,7 @@
       state.subView = { type: "order", orderId };
       view.classList.remove("chat-mode");
       setHeader(`Заказ #${orderId}`, "Загружаю детали...", "", true);
-      view.innerHTML = `<div class="center-msg">Загружаю заказ #${esc(orderId)}...</div>`;
+      resetBoxHtml(view, `<div class="center-msg">Загружаю заказ #${esc(orderId)}...</div>`);
     }
     try {
       const o = await api(`/api/orders/${encodeURIComponent(orderId)}`, { timeout: silent ? 25000 : 60000 });
@@ -2117,7 +2125,7 @@
       );
     } catch (e) {
       if (silent) return;
-      view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      resetBoxHtml(view, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
     }
   }
 
@@ -2288,7 +2296,7 @@
         updateBlruBadge(cached);
         drawBlruQueueShell(cached);
       } else {
-        view.innerHTML = `<div class="center-msg">Загружаю базу аккаунтов BlRu...</div>`;
+        resetBoxHtml(view, `<div class="center-msg">Загружаю базу аккаунтов BlRu...</div>`);
       }
     }
     try {
@@ -2302,7 +2310,7 @@
     } catch (e) {
       if (silent) return;
       if (!state.blruState && !$("blru-list")) {
-        view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+        resetBoxHtml(view, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       } else {
         toast(`⚠️ ${e.message}`);
       }
@@ -3769,7 +3777,7 @@
       state.subView = { type: "ticket", ticketId };
       setHeader(`Заявка #${ticketId}`, "support.funpay.com", `<button class="icon-btn" id="td-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
       $("td-ref").onclick = () => openTicketDetail(ticketId, false);
-      view.innerHTML = `<div class="center-msg">Загружаю переписку тикета #${ticketId}...</div>`;
+      resetBoxHtml(view, `<div class="center-msg">Загружаю переписку тикета #${ticketId}...</div>`);
     }
     try {
       const t = await api(`/api/tickets/${ticketId}`, { timeout: silent ? 15000 : 45000 });
@@ -3837,13 +3845,13 @@
             <button class="btn" id="tr-send">Отправить ответ</button>
           </div>
         </div>` : `<div class="center-msg">Тикет закрыт для ответов</div>`;
-      view.innerHTML = `
+      resetBoxHtml(view, `
         <div class="list">
           <div id="td-head-box" data-sig="${esc(JSON.stringify([t.status, t.title, t.orders]))}">${headHtml}</div>
           <div id="td-msgs-box" data-sig="${esc(JSON.stringify(t.comments || []))}">${msgsHtml}</div>
           ${replyForm}
         </div>
-      `;
+      `);
       view.querySelectorAll("[data-att]").forEach((b) => {
         b.onclick = () => viewTicketAttachment(b.dataset.att);
       });
@@ -3886,7 +3894,7 @@
       );
     } catch (e) {
       if (silent) return;
-      view.innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
+      resetBoxHtml(view, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
     }
   }
 
@@ -4008,7 +4016,7 @@
       view.querySelectorAll("[data-ms]").forEach((b) => { b.classList.toggle("active", b.dataset.ms === state.moreSub); });
     }
     view.querySelectorAll("[data-ms]").forEach((b) => {
-      b.onclick = () => { haptic("light"); stopPolling(); state.subView = null; state.activeChatId = null; view.scrollTop = 0; state.moreSub = b.dataset.ms; if ($("more-body")) $("more-body").innerHTML = `<div class="center-msg">Загружаю...</div>`; renderMoreTab(false); };
+      b.onclick = () => { haptic("light"); stopPolling(); state.subView = null; state.activeChatId = null; view.scrollTop = 0; state.moreSub = b.dataset.ms; if ($("more-body")) resetBoxHtml($("more-body"), `<div class="center-msg">Загружаю...</div>`); renderMoreTab(false); };
     });
 
     // Запускаем автообновление сразу, не дожидаясь ответа сети
