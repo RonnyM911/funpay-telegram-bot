@@ -83,7 +83,7 @@
   // обновление открытого экрана при любом событии бота, плюс частый фоновый fallback.
   const LIVE = {
     pulse: 2000,     // ревизии событий из RAM (0 запросов в FunPay)
-    chat: 2000,      // открытый чат
+    chat: 3000,      // открытый чат (отправка обновляет сразу из ответа POST)
     chats: 3500,     // список чатов
     blru: 2500,      // очередь автовыставления BlRu
     orders: 5000,    // заказы
@@ -1658,17 +1658,30 @@
         state.justSent.push(j);
         renderActive(true, true);
         try {
-          await api(`/api/chats/${chatId}/messages`, { method: "POST", body: { text: txt }, timeout: 45000 });
+          const sentRes = await api(`/api/chats/${chatId}/messages`, { method: "POST", body: { text: txt }, timeout: 45000 });
           haptic("ok");
-          await refreshActiveChat(true);
+          const cMsg = sentRes && sentRes.message;
+          if (cMsg && state.activeChatId === chatId) {
+            state.justSent = state.justSent.filter((x) => x !== j);
+            state.confirmedLocalMsgs = (state.confirmedLocalMsgs || []).filter((x) => Date.now() - (x.savedAt || 0) < 15000);
+            state.confirmedLocalMsgs.push({ chatId, msg: cMsg, savedAt: Date.now() });
+            const arr = state.activeChatMsgs || [];
+            if (!cMsg.id || !arr.some((m) => Number(m.id) === Number(cMsg.id))) {
+              state.activeChatMsgs = [...arr, cMsg];
+            }
+            renderActive(true, true);
+            refreshActiveChat(false, true);
+          } else {
+            await refreshActiveChat(true);
+          }
         } catch (e) {
           state.justSent = state.justSent.filter((x) => x !== j);
           inp.value = txt;
           resizeInp();
           haptic("err");
           toast(`⚠️ ${e.message}`);
+          renderActive(true, true);
         }
-        renderActive(true, true);
       }
       if (hasImages) await sendPendingImages();
     };
@@ -1831,11 +1844,25 @@
       drawAttachBar();
       renderActive(true, true);
       try {
-        await uploadPendingImage(chatId, p);
+        const upRes = await uploadPendingImage(chatId, p);
         p.status = "sent";
         p.sentAt = Date.now();
         haptic("ok");
-        await settleSentImage(chatId, p);
+        const cMsg = upRes && upRes.message;
+        if (cMsg && cMsg.id) {
+          p.settled = true;
+          if (state.activeChatId === chatId) {
+            state.confirmedLocalMsgs = (state.confirmedLocalMsgs || []).filter((x) => Date.now() - (x.savedAt || 0) < 15000);
+            state.confirmedLocalMsgs.push({ chatId, msg: cMsg, savedAt: Date.now() });
+            const arr = state.activeChatMsgs || [];
+            if (!arr.some((m) => Number(m.id) === Number(cMsg.id))) {
+              state.activeChatMsgs = [...arr, cMsg];
+            }
+            refreshActiveChat(false, true);
+          }
+        } else {
+          await settleSentImage(chatId, p);
+        }
       } catch (err) {
         p.status = "error";
         p.error = err.message;
@@ -1858,13 +1885,13 @@
       timeout: 90000,
     });
     try {
-      await post();
+      return await post();
     } catch (err) {
       if (!(err.data && err.data.retry_png) || p.triedPng) throw err;
       // FunPay не принял JPEG — пересобираем то же фото в PNG и пробуем ещё раз
       p.triedPng = true;
       p.payload = await compressImageToBase64(p.file, 1280, 0.9, "png");
-      await post();
+      return await post();
     }
   }
 
@@ -1936,8 +1963,23 @@
 
       const prevCount = state.activeChatMsgs.length;
       const prevLastId = lastChatMsgId();
-      state.activeChatMsgs = data.messages || [];
-      setCached(`chat:${cid}`, data);
+      const srvMsgs = Array.isArray(data.messages) ? data.messages.slice() : [];
+      const srvIds = new Set(srvMsgs.map((m) => Number(m.id || 0)).filter((x) => x > 0));
+      const nowMs = Date.now();
+      state.confirmedLocalMsgs = (state.confirmedLocalMsgs || []).filter((x) => {
+        if (nowMs - (x.savedAt || 0) >= 15000) return false;
+        if (Number(x.chatId) === Number(cid) && x.msg && Number(x.msg.id || 0) > 0 && srvIds.has(Number(x.msg.id))) {
+          return false;
+        }
+        return true;
+      });
+      state.confirmedLocalMsgs.forEach((x) => {
+        if (Number(x.chatId) === Number(cid) && x.msg) {
+          srvMsgs.push(x.msg);
+        }
+      });
+      state.activeChatMsgs = srvMsgs;
+      setCached(`chat:${cid}`, { ...data, messages: srvMsgs });
       const hasNewMsg = lastChatMsgId() > prevLastId || state.activeChatMsgs.length > prevCount;
       renderActive(scrollBottom || hasNewMsg);
     } catch (e) {

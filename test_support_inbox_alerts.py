@@ -2484,5 +2484,133 @@ class NegativeReviewAndAutoReplyClassifyTests(unittest.TestCase):
         self.assertIn("Скриншот принял и передал продавцу", fb[0])
 
 
+class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
+    def test_chat_send_returns_confirmed_message_and_caches_empty_online_status(self):
+        import asyncio
+        import webapp_server as ws
+
+        online_calls = {"n": 0}
+
+        def fake_fetch_online(uid):
+            online_calls["n"] += 1
+            return False, ""
+
+        sent_msg = SimpleNamespace(
+            id=99001,
+            author_id=100,
+            text="Привет!",
+            image_link=None,
+            html='<div class="chat-msg-date">21:15</div>',
+        )
+        img_msg = SimpleNamespace(
+            id=99002,
+            author_id=100,
+            text="Изображение",
+            image_link="https://sfunpay.com/s/chat/ok.jpg",
+            html='<div class="chat-msg-date">21:16</div>',
+        )
+        history_msgs = [
+            SimpleNamespace(
+                id=99000,
+                author_id=200,
+                author="BuyerOne",
+                chat_name="BuyerOne",
+                text="есть?",
+                type=bot.enums.MessageTypes.NON_SYSTEM,
+                image_link=None,
+                html='<div class="chat-msg-date">21:14</div>',
+            )
+        ]
+
+        fake_acc = SimpleNamespace(
+            id=100,
+            username="Salomen3000",
+            csrf_token="tok",
+            _Account__bot_character="⁤",
+            get_chat_history_full=lambda cid, cname=None: history_msgs,
+            send_message=lambda cid, txt=None, cname=None, img_id=None: img_msg if img_id else sent_msg,
+            method=lambda m, ep, hdrs, data: SimpleNamespace(status_code=200, json=lambda: {"fileId": 77}),
+        )
+
+        async def fake_resilient_send(cid, txt, source="Telegram"):
+            return sent_msg
+
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: fake_acc,
+            "chat_names": {555: "BuyerOne"},
+            "fetch_user_online": fake_fetch_online,
+            "_send_manual_reply_resilient": fake_resilient_send,
+        })
+
+        async def _scenario():
+            res = await srv._api_chat_send(555, "Привет!")
+            self.assertTrue(res["sent"])
+            self.assertEqual(res["message"]["id"], 99001)
+            self.assertEqual(res["message"]["text"], "Привет!")
+            self.assertTrue(res["message"]["from_me"])
+
+            img_res = await srv._api_chat_send_image(
+                555,
+                {"image_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
+            )
+            self.assertTrue(img_res["sent"])
+            self.assertEqual(img_res["image_id"], 77)
+            self.assertEqual(img_res["message"]["id"], 99002)
+            self.assertEqual(img_res["message"]["image"], "https://sfunpay.com/s/chat/ok.jpg")
+            self.assertEqual(img_res["message"]["text"], "")
+
+            # Повторный опрос чата с пустым/оффлайн-статусом кэшируется на 45 с и не долбит FunPay
+            await srv._api_chat_messages(555)
+            await srv._api_chat_messages(555)
+            self.assertEqual(online_calls["n"], 1)
+
+        asyncio.run(_scenario())
+
+    def test_http_keep_alive_reuses_single_tcp_connection(self):
+        import asyncio
+        import webapp_server as ws
+
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: SimpleNamespace(id=100, username="Salomen3000"),
+            "_bot_start_ts": 1.0,
+            "WEBAPP_PROXY_SECRET": "testsec",
+        })
+
+        async def _scenario():
+            server = await asyncio.start_server(srv._handle_conn, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                req1 = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Proxy-Secret: testsec\r\n\r\n"
+                writer.write(req1)
+                await writer.drain()
+                raw_head1 = await reader.readuntil(b"\r\n\r\n")
+                head1 = raw_head1.decode("ascii")
+                self.assertIn("200 OK", head1)
+                self.assertIn("Connection: keep-alive", head1)
+                clen1 = int([l.split(":")[1].strip() for l in head1.splitlines() if l.lower().startswith("content-length:")][0])
+                body1 = await reader.readexactly(clen1)
+                self.assertIn(b'"ok": true', body1)
+
+                # Второй запрос на ТОМ ЖЕ TCP-соединении!
+                req2 = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Proxy-Secret: testsec\r\nConnection: close\r\n\r\n"
+                writer.write(req2)
+                await writer.drain()
+                raw_head2 = await reader.readuntil(b"\r\n\r\n")
+                head2 = raw_head2.decode("ascii")
+                self.assertIn("200 OK", head2)
+                self.assertIn("Connection: close", head2)
+                clen2 = int([l.split(":")[1].strip() for l in head2.splitlines() if l.lower().startswith("content-length:")][0])
+                body2 = await reader.readexactly(clen2)
+                self.assertIn(b'"ok": true', body2)
+                writer.close()
+                await writer.wait_closed()
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(_scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

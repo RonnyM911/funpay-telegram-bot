@@ -7,7 +7,8 @@ const zlib = require("zlib");
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 4.4 * 1024 * 1024;
-const httpsAgent = new https.Agent({ keepAlive: false, maxCachedSessions: 32 });
+const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 16, maxFreeSockets: 8 });
+const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 16, maxFreeSockets: 8, maxCachedSessions: 32 });
 
 function sendCompressed(req, res, statusCode, contentType, cacheControl, bodyBuf) {
   const buf = Buffer.isBuffer(bodyBuf) ? bodyBuf : Buffer.from(String(bodyBuf || ""), "utf8");
@@ -111,7 +112,7 @@ async function proxyToBot(req, res) {
     method: req.method,
     headers: outHeaders,
     timeout: 26000,
-    agent: isHttps ? httpsAgent : undefined,
+    agent: isHttps ? httpsAgent : httpAgent,
   };
 
   if (isHttps && tlsCaB64) {
@@ -152,9 +153,10 @@ async function proxyToBot(req, res) {
         if (settled) return;
         const code = err.code || err.message || "";
         const isTransient = /ECONNRESET|EPIPE|ETIMEDOUT|ECONNABORTED|UPSTREAM_TIMEOUT/i.test(code);
-        if (canRetry && isTransient && attempts < 2) {
+        const canStaleRetry = Boolean(upstream.reusedSocket) && /ECONNRESET|EPIPE/i.test(code);
+        if ((canRetry || canStaleRetry) && isTransient && attempts < 2) {
           settled = true;
-          setTimeout(doRequest, 300);
+          setTimeout(doRequest, canStaleRetry ? 25 : 300);
           return;
         }
         settled = true;

@@ -755,13 +755,19 @@ def patch_account_method(acc: Account):
     def method(request_method, api_method, headers, payload,
                exclude_phpsessid=False, raise_not_200=False):
         link = api_method if api_method.startswith("https://funpay.com") else "https://funpay.com/" + api_method
-        is_chat = ("runner/" in link) or ("/chat" in link)
+        is_chat = "runner/" in link
         lock = _chat_lock if is_chat else _bg_lock
         ts_box = _last_chat_ts if is_chat else _last_bg_ts
-        if "runner/" in link:
+        if is_chat:
             req_val = payload.get("request") if isinstance(payload, dict) else None
             is_readonly_node = (req_val is False) or (isinstance(req_val, str) and req_val.strip().lower() == "false")
-            interval = 0.22 if is_readonly_node else MIN_REQUEST_INTERVAL
+            is_send_action = isinstance(req_val, str) and '"chat_message"' in req_val
+            if is_readonly_node:
+                interval = 0.22
+            elif is_send_action:
+                interval = 0.25
+            else:
+                interval = MIN_REQUEST_INTERVAL
         else:
             interval = MIN_GET_INTERVAL
 
@@ -959,9 +965,11 @@ def patch_account_parsers(acc: Account):
             "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
             "x-requested-with": "XMLHttpRequest",
         }
+        prev_last = int(node_last_ids.get(chat_id) or 0) if isinstance(chat_id, int) else 0
+        q_last = (prev_last - 1) if prev_last > 1 else -1
         request = {
             "action": "chat_message",
-            "data": {"node": chat_id, "last_message": -1,
+            "data": {"node": chat_id, "last_message": q_last,
                      "content": f"{bot_char}{text}" if text else ""},
         }
         if image_id is not None:
@@ -969,7 +977,7 @@ def patch_account_parsers(acc: Account):
             request["data"]["content"] = ""
         objects = [{
             "type": "chat_node", "id": chat_id, "tag": "00000000",
-            "data": {"node": chat_id, "last_message": -1, "content": ""},
+            "data": {"node": chat_id, "last_message": q_last, "content": ""},
         }]
         payload = {
             "objects": json.dumps(objects),
@@ -991,12 +999,21 @@ def patch_account_parsers(acc: Account):
         if (error_text := json_response["response"].get("error")) is not None:
             raise fp_exceptions.MessageNotDeliveredError(response, error_text, chat_id)
 
-        mes = json_response["objects"][0]["data"]["messages"][-1]
-        raw_html = mes.get("html") or ""
-        text_parsed, img_link = _parse_msg_html(raw_html)
-        if text_parsed:
-            text_parsed = text_parsed.replace(bot_char, "", 1)
-        message_obj = types.Message(int(mes.get("id") or 0), text_parsed, chat_id, chat_name,
+        objs = json_response.get("objects") or []
+        msgs_ret = (objs[0].get("data") or {}).get("messages") if objs else None
+        if msgs_ret:
+            mes = msgs_ret[-1]
+            raw_html = mes.get("html") or ""
+            text_parsed, img_link = _parse_msg_html(raw_html)
+            if text_parsed:
+                text_parsed = text_parsed.replace(bot_char, "", 1)
+            msg_id = int(mes.get("id") or 0)
+        else:
+            raw_html = ""
+            text_parsed = text or ("Изображение" if image_id is not None else "")
+            img_link = "" if image_id is not None else None
+            msg_id = 0
+        message_obj = types.Message(msg_id, text_parsed, chat_id, chat_name,
                                     acc.username, acc.id, raw_html, img_link)
         if isinstance(chat_id, int) and message_obj.id:
             node_last_ids[chat_id] = max(node_last_ids.get(chat_id, 0), message_obj.id)
@@ -4303,11 +4320,10 @@ def _describe_funpay_error(err_text: str) -> str:
     return "подробности в логе"
 
 
-async def _send_manual_reply_resilient(chat_id: int, text: str, source: str = "Telegram") -> None:
+async def _send_manual_reply_resilient(chat_id: int, text: str, source: str = "Telegram"):
     """Отправка ручного ответа (из Telegram или Mini App) с дедуп-проверкой и повтором при сбое TLS."""
     try:
-        await asyncio.to_thread(send_funpay_message, chat_id, text, manual=True, source=source)
-        return
+        return await asyncio.to_thread(send_funpay_message, chat_id, text, manual=True, source=source)
     except _TRANSIENT_FUNPAY_ERRORS as e:
         log.warning("Ручной ответ в чат %s: временный сбой (%s), проверяю и повторяю через %.1f с",
                     chat_id, e, _MANUAL_REPLY_RETRY_DELAY)
@@ -4315,8 +4331,8 @@ async def _send_manual_reply_resilient(chat_id: int, text: str, source: str = "T
         if await _funpay_reply_already_in_chat(chat_id, text):
             _ai_pause_on_manual_reply(chat_id, source=source)
             log.info("Ручной ответ в чат %s: сообщение уже дошло при первой попытке", chat_id)
-            return
-        await asyncio.to_thread(send_funpay_message, chat_id, text, manual=True, source=source)
+            return None
+        return await asyncio.to_thread(send_funpay_message, chat_id, text, manual=True, source=source)
 
 
 async def _send_auto_reply_once(chat_id: int, text: str, signature: str, kind: str) -> str:
@@ -7124,8 +7140,9 @@ async def on_tg_message(event):
 
     if "chat_id" in pending_reply:
         chat_id = pending_reply.pop("chat_id")
+        send_task = asyncio.create_task(_send_manual_reply_resilient(chat_id, text))
         note = await event.reply("⏳ Отправляю...")
-        await _deliver_manual_reply_ui(chat_id, text, note, reply_fallback=event)
+        await _deliver_manual_reply_ui(chat_id, text, note, reply_fallback=event, send_task=send_task)
         return
 
     await event.reply("🤖 Напиши /start, чтобы посмотреть, что я умею.")
@@ -7147,11 +7164,14 @@ def _store_failed_reply_draft(chat_id: int, text: str) -> str:
 
 
 async def _deliver_manual_reply_ui(chat_id: int, text: str, target_msg, reply_fallback=None,
-                                   show_body: bool = False) -> bool:
+                                   show_body: bool = False, send_task=None) -> bool:
     """Отправляет ручной ответ с ретраем; при провале оставляет понятную ошибку и кнопку «Повторить»."""
     cname = esc(chat_names.get(chat_id, chat_id))
     try:
-        await _send_manual_reply_resilient(chat_id, text)
+        if send_task is not None:
+            await send_task
+        else:
+            await _send_manual_reply_resilient(chat_id, text)
         ok_txt = (
             f"✅ Отправлено в чат <i>{cname}</i>:\n\n{esc(text)}"
             if show_body else
@@ -11208,6 +11228,10 @@ def _schedule_offline_ai_hits(hits: list) -> int:
 
 async def main():
     global acc, events_queue
+
+    asyncio.get_running_loop().set_default_executor(
+        ThreadPoolExecutor(max_workers=24, thread_name_prefix="fp-io")
+    )
 
     if not acquire_lock():
         raise SystemExit(

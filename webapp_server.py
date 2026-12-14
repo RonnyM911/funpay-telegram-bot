@@ -918,77 +918,97 @@ class MiniAppServer:
             await self._server.wait_closed()
             self._server = None
 
-    async def _send_json(self, writer: asyncio.StreamWriter, status: int, payload: Any):
+    async def _send_json(self, writer: asyncio.StreamWriter, status: int, payload: Any, keep_alive: bool = False):
         reason = {
             200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized",
             403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
             413: "Payload Too Large", 500: "Internal Server Error", 502: "Bad Gateway",
         }.get(status, "OK")
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        conn_hdr = "Connection: keep-alive\r\nKeep-Alive: timeout=45, max=200\r\n" if keep_alive else "Connection: close\r\n"
         head = (
             f"HTTP/1.1 {status} {reason}\r\n"
             f"Content-Type: application/json; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"Cache-Control: no-store\r\n"
-            f"Connection: close\r\n\r\n"
+            f"{conn_hdr}\r\n"
         ).encode("ascii")
         writer.write(head + body)
         await writer.drain()
 
     async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        req_count = 0
         try:
-            raw_line = await asyncio.wait_for(reader.readline(), timeout=15.0)
-            if not raw_line:
-                return
-            req_line = raw_line.decode("latin-1", "replace").strip()
-            parts = req_line.split(" ")
-            if len(parts) < 2:
-                await self._send_json(writer, 400, {"ok": False, "error": "Malformed request"})
-                return
-            method = parts[0].upper()
-            raw_target = parts[1]
-
-            headers: dict[str, str] = {}
-            for _ in range(100):
-                hl = await asyncio.wait_for(reader.readline(), timeout=10.0)
-                if hl in (b"\r\n", b"\n", b""):
-                    break
-                if b":" in hl:
-                    k, v = hl.decode("latin-1", "replace").split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-
-            content_len = 0
-            if "content-length" in headers:
+            while req_count < 200:
                 try:
-                    content_len = int(headers["content-length"])
-                except ValueError:
-                    await self._send_json(writer, 400, {"ok": False, "error": "Invalid Content-Length"})
+                    raw_line = await asyncio.wait_for(reader.readline(), timeout=45.0 if req_count > 0 else 15.0)
+                except asyncio.TimeoutError:
+                    if req_count > 0:
+                        return
+                    raise
+                if not raw_line:
                     return
-                if content_len < 0 or content_len > MAX_BODY_BYTES:
-                    await self._send_json(writer, 413, {"ok": False, "error": "Payload exceeds 5 MB limit"})
+                req_count += 1
+                req_line = raw_line.decode("latin-1", "replace").strip()
+                parts = req_line.split(" ")
+                if len(parts) < 2:
+                    await self._send_json(writer, 400, {"ok": False, "error": "Malformed request"}, keep_alive=False)
                     return
+                method = parts[0].upper()
+                raw_target = parts[1]
+                proto = parts[2].upper() if len(parts) > 2 else "HTTP/1.0"
 
-            body_bytes = b""
-            if content_len > 0:
-                body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=30.0)
+                headers: dict[str, str] = {}
+                for _ in range(100):
+                    hl = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                    if hl in (b"\r\n", b"\n", b""):
+                        break
+                    if b":" in hl:
+                        k, v = hl.decode("latin-1", "replace").split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
 
-            parsed = urllib.parse.urlsplit(raw_target)
-            path = parsed.path
-            qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+                conn_val = str(headers.get("connection") or "").lower()
+                want_keep = ("HTTP/1.1" in proto) and ("close" not in conn_val)
 
-            status, resp = await self.dispatch(method, path, qs, headers, body_bytes)
-            await self._send_json(writer, status, resp)
+                content_len = 0
+                if "content-length" in headers:
+                    try:
+                        content_len = int(headers["content-length"])
+                    except ValueError:
+                        await self._send_json(writer, 400, {"ok": False, "error": "Invalid Content-Length"}, keep_alive=False)
+                        return
+                    if content_len < 0 or content_len > MAX_BODY_BYTES:
+                        await self._send_json(writer, 413, {"ok": False, "error": "Payload exceeds 5 MB limit"}, keep_alive=False)
+                        return
+
+                body_bytes = b""
+                if content_len > 0:
+                    body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=30.0)
+
+                parsed = urllib.parse.urlsplit(raw_target)
+                path = parsed.path
+                qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+
+                status, resp = await self.dispatch(method, path, qs, headers, body_bytes)
+                await self._send_json(writer, status, resp, keep_alive=want_keep)
+                if not want_keep:
+                    return
         except asyncio.TimeoutError:
             try:
-                await self._send_json(writer, 408, {"ok": False, "error": "Request timeout", "retryable": True})
+                await self._send_json(writer, 408, {"ok": False, "error": "Request timeout", "retryable": True}, keep_alive=False)
             except Exception:
                 pass
+        except (ConnectionResetError, BrokenPipeError, EOFError, asyncio.IncompleteReadError) as e:
+            log.debug("MiniApp HTTP client disconnected: %s", e)
         except Exception as e:
-            log.exception("MiniApp HTTP handler error: %s", e)
-            try:
-                await self._send_json(writer, 500, {"ok": False, "error": str(e), "retryable": True})
-            except Exception:
-                pass
+            if "connection lost" in str(e).lower():
+                log.debug("MiniApp HTTP client connection lost: %s", e)
+            else:
+                log.exception("MiniApp HTTP handler error: %s", e)
+                try:
+                    await self._send_json(writer, 500, {"ok": False, "error": str(e), "retryable": True}, keep_alive=False)
+                except Exception:
+                    pass
         finally:
             try:
                 writer.close()
@@ -2279,28 +2299,26 @@ class MiniAppServer:
         online, online_status = (False, "")
         cached_onl = self._chat_online_cache.get(chat_id)
         fetch_online = self.ctx.get("fetch_user_online")
-        if cached_onl and (now - cached_onl[0] < 45) and (cached_onl[2] or cached_onl[1]):
+        if cached_onl and (now - cached_onl[0] < 45):
             online, online_status = cached_onl[1], cached_onl[2]
         elif buyer_uid > 0 and callable(fetch_online):
             try:
                 online, online_status = await asyncio.to_thread(fetch_online, buyer_uid)
-                if online or online_status:
-                    self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
+                self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
             except Exception:
                 if cached_onl:
                     online, online_status = cached_onl[1], cached_onl[2]
-        if (buyer_uid <= 0) or (not online and not online_status):
+        if (buyer_uid <= 0) and not (cached_onl and (now - cached_onl[0] < 45)):
             try:
                 buid, online_h, st_h, _av = await asyncio.to_thread(self._fetch_chat_header_info, chat_id)
                 if buid > 0:
                     buyer_uid = buid
-                    if not online_h and callable(fetch_online):
+                    if not online_h and not st_h and callable(fetch_online):
                         online2, st2 = await asyncio.to_thread(fetch_online, buid)
-                        if st2:
+                        if online2 or st2:
                             online_h, st_h = online2, st2
-                if online_h or st_h:
-                    online, online_status = online_h, st_h
-                    self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
+                online, online_status = online_h, st_h
+                self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
             except Exception:
                 if cached_onl:
                     online, online_status = cached_onl[1], cached_onl[2]
@@ -2320,19 +2338,45 @@ class MiniAppServer:
             **self._note_payload(f"chat:{chat_id}"),
         }
 
+    def _format_outgoing_msg(self, acc, msg, fallback_text: str = "", image_url: str = "") -> dict | None:
+        if msg is None:
+            return None
+        mid = int(getattr(msg, "id", 0) or 0)
+        raw_html = getattr(msg, "html", None) or getattr(msg, "raw_html", "") or ""
+        tm_m = re.search(r'class="[^"]*chat-msg-date[^"]*"[^>]*>([^<]+)<', raw_html)
+        bot_char = getattr(acc, "_Account__bot_character", "⁤")
+        text_val = (getattr(msg, "text", None) or fallback_text or "").replace(bot_char, "", 1).strip()
+        img_val = getattr(msg, "image_link", None) or image_url or ""
+        return {
+            "id": mid,
+            "author_id": getattr(acc, "id", None),
+            "author": "Вы",
+            "from_me": True,
+            "is_system": False,
+            "type": "NON_SYSTEM",
+            "text": "" if (img_val and text_val in ("Изображение", "🖼 Изображение")) else text_val,
+            "image": img_val,
+            "time": tm_m.group(1).strip() if tm_m else datetime.datetime.now().strftime("%H:%M"),
+        }
+
     async def _api_chat_send(self, chat_id: int, text: str) -> dict:
         text = (text or "").strip()
         if not text:
             raise ValueError("Пустой текст сообщения")
+        acc = self._acc()
         resilient_send = self.ctx.get("_send_manual_reply_resilient")
         if callable(resilient_send):
-            await resilient_send(chat_id, text, source="Mini App")
+            msg = await resilient_send(chat_id, text, source="Mini App")
         else:
             send_fn = self.ctx.get("send_funpay_message")
-            await asyncio.to_thread(send_fn, chat_id, text, False, True)
+            msg = await asyncio.to_thread(send_fn, chat_id, text, False, True)
         self._invalidate("chats_list")
         self._chat_problem_cache.pop(chat_id, None)
-        return {"sent": True}
+        out = {"sent": True}
+        msg_dict = self._format_outgoing_msg(acc, msg, fallback_text=text)
+        if msg_dict is not None:
+            out["message"] = msg_dict
+        return out
 
     async def _api_chat_send_image(self, chat_id: int, body: dict) -> dict:
         b64 = str(body.get("image_base64") or "").strip()
@@ -2361,9 +2405,14 @@ class MiniAppServer:
                 err.retry_png = True  # type: ignore[attr-defined]
                 raise err from None
             raise
-        await asyncio.to_thread(acc.send_message, chat_id, None, cname, img_id)
+        msg = await asyncio.to_thread(acc.send_message, chat_id, None, cname, img_id)
         self._invalidate("chats_list")
-        return {"sent": True, "image_id": img_id}
+        self._chat_problem_cache.pop(chat_id, None)
+        out = {"sent": True, "image_id": img_id}
+        msg_dict = self._format_outgoing_msg(acc, msg)
+        if msg_dict is not None:
+            out["message"] = msg_dict
+        return out
 
     async def _api_chat_orders(self, chat_id: int, buyer_hint: str = "", force: bool = False) -> dict:
         """Возвращает заказы этого покупателя с распарсенными Ник / Пароль / Сервер для 1-тап проверки."""
