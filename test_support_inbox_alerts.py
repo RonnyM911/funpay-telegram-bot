@@ -2383,5 +2383,106 @@ class TestMiniAppFixes(unittest.TestCase):
         asyncio.run(_scenario())
 
 
+class NegativeReviewAndAutoReplyClassifyTests(unittest.TestCase):
+    def _msg(self, author_id, text, mtype=None, author_name="", image_link=None):
+        if mtype is None:
+            mtype = bot.enums.MessageTypes.NON_SYSTEM
+        return SimpleNamespace(
+            author_id=author_id,
+            author_name=author_name,
+            text=text,
+            type=mtype,
+            image_link=image_link,
+            html="",
+        )
+
+    def test_auto_reply_confirm_and_review_not_classified_as_manual_seller(self):
+        self.assertEqual(bot._classify_own_msg(bot.AUTO_REPLY_CONFIRM), "auto")
+        self.assertEqual(bot._classify_own_msg(bot.AUTO_REPLY_REVIEW), "auto")
+        self.assertEqual(bot._classify_own_msg(bot.REMINDER_TEXT), "auto")
+        self.assertEqual(bot._classify_own_msg(bot.REMINDER_TEXT_MANY.format(n=3)), "auto")
+
+        # Кастомный шаблон подтверждения заказа тоже считается auto
+        with patch.object(bot, "AUTO_REPLY_CONFIRM", "Благодарю за быстрое подтверждение! Буду рад отзыву ⭐"):
+            self.assertEqual(bot._classify_own_msg("Благодарю за быстрое подтверждение! Буду рад отзыву ⭐"), "auto")
+
+    def test_vrapovv_negative_review_and_screenshot_routes_to_new_auth_never_thanks(self):
+        import time as _time
+        acc_id = 100
+        oid = "RQ6A6T7D"
+        bot._recent_review_snapshots[oid] = (1, "Такого акка нету", _time.time())
+        try:
+            msgs = [
+                self._msg(0, f"Покупатель Vrapovv оплатил заказ #{oid}. Black Russia, GRAY", bot.enums.MessageTypes.ORDER_PURCHASED),
+                self._msg(acc_id, "🎉 Спасибо за покупку! Данные от твоего аккаунта отправлены ниже."),
+                self._msg(acc_id, "👤 Ник: Yaromir Potemkin | 🔑 Пароль: Rahu8368 | 🌐 Сервер: GRAY"),
+                self._msg(acc_id, bot.AFTER_PAYMENT_TEXT),
+                self._msg(0, f"Покупатель Vrapovv подтвердил успешное выполнение заказа #{oid}.", bot.enums.MessageTypes.ORDER_CONFIRMED),
+                self._msg(acc_id, bot.AUTO_REPLY_CONFIRM),
+                self._msg(0, f"Покупатель Vrapovv написал отзыв к заказу #{oid}.", bot.enums.MessageTypes.NEW_FEEDBACK),
+                self._msg(200, "", author_name="Vrapovv", image_link="https://sfunpay.com/s/chat/test.jpg"),
+            ]
+
+            skip, manual_after_order, _ = bot._check_manual_seller_handoff(msgs, acc_id)
+            self.assertFalse(skip)
+            self.assertFalse(manual_after_order)
+
+            hist, _, seller_notes = bot._build_ai_history_and_context(msgs, acc_id, "Vrapovv", max_items=20)
+            self.assertEqual(seller_notes, [])
+            self.assertTrue(any("Оценка: 1/5" in h["content"] and "Такого акка нету" in h["content"] for h in hist))
+
+            neg = bot._recent_negative_review_ctx(msgs)
+            self.assertIsNotNone(neg)
+            self.assertEqual(neg[0], 1)
+            self.assertIn("Такого акка нету", neg[1])
+
+            combined, has_img, only_img, _ = bot._ai_collect_buyer_burst(
+                msgs, acc_id, (bot.enums.MessageTypes.ORDER_PURCHASED, bot.enums.MessageTypes.ORDER_CONFIRMED)
+            )
+            self.assertTrue(has_img)
+            self.assertTrue(only_img)
+
+            routed = bot._ai_route_by_rules(
+                combined,
+                has_image=only_img,
+                recent_msgs=hist,
+                has_order=True,
+                has_manual_seller=manual_after_order,
+            )
+            self.assertIsNotNone(routed)
+            reply, escalated, _ = routed
+            self.assertTrue(escalated)
+            self.assertIn("Новая авторизация", reply)
+            self.assertNotIn("Спасибо за отзыв", reply)
+        finally:
+            bot._recent_review_snapshots.pop(oid, None)
+
+    def test_verify_blocks_thank_review_on_image_or_negative_review_and_fallback_handles_image(self):
+        _, ok_img = bot._ai_verify_reply_rules(
+            f"{bot.AI_TAG_RU} Спасибо за отзыв! 😊",
+            "[изображение/скриншот]",
+            has_order=True,
+        )
+        self.assertFalse(ok_img)
+
+        _, ok_neg = bot._ai_verify_reply_rules(
+            f"{bot.AI_TAG_RU} Благодарю за отзыв!",
+            "не заходит",
+            has_order=True,
+            block_review_thanks=True,
+        )
+        self.assertFalse(ok_neg)
+
+        fb = bot._ai_safe_fallback_reply(
+            "[изображение/скриншот]",
+            has_order_ctx=True,
+            has_image=True,
+            neg_rev=(1, "Такого акка нету", "RQ6A6T7D"),
+        )
+        self.assertIsNotNone(fb)
+        self.assertTrue(fb[1])
+        self.assertIn("Скриншот принял и передал продавцу", fb[0])
+
+
 if __name__ == "__main__":
     unittest.main()

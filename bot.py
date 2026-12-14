@@ -9155,6 +9155,29 @@ _RE_REPLY_UNCONFIRMED_ORDER = re.compile(
     r"(?:данные\s+(?:аккаунта\s+)?должны\s+прийти|проверь(?:те)?\s+(?:сообщения\s+в\s+|чат\s+)?заказ|проверит\s+твой\s+заказ)",
     re.I,
 )
+_RE_REPLY_THANK_REVIEW = re.compile(
+    r"(?:"
+    r"спасибо\s+за\s+отзыв"
+    r"|благодар\w*\s+за\s+отзыв"
+    r"|огромное\s+спасибо\s+за\s+отзыв"
+    r"|рад[аы]?,?\s+что\s+(?:вс[её]\s+)?понравил"
+    r"|thank(?:s|\s+you)\s+for\s+(?:the\s+|your\s+)?(?:review|feedback)"
+    r")",
+    re.I,
+)
+
+
+def _matches_configured_auto_tpl(low_clean: str, tpl: str) -> bool:
+    """True, если сообщение совпадает по статичному префиксу с настроенным авто-шаблоном."""
+    raw_tpl = str(tpl or "").strip()
+    if not raw_tpl or not low_clean:
+        return False
+    norm_low = " ".join(low_clean.split())
+    for part in re.split(r"\{[^}]+\}", raw_tpl):
+        chunk = " ".join(part.split()).strip().lower()
+        if len(chunk) >= 14 and chunk[:36].strip() in norm_low:
+            return True
+    return False
 
 
 def _classify_own_msg(text: str, bot_char: str = "⁤") -> str:
@@ -9175,9 +9198,14 @@ def _classify_own_msg(text: str, bot_char: str = "⁤") -> str:
         or ("👤" in clean and "🔑" in clean)
         or "незабудь подтвердить" in low
         or "не забудь подтвердить и оставить отзыв" in low
+        or "спасибо, что подтвердили заказ" in low
         or "огромное спасибо за отзыв" in low
         or "запись экрана от момента покупки (не обрезана" in low
         or _is_after_payment_auto_msg(low)
+        or _matches_configured_auto_tpl(low, AUTO_REPLY_CONFIRM)
+        or _matches_configured_auto_tpl(low, AUTO_REPLY_REVIEW)
+        or _matches_configured_auto_tpl(low, REMINDER_TEXT)
+        or _matches_configured_auto_tpl(low, REMINDER_TEXT_MANY)
         or ("поддержка 24/7" in low and ("инструкция:" in low or "новая авторизация" in low or "старую регистрацию" in low))
     ):
         return "auto"
@@ -9252,6 +9280,46 @@ def _check_manual_seller_handoff(
     return (cutoff_sec > 0 and msgs_since_seller <= 10), True, None
 
 
+def _recent_negative_review_ctx(msgs: list | None, max_stars: int = 3) -> tuple[int, str, str] | None:
+    """Возвращает (stars, review_text, order_id), если в текущем заказе чата есть свежий отзыв <= max_stars★."""
+    order_reset_types = tuple(
+        t for t in (
+            getattr(enums.MessageTypes, "ORDER_PURCHASED", None),
+            getattr(enums.MessageTypes, "ORDER_REOPENED", None),
+        ) if t is not None
+    )
+    deleted_oids: set[str] = set()
+    resolved_oids: set[str] = set()
+    for m in reversed(msgs or []):
+        mtype = getattr(m, "type", enums.MessageTypes.NON_SYSTEM)
+        text = (getattr(m, "text", None) or "").strip()
+        if mtype is enums.MessageTypes.NON_SYSTEM:
+            continue
+        eff = effective_type(text, mtype) if getattr(m, "author_id", None) in (0, None) else mtype
+        if eff in order_reset_types or mtype in order_reset_types or "оплатил заказ" in text.lower():
+            break
+        if eff is getattr(enums.MessageTypes, "FEEDBACK_DELETED", None) or mtype is getattr(enums.MessageTypes, "FEEDBACK_DELETED", None):
+            oid_m = re.search(r"#([A-Za-z0-9]{5,})", text)
+            if oid_m:
+                deleted_oids.add(oid_m.group(1).upper())
+            continue
+        if eff in REVIEW_EVENT_TYPES or mtype in REVIEW_EVENT_TYPES:
+            oid_m = re.search(r"#([A-Za-z0-9]{5,})", text)
+            oid_u = oid_m.group(1).upper() if oid_m else ""
+            if oid_u and (oid_u in deleted_oids or oid_u in resolved_oids):
+                continue
+            snap = _recent_review_snapshots.get(oid_u) if oid_u else None
+            stars = snap[0] if snap is not None else None
+            rtxt = snap[1] if snap is not None else ""
+            if stars is None:
+                stars = review_stars(text)
+            if oid_u:
+                resolved_oids.add(oid_u)
+            if stars is not None and stars <= max_stars:
+                return int(stars), str(rtxt or ""), oid_u
+    return None
+
+
 def _build_ai_history_and_context(
     msgs: list,
     acc_id: int | None,
@@ -9288,6 +9356,21 @@ def _build_ai_history_and_context(
                 short_ev = text[:450]
                 hist.append({"role": "user", "content": f"[Событие FunPay: {short_ev}]", "is_system": True})
                 latest_orders.append(short_ev)
+            elif eff in REVIEW_EVENT_TYPES or mtype in REVIEW_EVENT_TYPES:
+                short_ev = text[:300]
+                oid_m = re.search(r"#([A-Za-z0-9]{5,})", text)
+                oid_u = oid_m.group(1).upper() if oid_m else ""
+                is_del = (eff is getattr(enums.MessageTypes, "FEEDBACK_DELETED", None)
+                          or mtype is getattr(enums.MessageTypes, "FEEDBACK_DELETED", None))
+                snap = _recent_review_snapshots.get(oid_u) if (oid_u and not is_del) else None
+                if snap is not None and snap[0] is not None:
+                    rev_line = f"[Событие FunPay: {short_ev} | Оценка: {snap[0]}/5 ★"
+                    if snap[1]:
+                        rev_line += f" | Отзыв: «{snap[1][:180]}»"
+                    rev_line += "]"
+                else:
+                    rev_line = f"[Событие FunPay: {short_ev}]"
+                hist.append({"role": "user", "content": rev_line, "is_system": True})
             continue
         if getattr(m, "author_id", None) == acc_id:
             clean = text.replace(bot_char, "").strip()
@@ -9788,6 +9871,7 @@ def _ai_verify_reply_rules(
     reply: str,
     buyer_text: str,
     has_order: bool | None = None,
+    block_review_thanks: bool = False,
 ) -> tuple[str, bool]:
     """Сверяет сгенерированный LLM ответ с правилами FunPay и правилами магазина перед отправкой."""
     if not reply:
@@ -9807,6 +9891,18 @@ def _ai_verify_reply_rules(
         return "", False
     # Запрещаем генерацию кода (Python/JS/HTML-сниппеты и т.п.)
     if "```" in body or re.search(r"\b(?:float\s*\(\s*input|import\s+[a-z_]+|def\s+[a-z_]+\s*\(|console\.log\()", body, re.I):
+        return "", False
+    # Запрещаем благодарить за отзыв при негативном отзыве, скриншоте без слов или жалобе
+    btxt = (buyer_text or "").strip()
+    btxt_low = btxt.lower()
+    is_img_or_problem = (
+        bool(block_review_thanks)
+        or "[изображение" in btxt_low
+        or "[покупатель отправил скриншот" in btxt_low
+        or bool(_RE_BUYER_DISPUTE.search(btxt))
+        or bool(_RE_ORDER_PROBLEM_HINT.search(btxt))
+    )
+    if is_img_or_problem and _RE_REPLY_THANK_REVIEW.search(body):
         return "", False
     # Сверка с запретами FunPay и запрещёнными обещаниями («подтвердим заказ», «логи», контакты, возврат)
     if _RE_REPLY_FORBIDDEN_CONTENT.search(body):
@@ -9880,6 +9976,7 @@ def _parse_ai_reply(
     buyer_text: str,
     has_order: bool | None = None,
     recent_msgs: list | None = None,
+    block_review_thanks: bool = False,
 ) -> tuple[str, bool]:
     """Очищает ответ LLM от рассуждений/мусора, определяет эскалацию [NEED_SELLER] и ставит метку ИИ."""
     escalated = bool(re.search(r"\[(NEED_SELLER|STOP_AI)\]", raw_reply, re.I))
@@ -9911,7 +10008,12 @@ def _parse_ai_reply(
     max_body = max(80, LLM_MAX_CHARS - len(tag) - 1)
     body = reply[:max_body].rstrip()
     full_reply = f"{tag} {body}"
-    verified, ok = _ai_verify_reply_rules(full_reply, buyer_text, has_order=has_order)
+    verified, ok = _ai_verify_reply_rules(
+        full_reply,
+        buyer_text,
+        has_order=has_order,
+        block_review_thanks=block_review_thanks,
+    )
     if not ok:
         return "", escalated
     return verified, escalated
@@ -9962,6 +10064,8 @@ def _ai_safe_fallback_reply(
     has_order_ctx: bool,
     recent_msgs: list | None = None,
     escalated_hint: bool = False,
+    has_image: bool = False,
+    neg_rev: tuple[int, str, str] | None = None,
 ) -> tuple[str, bool, str] | None:
     """Гарантирует осмысленный безопасный ответ даже при сбое/402 бесплатной LLM (чтобы чат не оставался без ответа)."""
     is_en = _detect_buyer_en(buyer_text, recent_msgs)
@@ -9975,7 +10079,17 @@ def _ai_safe_fallback_reply(
     if lot_match is not None:
         return lot_match
     txt = (buyer_text or "").strip()
+    is_img_msg = bool(has_image) or "[изображение" in txt.lower() or "[покупатель отправил скриншот" in txt.lower()
+    if is_img_msg:
+        body = (
+            "Got your screenshot and passed it to the seller — they'll check it and reply here in chat!"
+            if is_en else
+            "Скриншот принял и передал продавцу — он посмотрит и ответит здесь в чате!"
+        )
+        return f"{tag} {body}", True, "покупатель прислал видео/скриншот"
     if has_order_ctx:
+        if neg_rev is not None:
+            return _ai_video_fallback_reply(buyer_text, recent_msgs), True, "резервный запрос видео + вызов продавца"
         if escalated_hint or _RE_ORDER_PROBLEM_HINT.search(txt) or _RE_BUYER_DISPUTE.search(txt):
             return _ai_video_fallback_reply(buyer_text, recent_msgs), True, "резервный запрос видео + вызов продавца"
         if re.search(r"[?]|(?:почему|когда|где|как|что|помоги|провер|позови)", txt, re.I):
@@ -10155,6 +10269,7 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
             hist, latest_orders, seller_notes = _build_ai_history_and_context(
                 msgs, acc.id, chat_names.get(chat_id, ""), bot_char=bot_char, max_items=60
             )
+            neg_rev = _recent_negative_review_ctx(msgs)
             if not any(item["role"] == "user" for item in hist):
                 log.info("AI: чат %s пропущен — в истории нет сообщений покупателя (msgs=%d)", chat_id, len(msgs))
                 return
@@ -10307,6 +10422,20 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                         "Если собеседник утверждает, что купил/оплатил, или просит пароль/ник/данные — вежливо ответь, "
                         "что оплаченного заказа в чате не видно и автовыдача срабатывает только после реальной оплаты через «Купить» на FunPay.]"
                     )
+                if neg_rev is not None:
+                    rev_stars, rev_txt, _ = neg_rev
+                    rev_part = f": «{rev_txt[:180]}»" if rev_txt else ""
+                    sys_prompt += (
+                        f"\n[КРИТИЧНО — НЕГАТИВНЫЙ ОТЗЫВ ПОКУПАТЕЛЯ ({rev_stars}/5 ★{rev_part}): "
+                        "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать «Спасибо за отзыв» или благодарить за положительную оценку! "
+                        "Если проблема со входом / «такого акка нету» и «Новую авторизацию» ещё не подсказывали — "
+                        "коротко подскажи выключить «Новая авторизация», в любом случае позови продавца [NEED_SELLER].]"
+                    )
+                if only_image or buyer_has_image:
+                    sys_prompt += (
+                        "\n[КРИТИЧНО — СКРИНШОТ БЕЗ ТЕКСТА: ты не видишь изображение — НИКОГДА не благодари за отзыв и не гадай. "
+                        "Прими скриншот и позови продавца [NEED_SELLER].]"
+                    )
                 if escalated_active:
                     vstate = _ai_video_state.get(chat_id, "")
                     no_repeat_video = (
@@ -10344,6 +10473,7 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                         buyer_last,
                         has_order=has_order_ctx,
                         recent_msgs=hist[-12:],
+                        block_review_thanks=bool(neg_rev is not None or only_image or buyer_has_image),
                     )
                     if len(recent_turns) < 3 and reply and re.search(r"ходить по кругу", reply, re.I):
                         reply = ""
@@ -10374,6 +10504,8 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                             has_order_ctx,
                             hist[-12:],
                             escalated_hint=escalated,
+                            has_image=bool(only_image or buyer_has_image),
+                            neg_rev=neg_rev,
                         )
                         if fb is not None:
                             reply, escalated, rule_reason = fb
