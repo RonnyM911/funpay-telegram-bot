@@ -2611,6 +2611,85 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_chat_orders_shows_second_account_newest_first_even_when_get_sells_misses(self):
+        import asyncio
+        import webapp_server as ws
+
+        # 1-й заказ уже в кэше, 2-й только что куплен: _cache_sold_order_by_id теперь принимает (oid, meta)
+        rec1 = {
+            "buyer": "BuyerTwo",
+            "title": "GRAY 3 LVL",
+            "price": 19,
+            "status_name": "CLOSED",
+            "date_ts": 1000.0,
+            "entries": [{"nick": "Old_Nick", "password": "pw1", "server": "GRAY", "raw": "old"}],
+        }
+        orders_cache = {"ORD11111": rec1}
+
+        def fake_cache_by_id(oid, meta=None):
+            rec = {
+                "order_id": oid,
+                "buyer": (meta or {}).get("buyer", "BuyerTwo"),
+                "title": (meta or {}).get("title", "RED 3 LVL"),
+                "price": (meta or {}).get("price", 22),
+                "status_name": (meta or {}).get("status_name", "PAID"),
+                "entries": [{"nick": "New_Nick", "password": "pw2", "server": "RED", "raw": "new"}],
+            }
+            orders_cache[oid] = rec
+            return rec
+
+        sells_list = [
+            SimpleNamespace(id="ORD22222", buyer_username="BuyerTwo", description="RED 3 LVL", price=22, status=SimpleNamespace(name="PAID"), date=None),
+            SimpleNamespace(id="ORD11111", buyer_username="BuyerTwo", description="GRAY 3 LVL", price=19, status=SimpleNamespace(name="CLOSED"), date=None),
+        ]
+        fake_acc = SimpleNamespace(
+            id=100,
+            get_sells=lambda *a, **kw: (None, sells_list),
+            get_chat_history_full=lambda cid, cname=None: [],
+        )
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: fake_acc,
+            "chat_names": {777: "BuyerTwo"},
+            "orders_acc_cache": orders_cache,
+            "_cache_sold_order_by_id": fake_cache_by_id,
+        })
+
+        async def _run_live():
+            res = await srv._api_chat_orders(777, "BuyerTwo", force=True)
+            self.assertEqual([o["id"] for o in res["orders"]], ["ORD22222", "ORD11111"])
+            self.assertEqual(res["orders"][0]["credentials"][0]["nick"], "New_Nick")
+            self.assertEqual(res["orders"][0]["status"], "PAID")
+
+        asyncio.run(_run_live())
+
+        # Fallback через историю чата должен срабатывать даже если 1-й заказ уже был в found!
+        orders_cache.pop("ORD22222", None)
+        chat_msgs = [
+            SimpleNamespace(author_id=0, text="Покупатель BuyerTwo оплатил заказ #ORD11111."),
+            SimpleNamespace(author_id=100, text="👤 Ник: Old_Nick | 🔑 Пароль: pw1 | 🌐 Сервер: GRAY"),
+            SimpleNamespace(author_id=0, text="Покупатель BuyerTwo оплатил заказ #ORD33333."),
+            SimpleNamespace(author_id=100, text="👤 Ник: Third_Nick | 🔑 Пароль: pw3 | 🌐 Сервер: SOCHI"),
+        ]
+        fake_acc_fail_sells = SimpleNamespace(
+            id=100,
+            get_sells=lambda *a, **kw: (None, []),
+            get_chat_history_full=lambda cid, cname=None: chat_msgs,
+        )
+        srv2 = ws.MiniAppServer({
+            "get_acc": lambda: fake_acc_fail_sells,
+            "chat_names": {777: "BuyerTwo"},
+            "orders_acc_cache": {"ORD11111": rec1},
+            "_cache_sold_order_by_id": None,
+        })
+
+        async def _run_fallback():
+            res = await srv2._api_chat_orders(777, "BuyerTwo", force=True)
+            self.assertEqual([o["id"] for o in res["orders"]], ["ORD33333", "ORD11111"])
+            self.assertEqual(res["orders"][0]["credentials"][0]["nick"], "Third_Nick")
+            self.assertEqual(res["orders"][1]["credentials"][0]["nick"], "Old_Nick")
+
+        asyncio.run(_run_fallback())
+
 
 if __name__ == "__main__":
     unittest.main()

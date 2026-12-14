@@ -2415,14 +2415,48 @@ class MiniAppServer:
         return out
 
     async def _api_chat_orders(self, chat_id: int, buyer_hint: str = "", force: bool = False) -> dict:
-        """Возвращает заказы этого покупателя с распарсенными Ник / Пароль / Сервер для 1-тап проверки."""
+        """Возвращает ВСЕ заказы этого покупателя (от новых к старым) с распарсенными Ник / Пароль / Сервер."""
         acc = self._acc()
-        cname = buyer_hint or self.ctx.get("chat_names", {}).get(chat_id, "")
+        hint_clean = str(buyer_hint or "").strip()
+        if hint_clean.startswith("Chat #"):
+            hint_clean = ""
+        known_name = str(self.ctx.get("chat_names", {}).get(chat_id, "") or "").strip()
+        if known_name.startswith("Chat #"):
+            known_name = ""
+        cname = hint_clean or known_name
         orders_cache = self.ctx.get("orders_acc_cache", {})
         orders_lock = self.ctx.get("_orders_acc_lock")
         cache_order_fn = self.ctx.get("_cache_sold_order_by_id")
 
         found: dict[str, dict] = {}
+        date_ts_map: dict[str, float] = {}
+        live_order_ids: list[str] = []
+        chat_order_ids: list[str] = []
+        chat_msgs_cache: list | None = None
+
+        def _ensure_msgs() -> list:
+            nonlocal chat_msgs_cache, cname
+            if chat_msgs_cache is None and acc:
+                chat_msgs_cache = (
+                    acc.get_chat_history_full(chat_id, cname or None)
+                    if hasattr(acc, "get_chat_history_full")
+                    else acc.get_chat_history(chat_id)
+                ) or []
+                if not cname:
+                    my_id = getattr(acc, "id", None)
+                    for m in chat_msgs_cache:
+                        aid = getattr(m, "author_id", None)
+                        if aid and aid != my_id:
+                            cand = str(getattr(m, "chat_name", None) or getattr(m, "author", None) or "").strip()
+                            if cand and not cand.startswith("Chat #"):
+                                cname = cand
+                                self.ctx.setdefault("chat_names", {})[chat_id] = cname
+                                break
+            return chat_msgs_cache or []
+
+        if not cname and acc:
+            await asyncio.to_thread(_ensure_msgs)
+
         # 1. Мгновенный поиск по локальному кэшу проданных заказов
         if cname:
             cname_l = cname.strip().lower()
@@ -2436,77 +2470,178 @@ class MiniAppServer:
                 if not isinstance(rec, dict):
                     continue
                 if str(rec.get("buyer") or "").strip().lower() == cname_l:
-                    found[oid] = self._format_cached_order(oid, rec)
+                    oid_u = str(oid).strip().lstrip("#").upper()
+                    found[oid_u] = self._format_cached_order(oid_u, rec)
+                    date_ts_map[oid_u] = float(rec.get("date_ts") or 0.0)
 
-        # 2. Живой запрос продаж по покупателю (на случай самого свежего заказа, которого ещё нет в кэше)
+        # 2. Живой запрос продаж по покупателю (находим свежие заказы и актуальные статусы)
+        sells_list = None
         if cname and acc:
             try:
-                _, sells = await asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, cname)
-                for o in (sells or [])[:10]:
-                    oid = str(getattr(o, "id", "") or "").upper()
+                _, sells_list = await asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, cname)
+                for o in (sells_list or [])[:15]:
+                    oid = str(getattr(o, "id", "") or "").strip().lstrip("#").upper()
                     if not oid:
                         continue
+                    live_order_ids.append(oid)
+                    st_name = str(getattr(getattr(o, "status", None), "name", "") or "")
+                    dt_obj = getattr(o, "date", None)
+                    if dt_obj is not None:
+                        try:
+                            date_ts_map[oid] = float(dt_obj.timestamp())
+                        except Exception:
+                            pass
+                    meta = {
+                        "buyer": getattr(o, "buyer_username", cname) or cname,
+                        "title": getattr(o, "description", "") or "",
+                        "price": getattr(o, "price", None),
+                        "status": st_name,
+                        "status_name": st_name,
+                    }
+                    if oid in found:
+                        # Обновляем статус/цену/название из живого ответа FunPay
+                        if meta["buyer"]:
+                            found[oid]["buyer"] = str(meta["buyer"])
+                        if meta["title"]:
+                            found[oid]["title"] = str(meta["title"])
+                        if meta["price"] is not None:
+                            found[oid]["price"] = meta["price"]
+                        if st_name:
+                            found[oid]["status"] = st_name
                     if oid not in found or force or not found[oid].get("credentials"):
                         if callable(cache_order_fn):
                             try:
-                                meta = {"buyer": getattr(o, "buyer_username", cname), "title": getattr(o, "description", ""), "price": getattr(o, "price", None), "status": getattr(getattr(o, "status", None), "name", "")}
                                 rec = await asyncio.to_thread(cache_order_fn, oid, meta)
                                 if rec:
                                     found[oid] = self._format_cached_order(oid, rec)
+                                    found[oid]["buyer"] = found[oid]["buyer"] or str(meta["buyer"])
+                                    found[oid]["title"] = found[oid]["title"] or str(meta["title"])
+                                    if found[oid]["price"] is None:
+                                        found[oid]["price"] = meta["price"]
+                                    if st_name:
+                                        found[oid]["status"] = st_name
                                     continue
+                            except TypeError:
+                                try:
+                                    rec = await asyncio.to_thread(cache_order_fn, oid)
+                                    if rec:
+                                        found[oid] = self._format_cached_order(oid, rec)
+                                        if st_name:
+                                            found[oid]["status"] = st_name
+                                        continue
+                                except Exception:
+                                    pass
                             except Exception:
                                 pass
                         found.setdefault(oid, {
                             "id": oid,
-                            "buyer": getattr(o, "buyer_username", cname),
-                            "title": getattr(o, "description", ""),
-                            "price": getattr(o, "price", None),
-                            "status": getattr(getattr(o, "status", None), "name", ""),
-                            "date": str(getattr(o, "date", "") or ""),
+                            "buyer": str(meta["buyer"]),
+                            "title": str(meta["title"]),
+                            "price": meta["price"],
+                            "status": st_name,
+                            "date": str(dt_obj or ""),
                             "credentials": [],
                             "raw_delivery": "",
                         })
             except Exception as e:
                 log.debug("chat_orders get_sells fallback failed: %s", e)
 
-        # 3. Запасной парсинг прямо из истории чата (если это покупка или автовыдача в переписке)
-        if not found and acc:
+        # 3. Добираем недостающие заказы прямо из истории чата (на случай, если get_sells отстал или вернул не всё)
+        if acc and (force or not found or not sells_list):
             try:
-                msgs = await asyncio.to_thread(
-                    acc.get_chat_history_full if hasattr(acc, "get_chat_history_full") else acc.get_chat_history,
-                    chat_id,
-                )
-                creds = []
-                oids_in_chat = []
+                msgs = await asyncio.to_thread(_ensure_msgs)
+                per_order_creds: dict[str, list[dict]] = {}
+                cur_oid = ""
                 for m in (msgs or []):
                     t = getattr(m, "text", "") or ""
-                    for om in re.findall(r"#([A-Z0-9]{6,10})\b", t):
-                        if om not in oids_in_chat:
-                            oids_in_chat.append(om)
-                    m_cred = re.search(r"Ник:\s*([^|\n]+)\|\s*🔑?\s*Пароль:\s*([^|\n]+?)(?:\|\s*🌐?\s*Сервер:\s*([^\n]+))?$", t, re.I | re.M)
+                    oids_msg = re.findall(r"#([A-Z0-9]{6,10})\b", t)
+                    if oids_msg and ("оплатил" in t.lower() or "заказ" in t.lower() or getattr(m, "author_id", None) == 0):
+                        for om in oids_msg:
+                            om_u = om.upper()
+                            cur_oid = om_u
+                            if om_u not in chat_order_ids:
+                                chat_order_ids.append(om_u)
+                    m_cred = re.search(
+                        r"Ник:\s*([^|\n]+)\|\s*🔑?\s*Пароль:\s*([^|\n]+?)(?:\|\s*🌐?\s*Сервер:\s*([^\n]+))?$",
+                        t,
+                        re.I | re.M,
+                    )
                     if m_cred:
-                        creds.append({
+                        target_oid = cur_oid or (oids_msg[-1].upper() if oids_msg else "CHAT")
+                        per_order_creds.setdefault(target_oid, []).append({
                             "nick": m_cred.group(1).strip(),
                             "password": m_cred.group(2).strip(),
                             "server": (m_cred.group(3) or "").strip(),
                             "raw": t.strip(),
                         })
-                if creds or oids_in_chat:
-                    oid = oids_in_chat[-1] if oids_in_chat else "CHAT"
-                    found[oid] = {
-                        "id": oid,
+
+                for oid_u in chat_order_ids:
+                    if oid_u in found and found[oid_u].get("credentials"):
+                        continue
+                    fetched_ok = False
+                    if callable(cache_order_fn):
+                        try:
+                            rec = await asyncio.to_thread(cache_order_fn, oid_u, {"buyer": cname})
+                            if rec:
+                                item = self._format_cached_order(oid_u, rec)
+                                if not item["credentials"] and per_order_creds.get(oid_u):
+                                    item["credentials"] = per_order_creds[oid_u]
+                                    item["raw_delivery"] = "\n".join(c["raw"] for c in per_order_creds[oid_u])
+                                found[oid_u] = item
+                                fetched_ok = True
+                        except TypeError:
+                            try:
+                                rec = await asyncio.to_thread(cache_order_fn, oid_u)
+                                if rec:
+                                    found[oid_u] = self._format_cached_order(oid_u, rec)
+                                    fetched_ok = True
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                    if not fetched_ok and oid_u not in found and per_order_creds.get(oid_u):
+                        creds_o = per_order_creds[oid_u]
+                        found[oid_u] = {
+                            "id": oid_u,
+                            "buyer": cname,
+                            "title": "Из истории чата",
+                            "price": None,
+                            "status": "",
+                            "date": "",
+                            "credentials": creds_o,
+                            "raw_delivery": "\n".join(c["raw"] for c in creds_o),
+                        }
+
+                if not found and per_order_creds.get("CHAT"):
+                    creds_chat = per_order_creds["CHAT"]
+                    found["CHAT"] = {
+                        "id": "CHAT",
                         "buyer": cname,
                         "title": "Из истории чата",
                         "price": None,
                         "status": "",
                         "date": "",
-                        "credentials": creds,
-                        "raw_delivery": "\n".join(c["raw"] for c in creds),
+                        "credentials": creds_chat,
+                        "raw_delivery": "\n".join(c["raw"] for c in creds_chat),
                     }
             except Exception:
                 pass
 
-        return {"buyer": cname, "orders": list(found.values())}
+        # Сортируем от самого нового заказа к старым
+        ordered: list[dict] = []
+        seen_oids: set[str] = set()
+        for oid in live_order_ids:
+            if oid in found and oid not in seen_oids:
+                ordered.append(found[oid])
+                seen_oids.add(oid)
+        for oid in reversed(chat_order_ids):
+            if oid in found and oid not in seen_oids:
+                ordered.append(found[oid])
+                seen_oids.add(oid)
+        rest = [found[oid] for oid in found if oid not in seen_oids]
+        rest.sort(key=lambda x: date_ts_map.get(str(x.get("id") or ""), 0.0), reverse=True)
+        ordered.extend(rest)
+        return {"buyer": cname, "orders": ordered}
 
     def _format_cached_order(self, oid: str, rec: dict) -> dict:
         entries = rec.get("entries") or []
@@ -2524,8 +2659,8 @@ class MiniAppServer:
             "buyer": str(rec.get("buyer") or ""),
             "title": str(rec.get("title") or ""),
             "price": rec.get("price"),
-            "status": str(rec.get("status") or ""),
-            "date": str(rec.get("date") or ""),
+            "status": str(rec.get("status") or rec.get("status_name") or ""),
+            "date": str(rec.get("date") or rec.get("date_str") or ""),
             "credentials": creds,
             "raw_delivery": "\n".join(c["raw"] for c in creds if c.get("raw")),
         }
@@ -2649,8 +2784,9 @@ class MiniAppServer:
         html_raw = getattr(o, "html", None) or ""
         if callable(parse_entries) and html_raw:
             try:
-                parsed_e = parse_entries(html_raw)
-                for e in (parsed_e or []):
+                parsed_res = parse_entries(html_raw)
+                parsed_list = parsed_res.get("entries") if isinstance(parsed_res, dict) else parsed_res
+                for e in (parsed_list or []):
                     if isinstance(e, dict):
                         creds.append({
                             "nick": str(e.get("nick") or ""),
@@ -2662,7 +2798,7 @@ class MiniAppServer:
                 pass
         if not creds and callable(cache_order_fn):
             try:
-                rec = await asyncio.to_thread(cache_order_fn, order_id, None)
+                rec = await asyncio.to_thread(cache_order_fn, order_id)
                 if rec:
                     creds = self._format_cached_order(order_id, rec)["credentials"]
             except Exception:

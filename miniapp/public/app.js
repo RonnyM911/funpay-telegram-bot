@@ -1198,7 +1198,8 @@
     openModal("💸 Возврат", `<div class="center-msg">Ищу последний заказ покупателя...</div>`);
     let orders = [];
     try {
-      const data = await api(`/api/chats/${chatId}/orders?buyer=${encodeURIComponent(buyerName)}`, { timeout: 45000 });
+      const buyerQ = buyerName && !String(buyerName).startsWith("Chat #") ? buyerName : "";
+      const data = await api(`/api/chats/${chatId}/orders?buyer=${encodeURIComponent(buyerQ)}&force=1&_=${Date.now()}`, { timeout: 45000 });
       orders = data.orders || [];
     } catch (err) {
       if ($("modal-body")) $("modal-body").innerHTML = `<div class="center-msg">⚠️ ${esc(err.message)}</div>`;
@@ -2015,17 +2016,28 @@
   }
 
   async function openChatOrdersDrawer(chatId, buyerName) {
-    openModal(`🔑 Данные заказов — ${buyerName}`, `<div class="center-msg">Ищу заказы и данные аккаунта...</div>`);
+    const cleanBuyer = buyerName && !String(buyerName).startsWith("Chat #") ? buyerName : "";
+    openModal(`🔑 Данные заказов — ${cleanBuyer || `#${chatId}`}`, `<div class="center-msg">Ищу заказы и данные аккаунта...</div>`);
     try {
-      const data = await api(`/api/chats/${chatId}/orders?buyer=${encodeURIComponent(buyerName)}`);
+      const data = await api(`/api/chats/${chatId}/orders?buyer=${encodeURIComponent(cleanBuyer)}&force=1&_=${Date.now()}`);
       const orders = data.orders || [];
+      const resolvedBuyer = data.buyer || cleanBuyer || `#${chatId}`;
       const body = $("modal-body");
+      const titleEl = $("modal-sheet")?.querySelector(".modal-title");
+      if (titleEl && orders.length) titleEl.textContent = `🔑 Заказы (${orders.length}) — ${resolvedBuyer}`;
       if (!body) return;
       if (!orders.length) {
-        body.innerHTML = `<div class="center-msg">Заказов от <b>${esc(buyerName)}</b> пока не найдено (возможно, это предпродажный диалог).</div>`;
+        body.innerHTML = `<div class="center-msg">Заказов от <b>${esc(resolvedBuyer)}</b> пока не найдено (возможно, это предпродажный диалог).</div>
+          <div style="text-align:center;margin-top:8px"><button class="chip-btn" id="ord-refresh">🔄 Обновить</button></div>`;
+        if ($("ord-refresh")) $("ord-refresh").onclick = () => openChatOrdersDrawer(chatId, resolvedBuyer);
         return;
       }
-      body.innerHTML = orders.map((o) => {
+      body.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <span class="small muted">Найдено заказов: <b>${orders.length}</b></span>
+          <button class="chip-btn" id="ord-refresh">🔄 Обновить</button>
+        </div>
+      ` + orders.map((o) => {
         const credsHtml = (o.credentials || []).map((c) => `
           <div class="cred-box">
             ${c.nick ? `<div class="cred-line"><div><div class="small muted">Ник</div><div class="cred-val">${esc(c.nick)}</div></div><button class="copy-btn" data-copy="${esc(c.nick)}" data-lbl="Ник скопирован">Копировать</button></div>` : ""}
@@ -2043,6 +2055,7 @@
             </div>
           </div>`;
       }).join("");
+      if ($("ord-refresh")) $("ord-refresh").onclick = () => openChatOrdersDrawer(chatId, resolvedBuyer);
       body.querySelectorAll("[data-copy]").forEach((b) => { b.onclick = () => copyText(b.dataset.copy, b.dataset.lbl); });
       body.querySelectorAll("[data-open-ord]").forEach((b) => {
         b.onclick = () => { closeModal(); openOrderDetail(b.dataset.openOrd); };

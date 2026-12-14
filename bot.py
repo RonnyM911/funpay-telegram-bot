@@ -5674,17 +5674,22 @@ def _parse_sold_order_html(html_text: str) -> dict:
     }
 
 
-def _cache_sold_order_by_id(oid: str) -> dict | None:
+def _cache_sold_order_by_id(oid: str, meta: dict | None = None) -> dict | None:
     """Скачивает и кэширует детали одного проданного заказа FunPay (сохраняя существующие метаданные)."""
-    oid = str(oid or "").strip().lstrip("#")
+    oid = str(oid or "").strip().lstrip("#").upper()
     if not oid:
         return None
     r = acc.method("get", f"orders/{oid}/", {"accept": "text/html"}, {}, raise_not_200=True)
     parsed = _parse_sold_order_html(r.content.decode("utf-8", "replace"))
     parsed["cached_at"] = time.time()
+    parsed["order_id"] = oid
     with _orders_acc_lock:
         prev = orders_acc_cache.get(oid) or {}
         merged = dict(prev)
+        if isinstance(meta, dict):
+            for mk, mv in meta.items():
+                if mv not in (None, ""):
+                    merged[mk] = mv
         merged.update(parsed)
         orders_acc_cache[oid] = merged
         return dict(merged)
