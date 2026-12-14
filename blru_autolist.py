@@ -2393,12 +2393,13 @@ class BlruAutoListManager:
                 if blocked_reason in ("funpay_error", "form_unavailable", "slot_limit", "rate_limit", "non_json", "unexpected_response", "server_not_found"):
                     err_summary = last_error_msg or blocked_reason
                     self._data["last_autolist_error"] = err_summary[:300]
-                    # Фиксируем причину остановки в журнале не чаще раза в 10 мин или при смене ошибки
+                    # Фиксируем одну и ту же ошибку (включая slot_limit) не чаще раза в час,
+                    # чтобы мигание limit_cooldown <-> slot_limit не забивало журнал событий.
                     recent_same = any(
-                        (time.time() - float(e.get("ts") or 0)) < 600.0 and err_summary in str(e.get("text") or "")
-                        for e in (self._data.get("events") or [])[-10:]
+                        (time.time() - float(e.get("ts") or 0)) < 3600.0 and err_summary in str(e.get("text") or "")
+                        for e in (self._data.get("events") or [])[-20:]
                     )
-                    if not recent_same or prev_status != cur_status:
+                    if not recent_same and (prev_status != cur_status or cur_status != "slot_limit"):
                         self._push_event_locked(f"⚠️ Автовыставление приостановлено ({blocked_reason}): {err_summary[:180]}", level="warning")
                 elif published or blocked_reason in ("slots_full", "disabled", ""):
                     self._data["last_autolist_error"] = ""
