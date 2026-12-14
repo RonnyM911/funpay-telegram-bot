@@ -6,7 +6,7 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <title>FunPay Mini App</title>
   <script src="/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=37" />
+  <link rel="stylesheet" href="/styles.css?v=38" />
 </head>
 <body>
   <div id="app">
@@ -75,12 +75,26 @@
 
   <!-- Image Lightbox -->
   <div id="lightbox" class="lightbox hidden">
-    <img id="lightbox-img" src="" alt="" />
+    <div class="lb-bar" id="lb-bar">
+      <div class="lb-zoom-grp">
+        <button type="button" class="lb-btn" id="lb-out" title="Уменьшить">−</button>
+        <button type="button" class="lb-btn lb-lvl" id="lb-reset" title="Сбросить масштаб">100%</button>
+        <button type="button" class="lb-btn" id="lb-in" title="Приблизить">+</button>
+      </div>
+      <div class="lb-actions">
+        <button type="button" class="lb-btn hidden" id="lb-open" title="Открыть оригинал">🔗</button>
+        <button type="button" class="lb-btn lb-close" id="lb-close" title="Закрыть">✕</button>
+      </div>
+    </div>
+    <div class="lb-stage" id="lb-stage">
+      <img id="lightbox-img" src="" alt="" draggable="false" />
+    </div>
+    <div class="lb-hint" id="lb-hint">Колёсико / двойной тап — приблизить • Перетаскивание — двигать</div>
   </div>
 
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/app.js?v=37"></script>
+  <script src="/app.js?v=38"></script>
 </body>
 </html>

@@ -463,11 +463,188 @@
     if (e.target === $("modal-backdrop")) closeModal();
   });
 
-  function openLightbox(src) {
-    $("lightbox-img").src = src;
-    $("lightbox").classList.remove("hidden");
+  const lb = {
+    scale: 1,
+    tx: 0,
+    ty: 0,
+    drag: false,
+    moved: false,
+    sx: 0,
+    sy: 0,
+    stx: 0,
+    sty: 0,
+    pinchDist: 0,
+    pinchScale: 1,
+    lastTapTs: 0,
+    src: "",
+  };
+
+  function renderLightboxTransform(smooth = false) {
+    const img = $("lightbox-img");
+    const stage = $("lb-stage");
+    const lbl = $("lb-reset");
+    if (!img || !stage) return;
+    if (lb.scale <= 1.01) {
+      lb.scale = 1;
+      lb.tx = 0;
+      lb.ty = 0;
+    } else {
+      const rect = stage.getBoundingClientRect();
+      const baseW = img.offsetWidth || rect.width;
+      const baseH = img.offsetHeight || rect.height;
+      const maxX = Math.max(0, (baseW * lb.scale - rect.width * 0.65) / 2 + 40);
+      const maxY = Math.max(0, (baseH * lb.scale - rect.height * 0.65) / 2 + 40);
+      lb.tx = Math.max(-maxX, Math.min(maxX, lb.tx));
+      lb.ty = Math.max(-maxY, Math.min(maxY, lb.ty));
+    }
+    img.style.transition = smooth ? "transform 160ms ease-out" : "none";
+    img.style.transform = `translate3d(${lb.tx}px, ${lb.ty}px, 0) scale(${lb.scale})`;
+    stage.classList.toggle("zoomed", lb.scale > 1.01);
+    stage.classList.toggle("dragging", lb.drag && lb.scale > 1.01);
+    if (lbl) lbl.textContent = `${Math.round(lb.scale * 100)}%`;
   }
-  $("lightbox").onclick = () => $("lightbox").classList.add("hidden");
+
+  function setLightboxZoom(nextScale, focusClientX = null, focusClientY = null, smooth = true) {
+    const clamped = Math.max(1, Math.min(5, Number(nextScale) || 1));
+    const stage = $("lb-stage");
+    if (stage && focusClientX !== null && focusClientY !== null && clamped > 1.01 && lb.scale !== clamped) {
+      const rect = stage.getBoundingClientRect();
+      const dx = focusClientX - (rect.left + rect.width / 2);
+      const dy = focusClientY - (rect.top + rect.height / 2);
+      const ratio = clamped / lb.scale;
+      lb.tx = dx - (dx - lb.tx) * ratio;
+      lb.ty = dy - (dy - lb.ty) * ratio;
+    }
+    lb.scale = clamped;
+    renderLightboxTransform(smooth);
+  }
+
+  function closeLightbox() {
+    $("lightbox").classList.add("hidden");
+    lb.scale = 1;
+    lb.tx = 0;
+    lb.ty = 0;
+    lb.drag = false;
+  }
+
+  function openLightbox(src) {
+    lb.src = String(src || "");
+    lb.scale = 1;
+    lb.tx = 0;
+    lb.ty = 0;
+    const img = $("lightbox-img");
+    img.src = lb.src;
+    const openBtn = $("lb-open");
+    if (openBtn) openBtn.classList.toggle("hidden", !/^https?:\/\//i.test(lb.src));
+    $("lightbox").classList.remove("hidden");
+    renderLightboxTransform(false);
+  }
+
+  (() => {
+    const box = $("lightbox");
+    const stage = $("lb-stage");
+    const img = $("lightbox-img");
+    if (!box || !stage || !img) return;
+    $("lb-close").onclick = closeLightbox;
+    $("lb-in").onclick = () => setLightboxZoom(lb.scale >= 4 ? 5 : lb.scale + 0.75);
+    $("lb-out").onclick = () => setLightboxZoom(lb.scale <= 1.25 ? 1 : lb.scale - 0.75);
+    $("lb-reset").onclick = () => {
+      if (lb.scale > 1.05) setLightboxZoom(1);
+      else setLightboxZoom(2.5);
+    };
+    $("lb-open").onclick = () => { if (lb.src) openExternalUrl(lb.src); };
+    $("lb-bar").onclick = (e) => e.stopPropagation();
+
+    stage.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.25 : 0.8;
+      setLightboxZoom(lb.scale * factor, e.clientX, e.clientY, false);
+    }, { passive: false });
+
+    stage.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      if (lb.scale > 1.1) setLightboxZoom(1);
+      else setLightboxZoom(2.8, e.clientX, e.clientY);
+    });
+
+    stage.addEventListener("click", (e) => {
+      if (lb.scale <= 1.01 && e.target === stage && !lb.moved) closeLightbox();
+    });
+
+    stage.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || lb.scale <= 1.01) return;
+      e.preventDefault();
+      lb.drag = true;
+      lb.moved = false;
+      lb.sx = e.clientX;
+      lb.sy = e.clientY;
+      lb.stx = lb.tx;
+      lb.sty = lb.ty;
+      renderLightboxTransform(false);
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!lb.drag) return;
+      const dx = e.clientX - lb.sx;
+      const dy = e.clientY - lb.sy;
+      if (Math.hypot(dx, dy) > 3) lb.moved = true;
+      lb.tx = lb.stx + dx;
+      lb.ty = lb.sty + dy;
+      renderLightboxTransform(false);
+    });
+    window.addEventListener("mouseup", () => {
+      if (!lb.drag) return;
+      lb.drag = false;
+      renderLightboxTransform(false);
+    });
+
+    const touchDist = (ts) => Math.hypot(ts[0].clientX - ts[1].clientX, ts[0].clientY - ts[1].clientY);
+    stage.addEventListener("touchstart", (e) => {
+      if (e.touches.length === 2) {
+        lb.drag = false;
+        lb.pinchDist = touchDist(e.touches);
+        lb.pinchScale = lb.scale;
+      } else if (e.touches.length === 1) {
+        const now = Date.now();
+        if (now - lb.lastTapTs < 280) {
+          lb.lastTapTs = 0;
+          const t = e.touches[0];
+          if (lb.scale > 1.1) setLightboxZoom(1);
+          else setLightboxZoom(2.8, t.clientX, t.clientY);
+          return;
+        }
+        lb.lastTapTs = now;
+        if (lb.scale > 1.01) {
+          lb.drag = true;
+          lb.moved = false;
+          lb.sx = e.touches[0].clientX;
+          lb.sy = e.touches[0].clientY;
+          lb.stx = lb.tx;
+          lb.sty = lb.ty;
+        }
+      }
+    }, { passive: true });
+    stage.addEventListener("touchmove", (e) => {
+      if (e.touches.length === 2 && lb.pinchDist > 0) {
+        e.preventDefault();
+        const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        setLightboxZoom(lb.pinchScale * (touchDist(e.touches) / lb.pinchDist), cx, cy, false);
+      } else if (e.touches.length === 1 && lb.drag && lb.scale > 1.01) {
+        e.preventDefault();
+        const dx = e.touches[0].clientX - lb.sx;
+        const dy = e.touches[0].clientY - lb.sy;
+        if (Math.hypot(dx, dy) > 4) lb.moved = true;
+        lb.tx = lb.stx + dx;
+        lb.ty = lb.sty + dy;
+        renderLightboxTransform(false);
+      }
+    }, { passive: false });
+    stage.addEventListener("touchend", () => { lb.drag = false; lb.pinchDist = 0; }, { passive: true });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !box.classList.contains("hidden")) closeLightbox();
+    });
+  })();
 
   // Navigation
   function stopPolling() {
