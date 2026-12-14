@@ -710,39 +710,33 @@ body.compact .card { padding: 10px 11px; margin: 6px 8px; }
 
 /* Lightbox */
 .lightbox {
-  position: fixed; inset: 0; z-index: 80; background: rgba(0,0,0,0.95);
+  position: fixed; inset: 0; z-index: 80; background: #000000;
   display: flex; flex-direction: column; overflow: hidden; user-select: none;
 }
 .lb-bar {
   position: relative; z-index: 3; display: flex; align-items: center; justify-content: space-between;
-  gap: 8px; padding: 10px 12px;
-  background: linear-gradient(180deg, rgba(0,0,0,0.78), rgba(0,0,0,0));
+  gap: 8px; padding: 8px 10px;
+  background: #0a0e14; border-bottom: 1px solid rgba(255,255,255,0.1);
 }
 .lb-zoom-grp, .lb-actions { display: flex; align-items: center; gap: 6px; }
 .lb-btn {
   min-width: 36px; height: 34px; padding: 0 11px; border-radius: 10px;
-  border: 1px solid rgba(255,255,255,0.22); background: rgba(24,32,44,0.88);
+  border: 1px solid rgba(255,255,255,0.22); background: #18202c;
   color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center;
-  backdrop-filter: blur(8px);
 }
 .lb-btn:active { transform: scale(0.95); }
-.lb-lvl { font-size: 13px; min-width: 56px; }
+.lb-lvl { font-size: 13px; min-width: 54px; }
 .lb-close { background: rgba(220,53,69,0.28); border-color: rgba(255,107,107,0.45); }
 .lb-stage {
   position: relative; flex: 1; display: flex; align-items: center; justify-content: center;
-  overflow: hidden; touch-action: none; cursor: zoom-in; padding: 6px;
+  overflow: hidden; touch-action: none; cursor: zoom-in; background: #000000;
 }
 .lb-stage.zoomed { cursor: grab; }
 .lb-stage.dragging { cursor: grabbing; }
 .lightbox img {
-  max-width: 100%; max-height: 100%; border-radius: 8px;
-  transform-origin: center center; will-change: transform;
-  box-shadow: 0 8px 32px rgba(0,0,0,0.6);
-}
-.lb-hint {
-  position: relative; z-index: 3; text-align: center; padding: 6px 12px 10px;
-  font-size: 11.5px; color: rgba(255,255,255,0.65); pointer-events: none;
+  flex-shrink: 0; border-radius: 4px;
+  transform-origin: center center;
 }
 
 /* Toast */

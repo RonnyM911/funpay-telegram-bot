@@ -465,6 +465,7 @@
 
   const lb = {
     scale: 1,
+    deg: 0,
     tx: 0,
     ty: 0,
     drag: false,
@@ -479,33 +480,60 @@
     src: "",
   };
 
+  function getLightboxFitSize() {
+    const img = $("lightbox-img");
+    const stage = $("lb-stage");
+    if (!img || !stage) return { w: 300, h: 200 };
+    const rect = stage.getBoundingClientRect();
+    const sw = Math.max(120, rect.width - 8);
+    const sh = Math.max(120, rect.height - 8);
+    const nw = img.naturalWidth || sw;
+    const nh = img.naturalHeight || sh;
+    const rotated = (lb.deg % 180) !== 0;
+    const k = rotated ? Math.min(sw / nh, sh / nw) : Math.min(sw / nw, sh / nh);
+    return {
+      w: Math.max(40, Math.round(nw * k)),
+      h: Math.max(40, Math.round(nh * k)),
+      sw,
+      sh,
+      rotated,
+    };
+  }
+
   function renderLightboxTransform(smooth = false) {
     const img = $("lightbox-img");
     const stage = $("lb-stage");
     const lbl = $("lb-reset");
     if (!img || !stage) return;
+    const fit = getLightboxFitSize();
+    const drawW = Math.round(fit.w * lb.scale);
+    const drawH = Math.round(fit.h * lb.scale);
+    img.style.width = `${drawW}px`;
+    img.style.height = `${drawH}px`;
+    img.style.maxWidth = "none";
+    img.style.maxHeight = "none";
+
+    const visW = fit.rotated ? drawH : drawW;
+    const visH = fit.rotated ? drawW : drawH;
     if (lb.scale <= 1.01) {
       lb.scale = 1;
       lb.tx = 0;
       lb.ty = 0;
     } else {
-      const rect = stage.getBoundingClientRect();
-      const baseW = img.offsetWidth || rect.width;
-      const baseH = img.offsetHeight || rect.height;
-      const maxX = Math.max(0, (baseW * lb.scale - rect.width * 0.65) / 2 + 40);
-      const maxY = Math.max(0, (baseH * lb.scale - rect.height * 0.65) / 2 + 40);
+      const maxX = Math.max(0, (visW - fit.sw * 0.55) / 2 + 40);
+      const maxY = Math.max(0, (visH - fit.sh * 0.55) / 2 + 40);
       lb.tx = Math.max(-maxX, Math.min(maxX, lb.tx));
       lb.ty = Math.max(-maxY, Math.min(maxY, lb.ty));
     }
-    img.style.transition = smooth ? "transform 160ms ease-out" : "none";
-    img.style.transform = `translate3d(${lb.tx}px, ${lb.ty}px, 0) scale(${lb.scale})`;
+    img.style.transition = smooth ? "width 140ms ease-out, height 140ms ease-out, transform 140ms ease-out" : "none";
+    img.style.transform = `translate3d(${Math.round(lb.tx)}px, ${Math.round(lb.ty)}px, 0) rotate(${lb.deg}deg)`;
     stage.classList.toggle("zoomed", lb.scale > 1.01);
     stage.classList.toggle("dragging", lb.drag && lb.scale > 1.01);
     if (lbl) lbl.textContent = `${Math.round(lb.scale * 100)}%`;
   }
 
   function setLightboxZoom(nextScale, focusClientX = null, focusClientY = null, smooth = true) {
-    const clamped = Math.max(1, Math.min(5, Number(nextScale) || 1));
+    const clamped = Math.max(1, Math.min(6, Number(nextScale) || 1));
     const stage = $("lb-stage");
     if (stage && focusClientX !== null && focusClientY !== null && clamped > 1.01 && lb.scale !== clamped) {
       const rect = stage.getBoundingClientRect();
@@ -522,6 +550,7 @@
   function closeLightbox() {
     $("lightbox").classList.add("hidden");
     lb.scale = 1;
+    lb.deg = 0;
     lb.tx = 0;
     lb.ty = 0;
     lb.drag = false;
@@ -530,9 +559,13 @@
   function openLightbox(src) {
     lb.src = String(src || "");
     lb.scale = 1;
+    lb.deg = 0;
     lb.tx = 0;
     lb.ty = 0;
     const img = $("lightbox-img");
+    img.onload = () => {
+      if (!$("lightbox").classList.contains("hidden")) renderLightboxTransform(false);
+    };
     img.src = lb.src;
     const openBtn = $("lb-open");
     if (openBtn) openBtn.classList.toggle("hidden", !/^https?:\/\//i.test(lb.src));
@@ -546,14 +579,23 @@
     const img = $("lightbox-img");
     if (!box || !stage || !img) return;
     $("lb-close").onclick = closeLightbox;
-    $("lb-in").onclick = () => setLightboxZoom(lb.scale >= 4 ? 5 : lb.scale + 0.75);
-    $("lb-out").onclick = () => setLightboxZoom(lb.scale <= 1.25 ? 1 : lb.scale - 0.75);
+    $("lb-in").onclick = () => setLightboxZoom(lb.scale >= 5 ? 6 : lb.scale + 0.85);
+    $("lb-out").onclick = () => setLightboxZoom(lb.scale <= 1.3 ? 1 : lb.scale - 0.85);
+    $("lb-rot").onclick = () => {
+      lb.deg = (lb.deg + 90) % 360;
+      lb.tx = 0;
+      lb.ty = 0;
+      renderLightboxTransform(true);
+    };
     $("lb-reset").onclick = () => {
       if (lb.scale > 1.05) setLightboxZoom(1);
       else setLightboxZoom(2.5);
     };
     $("lb-open").onclick = () => { if (lb.src) openExternalUrl(lb.src); };
     $("lb-bar").onclick = (e) => e.stopPropagation();
+    window.addEventListener("resize", () => {
+      if (!box.classList.contains("hidden")) renderLightboxTransform(false);
+    });
 
     stage.addEventListener("wheel", (e) => {
       e.preventDefault();
