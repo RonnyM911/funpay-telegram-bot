@@ -91,7 +91,7 @@
     lots: 15000,     // лоты
     tickets: 10000,  // список заявок
     ticket: 4000,    // переписка тикета
-    stats: 30000,    // профиль / финансы / отзывы (событийно обновляется через pulse)
+    stats: 10000,    // профиль / финансы / отзывы (событийно через pulse + быстрый 10с fallback из RAM)
     bot: 3000,       // статус и логи бота
     analysis: 15000, // анализ проблемных чатов
   };
@@ -516,13 +516,23 @@
     if (stillHere && !stillHere()) return;
     stopPolling();
     let running = false;
+    let queued = false;
     const run = async () => {
-      if (running || document.hidden) return;
+      if (document.hidden) return;
+      if (running) { queued = true; return; }
       if (stillHere && !stillHere()) return;
       if (guard && guard()) return;
       running = true;
       try { await fn(); } catch (_) { /* фоновый опрос молчит об ошибках */ }
-      finally { running = false; }
+      finally {
+        running = false;
+        if (queued && !document.hidden && (!stillHere || stillHere())) {
+          queued = false;
+          setTimeout(run, 120);
+        } else {
+          queued = false;
+        }
+      }
     };
     state.liveRun = run;
     state.pollTimer = setInterval(run, everyMs);
@@ -4020,7 +4030,7 @@
     return Boolean((q && String(q.value || "").trim()) || (out && String(out.textContent || "").trim()));
   }
 
-  function renderProfileBox(box, p) {
+  function renderProfileBox(box, p, syncing = false) {
     if (!box || !p) return;
     const st = p.stats || {};
     const hasStats = Object.keys(st).length > 0;
@@ -4033,6 +4043,7 @@
     const pendCnt = st.pending_total ?? st.unconfirmed ?? 0;
     const updTs = p.updated_at ? new Date(Number(p.updated_at) * 1000) : new Date();
     const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}:${String(updTs.getSeconds()).padStart(2, "0")}`;
+    const syncBadge = syncing ? " • обновляю…" : "";
     const balStale = p.balance && (p.balance.stale || p.balance.ok === false) ? ` <span class="small muted">(кэш)</span>` : "";
     const rubTotal = Number(p.balance?.rub || 0);
     const hasAvail = p.balance && p.balance.avail_rub != null && Number.isFinite(Number(p.balance.avail_rub));
@@ -4040,7 +4051,7 @@
     const rubHold = Math.max(0, rubTotal - rubAvail);
     const showSplit = hasAvail && Math.abs(rubTotal - rubAvail) >= 0.01;
     const moHint = st.early_stop ? ` (неполн.)` : "";
-    redrawStable(box, JSON.stringify(p), `
+    redrawStable(box, JSON.stringify({ p, syncing }), `
       <div class="card">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
           <div style="display:flex;align-items:center;gap:12px">
@@ -4050,7 +4061,7 @@
               <div class="small muted">⭐ ${esc(p.rating || "—")} • ${esc(p.reviews_count || "")}</div>
             </div>
           </div>
-          <span class="small muted" style="white-space:nowrap;display:inline-flex;align-items:center;gap:5px"><span class="live-dot"></span>${updStr}</span>
+          <span class="small muted" style="white-space:nowrap;display:inline-flex;align-items:center;gap:5px"><span class="live-dot"></span>${updStr}${syncBadge}</span>
         </div>
         <div class="cred-box" style="margin-top:10px">
           <div class="cred-line"><span>Баланс ₽${balStale}</span><b style="font-size:17px">${rubTotal.toFixed(2)} ₽</b></div>
@@ -4078,12 +4089,18 @@
   async function drawProfileOverview(force, silent = false) {
     const box = $("more-body");
     if (!box) return;
-    const cached = state.profile || getCached("profile");
+    let cached = state.profile || getCached("profile");
+    if (cached && state.bootstrap?.balance && Number(state.bootstrap.server_time || 0) >= Number(cached.updated_at || 0)) {
+      cached = { ...cached, balance: preserveBalance(state.bootstrap.balance, cached.balance) };
+    }
     const prevStatsOk = cached && cached.stats && Object.keys(cached.stats).length > 0;
+    const cacheAgeSec = cached?.updated_at ? (Date.now() / 1000 - Number(cached.updated_at)) : 1e9;
+    const showSyncHint = Boolean(cached && !silent && (force || cacheAgeSec > 60));
     if (cached && !silent) {
       state.profile = cached;
-      renderProfileBox(box, cached);
+      renderProfileBox(box, cached, showSyncHint);
     }
+    if (showSyncHint && $("m-ref")) $("m-ref").classList.add("spinning");
     try {
       const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 45000 });
       const newStatsOk = p && p.stats && Object.keys(p.stats).length > 0;
@@ -4093,14 +4110,23 @@
       }
       p.balance = preserveBalance(p.balance, cached?.balance);
       state.profile = p;
+      if (state.bootstrap && p.balance) {
+        state.bootstrap.balance = preserveBalance(p.balance, state.bootstrap.balance);
+        setCached("bootstrap", state.bootstrap);
+      }
       if (newStatsOk || !prevStatsOk) setCached("profile", p);
       if (state.tab === "more" && state.moreSub === "overview" && !state.subView) {
-        renderProfileBox($("more-body"), p);
+        renderProfileBox($("more-body"), p, false);
       }
       if (force) toast("✅ Профиль обновлён", 1500);
     } catch (e) {
+      if (cached && state.tab === "more" && state.moreSub === "overview" && !state.subView) {
+        renderProfileBox($("more-body"), cached, false);
+      }
       if (force) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached && $("more-body")) redrawStable($("more-body"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    } finally {
+      if (!force && $("m-ref")) $("m-ref").classList.remove("spinning");
     }
   }
 
@@ -4540,10 +4566,36 @@
     const cachedBlru = getCached("blru:state");
     if (cachedBlru) { state.blruState = cachedBlru; updateBlruBadge(cachedBlru); }
 
+    const applyFreshProfileSnap = (prof) => {
+      if (!prof || typeof prof !== "object") return;
+      const prevP = state.profile || getCached("profile");
+      prof.balance = preserveBalance(prof.balance, prevP?.balance);
+      if ((!prof.stats || !Object.keys(prof.stats).length) && prevP?.stats && Object.keys(prevP.stats).length) {
+        prof.stats = prevP.stats;
+      }
+      state.profile = prof;
+      if (prof.stats && Object.keys(prof.stats).length) setCached("profile", prof);
+      if (state.bootstrap && prof.balance) {
+        state.bootstrap.balance = preserveBalance(prof.balance, state.bootstrap.balance);
+        setCached("bootstrap", state.bootstrap);
+        if (state.tab === "chats" && !state.subView && topSub) {
+          topSub.textContent = `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽`;
+        }
+      }
+      if (state.tab === "more" && state.moreSub === "overview" && !state.subView && $("more-body")) {
+        renderProfileBox($("more-body"), prof, false);
+      }
+    };
+
     api("/api/bootstrap").then((b) => {
       if (b && typeof b === "object") b.balance = preserveBalance(b.balance, cachedBoot?.balance);
       state.bootstrap = b;
       setCached("bootstrap", b);
+      if (b && b.profile && typeof b.profile === "object") {
+        applyFreshProfileSnap(b.profile);
+      } else {
+        api("/api/profile", { timeout: 25000 }).then(applyFreshProfileSnap).catch(() => {});
+      }
       if (state.tab === "chats" && !state.subView && topSub) {
         topSub.textContent = `${b.username} • ${Math.round(b.balance?.rub || 0)} ₽`;
       } else if (state.tab === "more" && !state.subView && topSub) {
@@ -4615,17 +4667,8 @@
             updateBlruBadge(bs);
           }).catch(() => {});
         }
-        if (p.rev.profile !== prev.profile && state.tab === "chats" && !state.subView) {
-          api("/api/bootstrap", { timeout: 6000 }).then((b) => {
-            if (b && typeof b === "object") {
-              b.balance = preserveBalance(b.balance, state.bootstrap?.balance);
-              state.bootstrap = b;
-              setCached("bootstrap", b);
-              if (state.tab === "chats" && !state.subView && topSub) {
-                topSub.textContent = `${b.username} • ${Math.round(b.balance?.rub || 0)} ₽`;
-              }
-            }
-          }).catch(() => {});
+        if (p.rev.profile !== prev.profile && !(state.tab === "more" && state.moreSub === "overview" && !state.subView)) {
+          api("/api/profile", { timeout: 15000 }).then(applyFreshProfileSnap).catch(() => {});
         }
         const topics = activeLiveTopics();
         if (topics.some((t) => p.rev[t] !== prev[t]) && state.liveRun) {

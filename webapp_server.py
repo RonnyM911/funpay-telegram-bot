@@ -690,6 +690,31 @@ class MiniAppServer:
             if self._inflight.get(key) is fut:
                 self._inflight.pop(key, None)
 
+    _TOPIC_MAP = {
+        "chats_list": "chats",
+        "chats:": "chats",
+        "chats_analysis": "analysis",
+        "sells": "orders",
+        "purchases": "orders",
+        "orders": "orders",
+        "all_lots": "lots",
+        "tickets": "tickets",
+        "balance": "profile",
+        "profile": "profile",
+        "finance": "profile",
+        "blru": "blru",
+        "bot": "bot",
+    }
+
+    def _topics_for_prefixes(self, *prefixes: str) -> list[str]:
+        topics: list[str] = []
+        for p in prefixes:
+            pl = str(p or "").lower()
+            for pref, topic in self._TOPIC_MAP.items():
+                if pl.startswith(pref):
+                    topics.append(topic)
+        return list(set(topics))
+
     async def _cached_swr(self, key: str, ttl: float, stale_ttl: float, loader, force: bool = False):
         """Возвращает свежие данные, а если кэш слегка устарел (ttl <= age < stale_ttl) — отдаёт его мгновенно и обновляет в фоне."""
         now = time.time()
@@ -700,9 +725,27 @@ class MiniAppServer:
                 return val
             if age < stale_ttl:
                 if key not in self._inflight or self._inflight[key].done():
+                    prev_pair = self._cache.get(key)
                     async def _bg():
                         try:
-                            await self._cached(key, 0.0, loader, force=True)
+                            new_val = await self._cached(key, 0.0, loader, force=True)
+                            if key == "profile" and isinstance(new_val, dict) and (
+                                not (new_val.get("stats") or {}) or self._balance_unhealthy(new_val.get("balance"))
+                            ):
+                                if prev_pair is not None:
+                                    self._cache[key] = prev_pair
+                                else:
+                                    self._cache.pop(key, None)
+                                return
+                            if key == "finance" and isinstance(new_val, dict) and self._balance_unhealthy(new_val.get("balance")):
+                                if prev_pair is not None:
+                                    self._cache[key] = prev_pair
+                                else:
+                                    self._cache.pop(key, None)
+                                return
+                            tps = self._topics_for_prefixes(key)
+                            if tps:
+                                self._bump_live(*tps)
                         except Exception as e:
                             log.debug("MiniApp SWR refresh %s skipped: %s", key, e)
                     asyncio.create_task(_bg())
@@ -719,33 +762,72 @@ class MiniAppServer:
         if bumped or not topics:
             self._live_all += 1
 
+    async def refresh_profile_in_place(self, include_finance: bool = False) -> None:
+        """Обновляет баланс, профиль (и при необходимости финансы) в фоне БЕЗ удаления старого кэша из RAM,
+        чтобы вкладка «Профиль» всегда открывалась мгновенно за ~0 мс и пушила готовые данные через pulse."""
+        try:
+            acc = self._acc()
+            if not acc:
+                return
+            await self._load_balance_cached(10.0, 300.0, force=True)
+            new_prof = await self._build_profile_payload(force=False)
+            if isinstance(new_prof, dict) and (new_prof.get("stats") or {}) and not self._balance_unhealthy(new_prof.get("balance")):
+                self._cache["profile"] = (time.time(), new_prof)
+            if include_finance:
+                new_fin = await self._build_finance_payload(force=False)
+                if isinstance(new_fin, dict) and not self._balance_unhealthy(new_fin.get("balance")):
+                    self._cache["finance"] = (time.time(), new_fin)
+            self._bump_live("profile")
+        except Exception as e:
+            log.debug("MiniApp refresh_profile_in_place skipped: %s", e)
+
+    def schedule_profile_refresh(self, include_finance: bool = False, delay: float = 0.2) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        cur = getattr(self, "_profile_bg_task", None)
+        if cur is not None and not cur.done():
+            if include_finance:
+                self._profile_bg_want_fin = True
+            return
+        self._profile_bg_want_fin = bool(include_finance)
+
+        async def _runner():
+            if delay > 0:
+                await asyncio.sleep(delay)
+            want_fin = bool(getattr(self, "_profile_bg_want_fin", False))
+            self._profile_bg_want_fin = False
+            await self.refresh_profile_in_place(include_finance=want_fin)
+
+        self._profile_bg_task = loop.create_task(_runner())
+
     def _invalidate(self, *prefixes: str):
+        swr_keep_keys = ("profile", "finance", "balance")
+        need_prof_bg = False
+        need_fin_bg = False
+        now_inv = time.time()
         for k in list(self._cache):
             if any(k.startswith(p) for p in prefixes):
-                self._cache.pop(k, None)
-        topic_map = {
-            "chats_list": "chats",
-            "chats:": "chats",
-            "chats_analysis": "analysis",
-            "sells": "orders",
-            "purchases": "orders",
-            "orders": "orders",
-            "all_lots": "lots",
-            "tickets": "tickets",
-            "balance": "profile",
-            "profile": "profile",
-            "finance": "profile",
-            "blru": "blru",
-            "bot": "bot",
-        }
-        topics = []
-        for p in prefixes:
-            pl = str(p or "").lower()
-            for pref, topic in topic_map.items():
-                if pl.startswith(pref):
-                    topics.append(topic)
+                if k in swr_keep_keys:
+                    # Не удаляем тяжёлый снимок из RAM (иначе следующий клик ждёт 5+ с) —
+                    # помечаем его слегка устаревшим для SWR и сразу обновляем в фоне!
+                    _, old_val = self._cache[k]
+                    self._cache[k] = (now_inv - 120.0, old_val)
+                    need_prof_bg = True
+                    if k == "finance":
+                        need_fin_bg = True
+                else:
+                    self._cache.pop(k, None)
+        if any(str(p).startswith(("profile", "balance", "finance")) for p in prefixes):
+            need_prof_bg = True
+            if any(str(p).startswith("finance") for p in prefixes):
+                need_fin_bg = True
+        topics = self._topics_for_prefixes(*prefixes)
         if topics:
-            self._bump_live(*set(topics))
+            self._bump_live(*topics)
+        if need_prof_bg:
+            self.schedule_profile_refresh(include_finance=need_fin_bg, delay=0.2)
 
     # ---- HTTP protocol handler ----
 
@@ -828,6 +910,9 @@ class MiniAppServer:
     async def stop(self):
         if self._prewarm_task is not None and not self._prewarm_task.done():
             self._prewarm_task.cancel()
+        prof_task = getattr(self, "_profile_bg_task", None)
+        if prof_task is not None and not prof_task.done():
+            prof_task.cancel()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -1193,10 +1278,18 @@ class MiniAppServer:
 
     async def _api_bootstrap(self, force: bool = False) -> dict:
         acc = self._acc()
-        bal = await self._load_balance_cached(5.0, 90.0, force=force)
+        bal = await self._load_balance_cached(8.0, 300.0, force=force)
         get_llm = self.ctx.get("get_llm_enabled", lambda: False)
         presets = list(self.ctx.get("PRESETS", []))
-        return {
+        prof_snap = None
+        p_entry = self._cache.get("profile")
+        if p_entry and isinstance(p_entry[1], dict) and (p_entry[1].get("stats") or {}):
+            prof_snap = dict(p_entry[1])
+            if isinstance(bal, dict) and (self._bal_has_value(bal) or bal.get("confirmed_zero")) and not bal.get("stale"):
+                prof_snap["balance"] = bal
+        else:
+            self.schedule_profile_refresh(include_finance=False, delay=0.05)
+        out = {
             "username": getattr(acc, "username", "") if acc else "",
             "user_id": getattr(acc, "id", 0) if acc else 0,
             "balance": bal,
@@ -1204,6 +1297,9 @@ class MiniAppServer:
             "presets": presets,
             "server_time": int(time.time()),
         }
+        if prof_snap is not None:
+            out["profile"] = prof_snap
+        return out
 
     @staticmethod
     def _bal_has_value(bal: dict[str, Any] | None) -> bool:
@@ -3236,6 +3332,61 @@ class MiniAppServer:
                     self._cache["balance"] = (time.time(), bal)
         return bal if isinstance(bal, dict) else {"rub": 0.0, "usd": 0.0, "eur": 0.0, "ok": False, "stale": True}
 
+    async def _build_profile_payload(self, force: bool) -> dict:
+        acc = self._acc()
+        st_fn = self.ctx.get("collect_stats")
+        top_fn = self.ctx.get("collect_top")
+        # Статистика и топ серверов шарят _raw_sells_cache: даём реальный бюджет,
+        # чтобы холодный старт не кэшировал нули при таймауте
+        stats_budget = 26.0 if force else 20.0
+
+        async def _safe_stats():
+            try:
+                if not callable(st_fn):
+                    return {}
+                return await asyncio.wait_for(asyncio.to_thread(st_fn), timeout=stats_budget)
+            except asyncio.TimeoutError:
+                log.debug("profile collect_stats deferred (budget %.1fs)", stats_budget)
+                return {}
+            except Exception as e:
+                log.debug("profile collect_stats failed: %s", e)
+                return {}
+
+        async def _safe_top():
+            try:
+                if not callable(top_fn):
+                    return []
+                return await asyncio.wait_for(asyncio.to_thread(top_fn, 30), timeout=12.0)
+            except asyncio.TimeoutError:
+                log.debug("profile collect_top deferred")
+                return []
+            except Exception as e:
+                log.debug("profile collect_top failed: %s", e)
+                return []
+
+        bal, stats, r_prof = await asyncio.gather(
+            self._load_balance_cached(10.0, 300.0, force=force),
+            _safe_stats(),
+            asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
+        )
+        # Топ серверов сразу берёт свежий _raw_sells_cache за 0.001 с, только если _safe_stats не упал по таймауту
+        top = await _safe_top() if stats else []
+        prof_html = r_prof.content.decode("utf-8", "replace")
+        bal = self._resolve_html_balance_fallback(bal, prof_html)
+        rev_info = parse_profile_reviews_html(prof_html)
+        return {
+            "username": getattr(acc, "username", ""),
+            "user_id": getattr(acc, "id", 0),
+            "avatar": self._extract_avatar_url(prof_html),
+            "balance": bal,
+            "rating": rev_info["rating"],
+            "reviews_count": rev_info["reviews_count"],
+            "reviews": rev_info["reviews"],
+            "stats": stats,
+            "top_servers": (top or [])[:15],
+            "updated_at": int(time.time()),
+        }
+
     async def _api_profile(self, force: bool) -> dict:
         if not force and "profile" in self._cache:
             c_val = self._cache["profile"][1]
@@ -3246,83 +3397,40 @@ class MiniAppServer:
             if callable(inv_stats):
                 inv_stats(keep_raw=True)
 
-        async def _load():
-            acc = self._acc()
-            st_fn = self.ctx.get("collect_stats")
-            top_fn = self.ctx.get("collect_top")
-            # Статистика и топ серверов шарят _raw_sells_cache: даём реальный бюджет,
-            # чтобы холодный старт не кэшировал нули при таймауте
-            stats_budget = 26.0 if force else 20.0
-
-            async def _safe_stats():
-                try:
-                    if not callable(st_fn):
-                        return {}
-                    return await asyncio.wait_for(asyncio.to_thread(st_fn), timeout=stats_budget)
-                except asyncio.TimeoutError:
-                    log.debug("profile collect_stats deferred (budget %.1fs)", stats_budget)
-                    return {}
-                except Exception as e:
-                    log.debug("profile collect_stats failed: %s", e)
-                    return {}
-
-            async def _safe_top():
-                try:
-                    if not callable(top_fn):
-                        return []
-                    return await asyncio.wait_for(asyncio.to_thread(top_fn, 30), timeout=12.0)
-                except asyncio.TimeoutError:
-                    log.debug("profile collect_top deferred")
-                    return []
-                except Exception as e:
-                    log.debug("profile collect_top failed: %s", e)
-                    return []
-
-            bal, stats, r_prof = await asyncio.gather(
-                self._load_balance_cached(10.0, 90.0, force=force),
-                _safe_stats(),
-                asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
-            )
-            # Топ серверов сразу берёт свежий _raw_sells_cache за 0.001 с, только если _safe_stats не упал по таймауту
-            top = await _safe_top() if stats else []
-            prof_html = r_prof.content.decode("utf-8", "replace")
-            bal = self._resolve_html_balance_fallback(bal, prof_html)
-            rev_info = parse_profile_reviews_html(prof_html)
-            out = {
-                "username": getattr(acc, "username", ""),
-                "user_id": getattr(acc, "id", 0),
-                "avatar": self._extract_avatar_url(prof_html),
-                "balance": bal,
-                "rating": rev_info["rating"],
-                "reviews_count": rev_info["reviews_count"],
-                "reviews": rev_info["reviews"],
-                "stats": stats,
-                "top_servers": (top or [])[:15],
-                "updated_at": int(time.time()),
-            }
-            return out
-
-        res = await self._cached_swr("profile", 30.0, 180.0, _load, force=force)
+        res = await self._cached_swr(
+            "profile",
+            55.0,
+            900.0,
+            lambda: self._build_profile_payload(force=force),
+            force=force,
+        )
         # Никогда не держим в кэше профиль с пустой статистикой или временным/нулевым сбойным балансом
         if isinstance(res, dict) and (not (res.get("stats") or {}) or self._balance_unhealthy(res.get("balance"))):
             self._cache.pop("profile", None)
         return res
 
+    async def _build_finance_payload(self, force: bool) -> dict:
+        acc = self._acc()
+        r, bal = await asyncio.gather(
+            asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True),
+            self._load_balance_cached(10.0, 300.0, force=force),
+        )
+        fin_html = r.content.decode("utf-8", "replace")
+        bal = self._resolve_html_balance_fallback(bal, fin_html)
+        return {
+            "balance": bal,
+            "transactions": parse_finance_html(fin_html),
+            "updated_at": int(time.time()),
+        }
+
     async def _api_finance(self, force: bool) -> dict:
-        async def _load():
-            acc = self._acc()
-            r, bal = await asyncio.gather(
-                asyncio.to_thread(acc.method, "get", "account/balance", {}, {}, False, True),
-                self._load_balance_cached(10.0, 90.0, force=force),
-            )
-            fin_html = r.content.decode("utf-8", "replace")
-            bal = self._resolve_html_balance_fallback(bal, fin_html)
-            return {
-                "balance": bal,
-                "transactions": parse_finance_html(fin_html),
-                "updated_at": int(time.time()),
-            }
-        res = await self._cached_swr("finance", 20.0, 150.0, _load, force=force)
+        res = await self._cached_swr(
+            "finance",
+            45.0,
+            900.0,
+            lambda: self._build_finance_payload(force=force),
+            force=force,
+        )
         if isinstance(res, dict) and self._balance_unhealthy(res.get("balance")):
             self._cache.pop("finance", None)
         return res

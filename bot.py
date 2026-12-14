@@ -3396,7 +3396,7 @@ def _get_balance_safe():
     return _last_good_balance
 
 
-STATS_CACHE_TTL = 45.0
+STATS_CACHE_TTL = 180.0
 _stats_cache: tuple[float, dict] | None = None
 _top_cache: tuple[float, int, list[dict]] | None = None
 # Общий сырой кэш страниц acc.get_sells(): (fetched_at, covered_since_ts, early_stop, orders)
@@ -3436,11 +3436,11 @@ def _get_sells_since(since_ts: float, max_pages: int = 15, time_budget: float = 
             ]
             return orders, cached[2]
 
-        # Инкрементальный режим: база за период уже скачана (до 30 мин назад),
+        # Инкрементальный режим: база за период уже скачана (до 2 часов назад),
         # догружаем только 1-2 свежие страницы (пока не встретим знакомые старые заказы)
         if (
             cached is not None
-            and (now_s - cached[0] < 1800.0)
+            and (now_s - cached[0] < 7200.0)
             and cached[1] <= since_ts + 60.0
             and len(cached[3]) >= 10
         ):
@@ -3555,7 +3555,7 @@ def collect_stats(progress=None) -> dict:
         # Запускаем баланс, историю продаж и неподтверждённые заказы (до 2 параллельно, чтобы не рвало TLS)
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_bal = pool.submit(_get_balance_safe)
-            f_sells = pool.submit(_get_sells_since, fetch_since, 25, 20.0, progress)
+            f_sells = pool.submit(_get_sells_since, fetch_since, 30, 45.0, progress)
             f_paid = pool.submit(_fetch_paid)
             balance = f_bal.result()
             raw_orders, early_stop = f_sells.result()
@@ -7380,6 +7380,7 @@ async def on_refund_button(event):
             orders_acc_cache[oid]["status_name"] = "REFUNDED"
     _invalidate_stats_cache(keep_raw=True)
     _invalidate_find_cache(lots=False, sells=True)
+    _schedule_stats_refresh(0.8)
     if _webapp_server is not None:
         _webapp_server._invalidate("profile", "finance", "balance", "orders")
     await _blru_record_order_sync(oid)
@@ -10772,7 +10773,7 @@ async def handle_event(event):
         _schedule_blru_reconcile(delay_sec=9.0)
         _lots_cache_ts = 0.0
         _invalidate_stats_cache(keep_raw=True)
-        _schedule_stats_refresh(2.5)
+        _schedule_stats_refresh(1.0)
         _invalidate_find_cache(lots=True, sells=True)
         if _webapp_server is not None:
             _webapp_server._invalidate("chats_list", "chats_analysis", "balance", "orders", "profile", "finance")
@@ -10796,7 +10797,7 @@ async def handle_event(event):
         sub_id = getattr(getattr(o, "subcategory", None), "id", None)
         _schedule_purge([int(sub_id), 1442] if sub_id else [1442])
         _invalidate_stats_cache(keep_raw=True)
-        _schedule_stats_refresh(2.5)
+        _schedule_stats_refresh(1.0)
         if _webapp_server is not None:
             _webapp_server._invalidate("balance", "orders", "profile", "finance")
         if oid_s:
@@ -10932,8 +10933,8 @@ def release_lock():
 _stats_bg_task: asyncio.Task | None = None
 
 
-def _schedule_stats_refresh(delay: float = 4.0):
-    """Тихо обновляет /stats и /top в фоне после нового заказа/смены статуса."""
+def _schedule_stats_refresh(delay: float = 1.2):
+    """Тихо обновляет /stats, /top и RAM-снимок вкладки «Профиль» в фоне после нового заказа/смены статуса."""
     global _stats_bg_task
     if _stats_bg_task is not None and not _stats_bg_task.done():
         return
@@ -10941,9 +10942,12 @@ def _schedule_stats_refresh(delay: float = 4.0):
     async def _run():
         try:
             await asyncio.sleep(delay)
+            _invalidate_stats_cache(keep_raw=True)
             await asyncio.to_thread(collect_stats)
             await asyncio.to_thread(collect_top, 30)
-            if _webapp_server is not None:
+            if _webapp_server is not None and hasattr(_webapp_server, "refresh_profile_in_place"):
+                await _webapp_server.refresh_profile_in_place(include_finance=True)
+            elif _webapp_server is not None:
                 _webapp_server._invalidate("profile", "finance", "balance")
         except Exception as e:
             log.debug("Фоновое обновление /stats не удалось: %s", e)
@@ -10955,19 +10959,21 @@ def _schedule_stats_refresh(delay: float = 4.0):
 
 
 async def stats_refresh_loop():
-    """Каждые 90 секунд держит кэш /stats и /top свежим инкрементально (за 1 страницу в фоне),
-    чтобы /stats, /top и вкладка «Профиль» в Mini App открывались мгновенно и без устаревших цифр."""
-    await asyncio.sleep(20.0)
+    """Каждые 45 секунд держит кэш /stats, /top и RAM-профиль Mini App горячим (инкрементально за 1 страницу),
+    чтобы вкладка «Профиль» открывалась за ~0 мс и пушила свежие цифры в реальном времени без ручного клика."""
+    await asyncio.sleep(3.5)
     while True:
         try:
-            if _stats_cache is None or _raw_sells_stale or (time.time() - _stats_cache[0] >= 40.0):
-                await asyncio.to_thread(collect_stats)
-                await asyncio.to_thread(collect_top, 30)
-                if _webapp_server is not None:
-                    _webapp_server._invalidate("profile", "balance")
+            _invalidate_stats_cache(keep_raw=True)
+            await asyncio.to_thread(collect_stats)
+            await asyncio.to_thread(collect_top, 30)
+            if _webapp_server is not None and hasattr(_webapp_server, "refresh_profile_in_place"):
+                await _webapp_server.refresh_profile_in_place(include_finance=False)
+            elif _webapp_server is not None:
+                _webapp_server._invalidate("profile", "balance")
         except Exception as e:
             log.debug("Фоновый цикл /stats: %s", e)
-        await asyncio.sleep(90.0)
+        await asyncio.sleep(45.0)
 
 
 def _collect_missed_paid_orders_sync(max_age_sec: float = 1200.0) -> list:

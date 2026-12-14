@@ -2259,6 +2259,129 @@ class TestMiniAppFixes(unittest.TestCase):
             if os.path.exists(tf.name):
                 os.remove(tf.name)
 
+    def test_profile_instant_swr_in_place_refresh_and_bootstrap(self):
+        import asyncio
+        import time as _time
+
+        state = {
+            "rub": 438.51,
+            "avail": 170.51,
+            "sold_today": 1,
+            "rev_today": 32,
+            "fail_stats": False,
+        }
+
+        def _fake_method(verb, ep, *a, **kw):
+            if "account/balance" in ep:
+                html = (
+                    f'<div class="balances-value">{state["rub"]:.2f} ₽</div>'
+                    f'<div class="tc-item"><div class="tc-date-time">сегодня</div>'
+                    f'<div class="tc-desc">Заказ #TEST123</div>'
+                    f'<div class="tc-status">Завершён</div>'
+                    f'<div class="tc-price">{state["rev_today"]} ₽</div></div>'
+                )
+                return SimpleNamespace(status_code=200, content=html.encode("utf-8"))
+            html = (
+                '<div class="big">4.9</div>'
+                '<div class="rating-full-count">Всего 80 отзывов</div>'
+                f'<div class="balances-value">{state["rub"]:.2f} ₽</div>'
+            )
+            return SimpleNamespace(status_code=200, content=html.encode("utf-8"))
+
+        fake_acc = SimpleNamespace(
+            id=777,
+            username="Salomen3000",
+            method=_fake_method,
+            get_balance=lambda *a, **kw: SimpleNamespace(
+                total_rub=state["rub"],
+                available_rub=state["avail"],
+                total_usd=0.0,
+                total_eur=0.0,
+            ),
+        )
+
+        def _fake_collect_stats():
+            if state["fail_stats"]:
+                return {}
+            return {
+                "today": {"sold": state["sold_today"], "revenue": state["rev_today"]},
+                "cal_week": {"sold": 65, "revenue": 1450},
+                "month": {"sold": 100, "revenue": 2200},
+                "pending_total": 2,
+                "early_stop": False,
+            }
+
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: fake_acc,
+            "collect_stats": _fake_collect_stats,
+            "collect_top": lambda days=30: [{"server": "SOCHI", "count": 5, "revenue": 110}],
+            "get_llm_enabled": lambda: True,
+            "PRESETS": [],
+        })
+
+        async def _scenario():
+            # 1. Холодный прогрев профиля кладёт снимок в RAM
+            p1 = await srv._api_profile(False)
+            self.assertEqual(p1["stats"]["today"]["sold"], 1)
+            self.assertAlmostEqual(p1["balance"]["rub"], 438.51)
+            self.assertIn("profile", srv._cache)
+
+            # 2. _api_bootstrap отдаёт готовый profile прямо при старте Mini App + накладывает свежий баланс
+            state["rub"] = 460.51
+            state["avail"] = 192.51
+            srv._cache["balance"] = (_time.time(), {"rub": 460.51, "avail_rub": 192.51, "usd": 0.0, "eur": 0.0, "ok": True, "stale": False})
+            boot = await srv._api_bootstrap(False)
+            self.assertIn("profile", boot)
+            self.assertAlmostEqual(boot["profile"]["balance"]["rub"], 460.51)
+            self.assertEqual(boot["profile"]["stats"]["today"]["sold"], 1)
+
+            # 3. _invalidate("profile", "balance") НЕ удаляет снимок из RAM (0 мс ответ SWR),
+            #    но планирует фоновое обновление и после него бампает _live_rev["profile"]
+            state["sold_today"] = 3
+            state["rev_today"] = 96
+            srv._invalidate("profile", "balance")
+            self.assertIn("profile", srv._cache)
+            rev_after_inv = srv._live_rev["profile"]
+
+            # Немедленный запрос возвращает мгновенный SWR-снимок без ожидания 5 с
+            t0 = _time.perf_counter()
+            p_swr = await srv._api_profile(False)
+            dt_ms = (_time.perf_counter() - t0) * 1000.0
+            self.assertLess(dt_ms, 80.0)
+            self.assertEqual(p_swr["stats"]["today"]["sold"], 1)
+
+            # Ждём завершения фонового refresh_profile_in_place / SWR _bg
+            await asyncio.sleep(0.35)
+            self.assertGreater(srv._live_rev["profile"], rev_after_inv)
+            p_fresh = await srv._api_profile(False)
+            self.assertEqual(p_fresh["stats"]["today"]["sold"], 3)
+            self.assertEqual(p_fresh["stats"]["today"]["revenue"], 96)
+            self.assertAlmostEqual(p_fresh["balance"]["rub"], 460.51)
+
+            # 4. Временный сбой collect_stats ({}) во время SWR _bg НЕ затирает хороший снимок в RAM
+            state["fail_stats"] = True
+            ts_prev, val_prev = srv._cache["profile"]
+            srv._cache["profile"] = (_time.time() - 120.0, val_prev)
+            p_keep = await srv._api_profile(False)
+            self.assertEqual(p_keep["stats"]["today"]["sold"], 3)
+            await asyncio.sleep(0.15)
+            self.assertIn("profile", srv._cache)
+            self.assertEqual(srv._cache["profile"][1]["stats"]["today"]["sold"], 3)
+
+            # 5. Прямой refresh_profile_in_place(include_finance=True) атомарно обновляет и profile, и finance
+            state["fail_stats"] = False
+            state["sold_today"] = 4
+            state["rev_today"] = 128
+            state["rub"] = 492.51
+            rev_before_inp = srv._live_rev["profile"]
+            await srv.refresh_profile_in_place(include_finance=True)
+            self.assertGreater(srv._live_rev["profile"], rev_before_inp)
+            self.assertEqual(srv._cache["profile"][1]["stats"]["today"]["sold"], 4)
+            self.assertAlmostEqual(srv._cache["finance"][1]["balance"]["rub"], 492.51)
+            await srv.stop()
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
