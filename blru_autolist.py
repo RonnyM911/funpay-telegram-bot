@@ -827,6 +827,7 @@ class BlruAutoListManager:
             "funpay_active_lots": None,
             "last_autolist_status": "",
             "last_autolist_error": "",
+            "pending_price_sync": False,
         }
 
     def _load_locked(self) -> dict[str, Any]:
@@ -884,6 +885,7 @@ class BlruAutoListManager:
             "funpay_active_lots": raw.get("funpay_active_lots"),
             "last_autolist_status": str(raw.get("last_autolist_status") or ""),
             "last_autolist_error": str(raw.get("last_autolist_error") or ""),
+            "pending_price_sync": bool(raw.get("pending_price_sync", False)),
         }
         if recovered_zero_err or (not raw.get("sync_token") and not self._env_sync_token):
             self._save_locked(merged)
@@ -1215,7 +1217,39 @@ class BlruAutoListManager:
                 return False
         return True
 
-    def _eligible_ready_accounts_locked(self) -> list[dict[str, Any]]:
+    def _active_server_counts_locked(self, live_rows: Optional[list[dict[str, Any]]] = None) -> dict[str, int]:
+        """Считает число уже активных лотов по каждому нормализованному серверу."""
+        counts: dict[str, int] = {}
+        seen_oids: set[int] = set()
+        if isinstance(live_rows, list):
+            for row in live_rows:
+                if not row.get("active") or row.get("is_empty"):
+                    continue
+                oid_s = str(row.get("id") or "").strip()
+                if oid_s.isdigit():
+                    oid_i = int(oid_s)
+                    if oid_i in seen_oids:
+                        continue
+                    seen_oids.add(oid_i)
+                srv_k = normalize_server_name(row.get("server") or "")
+                if srv_k:
+                    counts[srv_k] = counts.get(srv_k, 0) + 1
+        for rec in self._data["accounts"].values():
+            if rec.get("status") != "on_sale":
+                continue
+            oid_s = str(rec.get("offer_id") or "").strip()
+            if oid_s.isdigit() and int(oid_s) in seen_oids:
+                continue
+            srv_k = normalize_server_name(rec.get("server") or "")
+            if srv_k:
+                counts[srv_k] = counts.get(srv_k, 0) + 1
+        return counts
+
+    def _eligible_ready_accounts_locked(
+        self,
+        prefer_unique_servers: bool = False,
+        live_rows: Optional[list[dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
         cands = [r for r in self._data["accounts"].values() if self._is_eligible_for_autolist_locked(r)]
         order = str(self._data["settings"].get("queue_order") or "fifo").lower()
         if order == "newest":
@@ -1228,6 +1262,13 @@ class BlruAutoListManager:
             cands.sort(key=lambda r: (-int(r.get("balance") or 0), -int(r.get("level") or 0), str(r.get("created_at") or ""), r["fp_key"]))
         else:
             cands.sort(key=lambda r: (str(r.get("created_at") or ""), r["fp_key"]))
+        if prefer_unique_servers and len(cands) > 1:
+            srv_counts = self._active_server_counts_locked(live_rows=live_rows)
+            ranked = sorted(
+                enumerate(cands),
+                key=lambda pair: (srv_counts.get(normalize_server_name(pair[1].get("server") or ""), 0), pair[0]),
+            )
+            cands = [pair[1] for pair in ranked]
         return cands
 
     def _counts_locked(self) -> dict[str, Any]:
@@ -1804,7 +1845,14 @@ class BlruAutoListManager:
     def _fetch_trade_rows(acc, acc_method_retry: Optional[Callable] = None) -> list[dict[str, Any]]:
         fn = acc_method_retry or (lambda m, ep, h, p: acc.method(m, ep, h, p, False, True))
         r = fn("get", f"lots/{BLACK_RUSSIA_NODE_ID}/trade", {"accept": "text/html"}, {})
-        return parse_trade_node_rows(r.content.decode("utf-8", "replace"))
+        st = int(getattr(r, "status_code", 200) or 200)
+        if st >= 400:
+            raise RuntimeError(f"FunPay /lots/{BLACK_RUSSIA_NODE_ID}/trade HTTP {st}")
+        html = r.content.decode("utf-8", "replace")
+        low = html.lower()
+        if "funpay.com/account/login" in low or ('name="login"' in low and "tc-item" not in low):
+            raise RuntimeError("FunPay вернул страницу входа вместо списка лотов")
+        return parse_trade_node_rows(html)
 
     @staticmethod
     def _delete_offer_via_form(acc, offer_id: int, acc_method_retry: Optional[Callable] = None) -> bool:
@@ -1943,6 +1991,7 @@ class BlruAutoListManager:
         custom_price: Optional[int] = None,
         acc_method_retry: Optional[Callable] = None,
         exclude: Optional[set] = None,
+        live_rows: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         """Публикует конкретный (или следующий ready) аккаунт на FunPay.
 
@@ -1956,8 +2005,11 @@ class BlruAutoListManager:
                     if not rec:
                         return {"ok": False, "code": "not_found", "message": f"Аккаунт {fp_key} не найден"}
                 else:
-                    # Выбираем следующий готовый аккаунт с учётом фильтра уровней, мин. баланса и сортировки
-                    cands = self._eligible_ready_accounts_locked()
+                    # Выбираем следующий готовый аккаунт с приоритетом серверов без активных лотов на витрине
+                    cands = self._eligible_ready_accounts_locked(
+                        prefer_unique_servers=True,
+                        live_rows=live_rows,
+                    )
                     if exclude:
                         cands = [r for r in cands if r.get("fp_key") not in exclude]
                     if not cands:
@@ -2164,6 +2216,7 @@ class BlruAutoListManager:
 
             live_ids = {int(r["id"]) for r in rows}
             active_rows = [r for r in rows if r.get("active") and not r.get("is_empty")]
+            active_live_ids = {int(r["id"]) for r in active_rows}
 
             # Сверяем order cache: вдруг продажа пришла пока бот перезагружался
             oc_nicks: dict[str, tuple[str, dict]] = {}
@@ -2177,6 +2230,11 @@ class BlruAutoListManager:
                             oc_nicks[n] = (str(oid), rec)
 
             with self._lock:
+                pending_ids = {
+                    int(p.get("offer_id") or 0)
+                    for p in self._data.get("pending_deletions", [])
+                    if not p.get("confirmed_gone") and int(p.get("offer_id") or 0) > 0
+                }
                 for key, db_rec in self._data["accounts"].items():
                     st = db_rec.get("status")
                     if st == "on_sale" and not str(db_rec.get("offer_id") or "").isdigit():
@@ -2206,6 +2264,16 @@ class BlruAutoListManager:
                                 self._push_event_locked(
                                     f"Сверка: лот #{oid_num} ({db_rec['nickname']}) отсутствует на FunPay -> помечен sold"
                                 )
+                    elif st == "sold" and not str(db_rec.get("order_id") or "").strip() and str(db_rec.get("offer_id") or "").isdigit():
+                        oid_num = int(db_rec["offer_id"])
+                        nn = normalize_nick(db_rec.get("nickname") or "")
+                        if oid_num in active_live_ids and oid_num not in pending_ids and nn not in oc_nicks:
+                            db_rec["status"] = "on_sale"
+                            db_rec["sold_at"] = ""
+                            db_rec["updated_at"] = _now_str()
+                            self._push_event_locked(
+                                f"Сверка: лот #{oid_num} ({db_rec['nickname']}) активен на FunPay без заказа -> восстановлен в on_sale"
+                            )
                     # Не допускаем дубля, если ready аккаунт уже найден в закрытом/оплаченном заказе или уже выставлен на FunPay
                     elif st == "ready":
                         nn = normalize_nick(db_rec.get("nickname") or "")
@@ -2259,6 +2327,7 @@ class BlruAutoListManager:
                     self._funpay_error_strikes.pop(suspect.get("fp_key"), None)
                     self._mark_account_error(str(suspect.get("fp_key")), str(suspect.get("message") or ""))
 
+                cur_rows = list(rows)
                 while len(published) < to_pub and attempts < max_attempts:
                     attempts += 1
                     wait = min_iv - (time.time() - self._last_publish_ts)
@@ -2272,9 +2341,17 @@ class BlruAutoListManager:
                         acc,
                         acc_method_retry=acc_method_retry,
                         exclude={str(r.get("fp_key")) for r in deferred},
+                        live_rows=cur_rows,
                     )
                     if res.get("ok"):
                         published.append(res)
+                        oid_s = str(res.get("offer_id") or "").strip()
+                        cur_rows.append({
+                            "id": int(oid_s) if oid_s.isdigit() else 0,
+                            "server": res.get("server") or "",
+                            "active": True,
+                            "is_empty": False,
+                        })
                         if deferred and int(deferred[0].get("strikes") or 0) >= 2:
                             # Другой аккаунт выставился, а этот падает уже не первый раз — убираем его из очереди
                             _drop_suspect(deferred.pop(0))
@@ -2359,3 +2436,15 @@ class BlruAutoListManager:
                 eff = self._effective_price_locked(rec)
                 groups.setdefault(eff, []).append(int(oid_s))
         return groups
+
+    def has_pending_price_sync(self) -> bool:
+        with self._lock:
+            return bool(self._data.get("pending_price_sync", False))
+
+    def clear_pending_price_sync(self, synced_count: int = 0) -> None:
+        with self._lock:
+            if self._data.get("pending_price_sync"):
+                self._data["pending_price_sync"] = False
+                if synced_count > 0:
+                    self._push_event_locked(f"Цены {synced_count} активных лотов на FunPay обновлены по новым тирам")
+                self._save_locked()

@@ -754,6 +754,65 @@ class BlruAutoListTests(unittest.TestCase):
         # 5 LVL не включён в levels -> использует level_prices["5"] = 60
         self.assertEqual((by_n["L5_Base"]["effective_price"], by_n["L5_Base"]["price_source"]), (60, "level"))
 
+    def test_unique_server_priority_and_false_sold_recovery(self):
+        # Два аккаунта на PLATINUM (новее!) и один на YELLOW (старше).
+        # При этом на витрине уже висит активный лот №17 Platinum — бот обязан предпочесть YELLOW!
+        self.mgr.update_settings({
+            "enabled": True,
+            "target_active_slots": 4,
+            "queue_order": "newest",
+            "min_interval_sec": 2.0,
+        })
+        self.mgr.upsert_accounts_from_pc([
+            {"nickname": "Yellow_Older", "password": "P1", "server": "YELLOW", "level": 3, "balance": 55000, "property": "150000", "loot": "x2", "created_at": "2026-12-01 10:00:00"},
+            {"nickname": "Plat_Existing", "password": "P2", "server": "PLATINUM", "level": 3, "balance": 55000, "property": "150000", "loot": "x2", "created_at": "2026-12-01 11:00:00"},
+            {"nickname": "Plat_Newer", "password": "P3", "server": "PLATINUM", "level": 3, "balance": 55000, "property": "150000", "loot": "x2", "created_at": "2026-12-01 12:00:00"},
+        ])
+        # Имитируем ложно-помеченный sold без order_id (#9100), который реально активен на FunPay
+        k_exist = ba.make_account_fp_key("Plat_Existing", "PLATINUM")
+        with self.mgr._lock:
+            self.mgr._data["accounts"][k_exist]["status"] = "sold"
+            self.mgr._data["accounts"][k_exist]["offer_id"] = "9100"
+            self.mgr._data["accounts"][k_exist]["order_id"] = ""
+            self.mgr._data["pending_price_sync"] = True
+            self.mgr._save_locked()
+
+        self.assertTrue(self.mgr.has_pending_price_sync())
+        mgr_reloaded = ba.BlruAutoListManager(self.db_path, env_sync_token="sync-secret-123")
+        self.assertTrue(mgr_reloaded.has_pending_price_sync())
+
+        saved_payloads = []
+        acc = MagicMock()
+
+        def _fake_method(verb, ep, hdrs, data, *a, **kw):
+            if "trade" in ep:
+                return _make_resp(_trade_html([(9100, True, 1, "Plat Existing active")]))
+            if "offerEdit" in ep:
+                return _make_resp(SAMPLE_FORM_HTML)
+            if "offerSave" in ep:
+                saved_payloads.append(dict(data))
+                return _make_resp(json_data={"done": True, "offer_id": 9200 + len(saved_payloads)})
+            return _make_resp("ok")
+
+        acc.method.side_effect = _fake_method
+        res = mgr_reloaded.reconcile_and_fill(acc, force_fill=True, max_publish=2)
+        pub_servers = [p["server"] for p in res["published"]]
+        # Первым публикуется YELLOW (0 лотов на сервере), хотя Plat_Newer новее, и только вторым PLATINUM!
+        self.assertEqual(pub_servers, ["YELLOW", "PLATINUM"])
+
+        st = mgr_reloaded.get_state_for_miniapp()
+        by_k = {a["fp_key"]: a for a in st["accounts"]}
+        self.assertEqual(by_k[k_exist]["status"], "on_sale")
+
+        mgr_reloaded.clear_pending_price_sync(synced_count=2)
+        self.assertFalse(mgr_reloaded.has_pending_price_sync())
+
+        # Страница логина вместо /trade вызывает ошибку, а не массовый sold
+        acc_login = MagicMock()
+        acc_login.method.return_value = _make_resp('<form><input name="login"></form>')
+        with self.assertRaises(RuntimeError):
+            ba.BlruAutoListManager._fetch_trade_rows(acc_login)
+
 
 if __name__ == "__main__":
     unittest.main()

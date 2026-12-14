@@ -2534,6 +2534,32 @@ def _blru_reconcile_now(force_fill: bool = False, max_publish: int = 1) -> dict:
     return res
 
 
+def _blru_sync_live_prices_if_needed() -> int:
+    if blru_manager is None or not blru_manager.has_pending_price_sync():
+        return 0
+    groups = blru_manager.get_on_sale_price_groups()
+    ok_total = 0
+    for price_val, offer_ids in groups.items():
+        if not offer_ids:
+            continue
+        try:
+            ok_ids, errs, mis = apply_prices(offer_ids, float(price_val))
+            ok_total += len(ok_ids or [])
+            if errs or mis:
+                log.warning("BlRu автосинк цен (%s ₽): ok=%d err=%s mis=%s", price_val, len(ok_ids or []), errs, mis)
+        except Exception as e:
+            log.warning("BlRu автосинк цен (%s ₽) ошибка: %s", price_val, e)
+    blru_manager.clear_pending_price_sync(ok_total)
+    if ok_total > 0:
+        global _lots_cache_ts
+        _lots_cache_ts = 0.0
+        _invalidate_find_cache(lots=True, sells=False)
+        if _webapp_server is not None:
+            _webapp_server._invalidate("all_lots_br")
+            _webapp_server._invalidate("all_lots_full")
+    return ok_total
+
+
 def _blru_publish_now(fp_key: str | None = None, custom_price: int | None = None, count: int = 1, progress=None) -> list[dict]:
     if blru_manager is None:
         return []
@@ -2678,6 +2704,8 @@ async def blru_autolist_loop():
                 await asyncio.sleep(min(wait_sec, 15.0))
             if blru_manager.is_enabled() or blru_manager.has_blocking_pending_deletions():
                 res = await asyncio.to_thread(_blru_reconcile_now, False, 1)
+                if blru_manager.has_pending_price_sync():
+                    await asyncio.to_thread(_blru_sync_live_prices_if_needed)
                 pub = res.get("published") or []
                 for item in pub:
                     log.info(
