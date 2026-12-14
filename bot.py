@@ -2503,6 +2503,10 @@ def _blru_record_order_sync(oid: str, parsed_order: dict | None = None, order_ob
         is_black_russia=is_br,
     )
     if res.get("matched_key") or res.get("queued_deletion"):
+        global _lots_cache_ts, _ai_lots_snapshot_ts
+        _lots_cache_ts = 0.0
+        _ai_lots_snapshot_ts = 0.0
+        _invalidate_find_cache(lots=True, sells=False)
         log.info(
             "BlRu заказ #%s зафиксирован (key=%s, offer_id=%s, del_queue=%s)",
             oid, res.get("matched_key"), res.get("offer_id"), res.get("queued_deletion"),
@@ -5658,11 +5662,12 @@ _find_sells_full_done: bool = False
 
 
 def _invalidate_find_cache(lots: bool = True, sells: bool = True):
-    global _find_on_sale_ts, _find_sold_ts, _find_dirty_lots, _find_dirty_sells
+    global _find_on_sale_ts, _find_sold_ts, _find_dirty_lots, _find_dirty_sells, _ai_lots_snapshot_ts
     with _find_state_lock:
         if lots:
             _find_dirty_lots = True
             _find_on_sale_ts = 0.0
+            _ai_lots_snapshot_ts = 0.0
         if sells:
             _find_dirty_sells = True
             _find_sold_ts = 0.0
@@ -8445,7 +8450,7 @@ def _is_funpay_moderation_or_arb(msg_text: str = "", author: str = "", raw_html:
 
 _ai_lots_snapshot: list[dict] = []
 _ai_lots_snapshot_ts: float = 0.0
-_AI_LOTS_SNAPSHOT_TTL = 300.0
+_AI_LOTS_SNAPSHOT_TTL = 45.0
 
 _RE_EN_CONV_WORDS = re.compile(
     r"\b(?:hi|hello|hey|please|thanks|thank\s+you|how|much|price|cost|buy|purchase|account|"
@@ -8626,11 +8631,11 @@ def _is_guide_lot_title(title: str) -> bool:
     return "гайд и настройки" in low or ("гайд" in low and "black russia" not in low)
 
 
-def _refresh_ai_lots_snapshot_sync() -> list[dict]:
-    """Одноразово (с TTL 5 мин) подгружает список лотов профиля для AI-помощника при пустом lots_cache."""
+def _refresh_ai_lots_snapshot_sync(force: bool = False) -> list[dict]:
+    """Подгружает актуальный список всех лотов профиля (без лимита 30) для AI-помощника."""
     global _ai_lots_snapshot, _ai_lots_snapshot_ts
     now = time.time()
-    if _ai_lots_snapshot and (now - _ai_lots_snapshot_ts < _AI_LOTS_SNAPSHOT_TTL):
+    if not force and _ai_lots_snapshot_ts > 0.0 and (now - _ai_lots_snapshot_ts < _AI_LOTS_SNAPSHOT_TTL):
         return [dict(x) for x in _ai_lots_snapshot]
     acc_obj = globals().get("acc")
     uid = getattr(acc_obj, "id", None) if acc_obj is not None else None
@@ -8642,7 +8647,7 @@ def _refresh_ai_lots_snapshot_sync() -> list[dict]:
         picked = []
         for lot in raw_lots:
             try:
-                if _lot_matches_filter(lot):
+                if _is_black_russia_account_lot(lot) or _lot_matches_filter(lot):
                     picked.append({
                         "id": int(lot.id),
                         "title": getattr(lot, "description", None) or getattr(lot, "title", "") or "",
@@ -8655,16 +8660,15 @@ def _refresh_ai_lots_snapshot_sync() -> list[dict]:
                 ttl = getattr(lot, "description", None) or getattr(lot, "title", "") or ""
                 if not _is_guide_lot_title(ttl):
                     picked.append({"id": int(lot.id), "title": ttl, "price": getattr(lot, "price", None)})
-        if picked:
-            _ai_lots_snapshot = picked
-            _ai_lots_snapshot_ts = now
+        _ai_lots_snapshot = picked
+        _ai_lots_snapshot_ts = now
     except Exception as e:
         log.debug("AI: не удалось обновить снимок лотов: %s", e)
     return [dict(x) for x in _ai_lots_snapshot]
 
 
 def _get_shop_live_lots() -> list[dict]:
-    """Возвращает актуальные лоты магазина (lots_cache / снимок профиля / blru_manager), игровые лоты всегда первыми."""
+    """Возвращает самые свежие активные лоты магазина (с приоритетом актуального снимка витрины), игровые лоты всегда первыми."""
     seen_ids: set[int] = set()
     game_items: list[dict] = []
     guide_items: list[dict] = []
@@ -8687,15 +8691,9 @@ def _get_shop_live_lots() -> list[dict]:
         else:
             game_items.append(rec)
 
-    for it in (lots_cache or []):
-        _push(it.get("id"), it.get("title"), it.get("price"))
-    if not game_items:
-        for it in (_ai_lots_snapshot or []):
-            _push(it.get("id"), it.get("title"), it.get("price"))
-    if not game_items:
-        for lid, v in (_find_on_sale_by_lot or {}).items():
-            _push(v.get("id") or lid, v.get("title"), v.get("price"))
-    if not game_items and blru_manager is not None:
+    def _push_blru_on_sale():
+        if blru_manager is None:
+            return
         try:
             for rec in (blru_manager.list_accounts() if hasattr(blru_manager, "list_accounts") else []):
                 if str(rec.get("status") or "").lower() == "on_sale":
@@ -8703,10 +8701,49 @@ def _get_shop_live_lots() -> list[dict]:
                     lvl = rec.get("level")
                     bal = rec.get("balance_k")
                     prop = rec.get("property_k")
-                    ttl = f"🔥 {srv} | {lvl} УРОВЕНЬ | БАЛАНС {bal}К | ИМУЩКА {prop}К 🔥"
-                    _push(rec.get("funpay_lot_id") or 0, ttl, rec.get("price_rub"))
+                    ttl = str(rec.get("lot_summary") or "").strip() or f"🔥 {srv} | {lvl} УРОВЕНЬ | БАЛАНС {bal}К | ИМУЩКА {prop}К 🔥"
+                    pr = rec.get("price_rub")
+                    if pr is None and hasattr(blru_manager, "calc_account_price"):
+                        try:
+                            pr = blru_manager.calc_account_price(rec)
+                        except Exception:
+                            pr = None
+                    _push(rec.get("funpay_lot_id") or rec.get("offer_id") or 0, ttl, pr)
         except Exception:
             pass
+
+    now_g = time.time()
+    snap_fresh = _ai_lots_snapshot_ts > 0.0 and (now_g - _ai_lots_snapshot_ts < _AI_LOTS_SNAPSHOT_TTL)
+    lots_fresh = bool(lots_cache) and (_lots_cache_ts > 0.0) and (now_g - _lots_cache_ts < LOTS_CACHE_TTL)
+    find_fresh = bool(_find_on_sale_by_lot) and (not _find_dirty_lots) and (_find_on_sale_ts > 0.0) and (now_g - _find_on_sale_ts < FIND_LOTS_CACHE_TTL)
+
+    if snap_fresh:
+        for it in (_ai_lots_snapshot or []):
+            _push(it.get("id"), it.get("title"), it.get("price"))
+        return [*game_items, *guide_items]
+
+    if find_fresh and (_find_on_sale_ts >= _lots_cache_ts):
+        for lid, v in (_find_on_sale_by_lot or {}).items():
+            _push(v.get("id") or lid, v.get("title"), v.get("price"))
+    elif lots_fresh:
+        for it in (lots_cache or []):
+            _push(it.get("id"), it.get("title"), it.get("price"))
+    else:
+        # Если кэши устарели/инвалидированы — сперва подмешиваем живую БД BlRu (на случай только что выставленных лотов), затем остатки кэшей
+        _push_blru_on_sale()
+        for it in (_ai_lots_snapshot or []):
+            _push(it.get("id"), it.get("title"), it.get("price"))
+        for it in (lots_cache or []):
+            _push(it.get("id"), it.get("title"), it.get("price"))
+
+    if not game_items:
+        for it in (_ai_lots_snapshot or []):
+            _push(it.get("id"), it.get("title"), it.get("price"))
+    if not game_items:
+        for lid, v in (_find_on_sale_by_lot or {}).items():
+            _push(v.get("id") or lid, v.get("title"), v.get("price"))
+    if not game_items:
+        _push_blru_on_sale()
     return [*game_items, *guide_items]
 
 
@@ -10141,9 +10178,32 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
             if silent_why and not only_image and not buyer_has_image:
                 log.info("AI: чат %s пропущен — %s", chat_id, silent_why)
                 return
-            if not _get_shop_live_lots():
+            asked_srv = _extract_br_server(buyer_last)
+            cur_live = _get_shop_live_lots()
+            snap_age = (time.time() - _ai_lots_snapshot_ts) if _ai_lots_snapshot_ts > 0.0 else 1e9
+            looks_like_lot_q = bool(
+                asked_srv
+                or _is_pasted_lot_card(buyer_last)
+                or re.search(r"(?:скольк|поч[её]м|цен|есть\s+ли|в\s+наличи|что\s+есть|какие\s+(?:акк|лот|сервер)|прода[её]|актуальн)", buyer_last, re.I)
+            )
+            srv_missing_in_cache = bool(
+                asked_srv and not any(
+                    _extract_br_server(x.get("title", "")) == asked_srv
+                    for x in cur_live if not _is_guide_lot_title(x.get("title", ""))
+                )
+            )
+            need_snap_refresh = (
+                not cur_live
+                or (looks_like_lot_q and snap_age >= _AI_LOTS_SNAPSHOT_TTL)
+                or (_lots_cache_ts <= 0.0 and snap_age >= 15.0)
+                or (srv_missing_in_cache and snap_age >= 8.0)
+            )
+            if need_snap_refresh:
                 try:
-                    await asyncio.wait_for(asyncio.to_thread(_refresh_ai_lots_snapshot_sync), timeout=6.0)
+                    await asyncio.wait_for(
+                        asyncio.to_thread(_refresh_ai_lots_snapshot_sync, srv_missing_in_cache or _lots_cache_ts <= 0.0),
+                        timeout=6.0,
+                    )
                 except asyncio.TimeoutError:
                     log.debug("AI: таймаут фонового снимка лотов (6 с) — продолжаю без ожидания")
             routed = _ai_route_by_rules(

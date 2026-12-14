@@ -2124,6 +2124,58 @@ class TestMiniAppFixes(unittest.TestCase):
             has_order=True,
         ))
 
+        # 6) Кейс Fixifih («Сочи»): устаревший lots_cache не должен прятать живые лоты BlRu и свежий _ai_lots_snapshot
+        orig_lc = list(bot.lots_cache)
+        orig_lc_ts = bot._lots_cache_ts
+        orig_snap_list = list(bot._ai_lots_snapshot)
+        orig_snap_ts = bot._ai_lots_snapshot_ts
+        orig_blru = bot.blru_manager
+        orig_acc = bot.acc
+        try:
+            bot.lots_cache[:] = [{"id": 85104129, "title": "🔥 SARATOV | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК 🔥", "price": 19.0}]
+            bot._lots_cache_ts = 0.0
+            bot._ai_lots_snapshot[:] = []
+            bot._ai_lots_snapshot_ts = 0.0
+            bot.blru_manager = SimpleNamespace(
+                list_accounts=lambda: [
+                    {"status": "on_sale", "server": "SOCHI", "level": 3, "balance_k": 335, "property_k": 175,
+                     "funpay_lot_id": 85118729, "price_rub": 22.0,
+                     "lot_summary": "🔥 SOCHI | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК | БАЛАНС 335К 🔥"}
+                ]
+            )
+            r_sochi_blru = bot._ai_route_by_rules("Сочи", has_order=False)
+            self.assertIsNotNone(r_sochi_blru)
+            self.assertIn("SOCHI", r_sochi_blru[0])
+            self.assertIn("в наличии", r_sochi_blru[0].lower())
+            self.assertNotIn("нет активного лота", r_sochi_blru[0].lower())
+
+            # И после _refresh_ai_lots_snapshot_sync(force=True) снимок приоритетнее устаревшего lots_cache
+            bot.blru_manager = None
+            sochi_sub = SimpleNamespace(name="Аккаунты", fullname="Аккаунты Black Russia", category=SimpleNamespace(name="Black Russia"))
+            bot.acc = SimpleNamespace(
+                id=11552367,
+                get_user=lambda uid: SimpleNamespace(
+                    get_lots=lambda: [
+                        SimpleNamespace(id=85118729, description="🔥 SOCHI | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК | БАЛАНС 335К 🔥", price=22.0, subcategory=sochi_sub)
+                    ]
+                ),
+            )
+            refreshed = bot._refresh_ai_lots_snapshot_sync(force=True)
+            self.assertEqual(len(refreshed), 1)
+            r_sochi_snap = bot._ai_route_by_rules("Сочи", has_order=False)
+            self.assertIsNotNone(r_sochi_snap)
+            self.assertIn("SOCHI", r_sochi_snap[0])
+            self.assertIn("22", r_sochi_snap[0])
+            bot._invalidate_find_cache(lots=True, sells=False)
+            self.assertEqual(bot._ai_lots_snapshot_ts, 0.0)
+        finally:
+            bot.lots_cache[:] = orig_lc
+            bot._lots_cache_ts = orig_lc_ts
+            bot._ai_lots_snapshot[:] = orig_snap_list
+            bot._ai_lots_snapshot_ts = orig_snap_ts
+            bot.blru_manager = orig_blru
+            bot.acc = orig_acc
+
     def test_balance_staleness_and_sells_since_out_of_order(self):
         import asyncio
         # 1) _parse_balance_from_html извлекает ₽, $ и € одновременно
