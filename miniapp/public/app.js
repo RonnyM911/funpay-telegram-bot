@@ -144,19 +144,30 @@
     showAvatars: true,
   };
   const THEME_PRESETS = [
-    { id: "midnight", name: "Контрастная", bg2: "#080d14", bg: "#151f2e", dot: "#3b82f6", bar: "#0f1722" },
-    { id: "amoled", name: "AMOLED Чёрная", bg2: "#000000", bg: "#12161f", dot: "#3b82f6", bar: "#090c12" },
-    { id: "tgdark", name: "Синий Telegram", bg2: "#0e1621", bg: "#17212b", dot: "#60a5fa", bar: "#17212b" },
-    { id: "light", name: "Светлая", bg2: "#e7edf5", bg: "#ffffff", dot: "#2563eb", bar: "#ffffff" },
-    { id: "telegram", name: "Авто (Telegram)", bg2: "#17212b", bg: "#22303f", dot: "#60a5fa", bar: "#17212b" },
+    { id: "midnight", name: "Полуночный", tag: "Тёмная • синий", bg2: "#080d14", bg: "#151f2e", inBg: "#1c293c", dot: "#3b82f6", bar: "#0f1722", light: false },
+    { id: "amoled", name: "AMOLED Чёрная", tag: "OLED • неон", bg2: "#000000", bg: "#0e1117", inBg: "#141a24", dot: "#38bdf8", bar: "#07090e", light: false },
+    { id: "graphite", name: "Тёплый графит", tag: "Тёмная • янтарь", bg2: "#11100f", bg: "#1c1a17", inBg: "#26231e", dot: "#f59e0b", bar: "#181613", light: false },
+    { id: "emerald", name: "Изумрудный лес", tag: "Тёмная • мята", bg2: "#06100c", bg: "#0d1f19", inBg: "#122921", dot: "#10b981", bar: "#091813", light: false },
+    { id: "amethyst", name: "Аметист", tag: "Тёмная • неон", bg2: "#0c0716", bg: "#171029", inBg: "#21173b", dot: "#a855f7", bar: "#120c21", light: false },
+    { id: "crimson", name: "Рубин", tag: "Тёмная • кармин", bg2: "#11070b", bg: "#1f0f15", inBg: "#2a141c", dot: "#f43f5e", bar: "#1a0c11", light: false },
+    { id: "cyber", name: "Ночной Токио", tag: "Кибер • бирюза", bg2: "#060918", bg: "#0e1530", inBg: "#152047", dot: "#06b6d4", bar: "#0b1127", light: false },
+    { id: "tgdark", name: "Синий Telegram", tag: "Классика TG", bg2: "#0e1621", bg: "#17212b", inBg: "#1f2d3d", dot: "#52a3f5", bar: "#17212b", light: false },
+    { id: "light", name: "Кристальная", tag: "Светлая • чёткая", bg2: "#e7edf5", bg: "#ffffff", inBg: "#ffffff", dot: "#2563eb", bar: "#ffffff", light: true },
+    { id: "warm", name: "Тёплая бумага", tag: "Сепия • мягкая", bg2: "#efe6d8", bg: "#fcf8f1", inBg: "#fffcf7", dot: "#d97706", bar: "#fcf8f1", light: true },
+    { id: "lavender", name: "Лаванда", tag: "Светлая • нежная", bg2: "#ebe7f8", bg: "#ffffff", inBg: "#ffffff", dot: "#7c3aed", bar: "#ffffff", light: true },
+    { id: "telegram", name: "Авто (Telegram)", tag: "Как в клиенте", bg2: "#17212b", bg: "#22303f", inBg: "#28384a", dot: "#60a5fa", bar: "#17212b", light: false },
   ];
   const ACCENT_PRESETS = [
     { id: "#3b82f6", name: "Синий" },
+    { id: "#0ea5e9", name: "Голубой" },
     { id: "#8b5cf6", name: "Фиолетовый" },
-    { id: "#10b981", name: "Изумруд" },
-    { id: "#06b6d4", name: "Бирюза" },
+    { id: "#d946ef", name: "Маджента" },
     { id: "#f43f5e", name: "Малина" },
+    { id: "#f97316", name: "Оранжевый" },
     { id: "#f59e0b", name: "Янтарь" },
+    { id: "#10b981", name: "Изумруд" },
+    { id: "#14b8a6", name: "Бирюза" },
+    { id: "#64748b", name: "Графит" },
   ];
 
   function loadUiPrefs() {
@@ -186,15 +197,32 @@
     const b = clamp((n & 255) + delta);
     return "#" + [r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("");
   }
+  function contrastForHex(hex) {
+    const m = String(hex || "").replace("#", "").match(/^([0-9a-f]{6})$/i);
+    if (!m) return { text: "#ffffff", meta: "rgba(255, 255, 255, 0.78)" };
+    const n = parseInt(m[1], 16);
+    const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    const yiq = (r * 299 + g * 587 + b * 114) / 1000;
+    return yiq >= 166
+      ? { text: "#0f172a", meta: "rgba(15, 23, 42, 0.68)" }
+      : { text: "#ffffff", meta: "rgba(255, 255, 255, 0.78)" };
+  }
   function applyUiPrefs(prefs = loadUiPrefs()) {
     const root = document.documentElement;
     const body = document.body;
     root.dataset.theme = prefs.theme || "midnight";
     root.dataset.hc = prefs.highContrast ? "1" : "0";
+    const preset = THEME_PRESETS.find((t) => t.id === root.dataset.theme);
+    const isTgLight = root.dataset.theme === "telegram" && tg && tg.colorScheme === "light";
+    root.dataset.light = (preset?.light || isTgLight) ? "1" : "0";
     const accent = /^#[0-9a-f]{6}$/i.test(prefs.accent || "") ? prefs.accent : "#3b82f6";
+    const cInfo = contrastForHex(accent);
     root.style.setProperty("--accent", accent);
-    root.style.setProperty("--accent-2", shadeHex(accent, -26));
+    root.style.setProperty("--accent-2", shadeHex(accent, -28));
     root.style.setProperty("--accent-soft", hexToRgba(accent, 0.18));
+    root.style.setProperty("--accent-text", cInfo.text);
+    root.style.setProperty("--bubble-out-text", cInfo.text);
+    root.style.setProperty("--bubble-meta-out", cInfo.meta);
     root.style.setProperty("--bubble-radius", `${Number(prefs.radius) || 16}px`);
     root.style.setProperty("--card-radius", `${Math.min(18, Math.max(10, (Number(prefs.radius) || 16) - 1))}px`);
     root.style.setProperty("--msg-font-size", `${Number(prefs.fontSize) || 14.5}px`);
@@ -202,7 +230,6 @@
     body.classList.toggle("compact", Boolean(prefs.compact));
     body.classList.toggle("no-avatars", prefs.showAvatars === false);
 
-    const preset = THEME_PRESETS.find((t) => t.id === root.dataset.theme);
     try {
       if (tg && preset && root.dataset.theme !== "telegram") {
         if (typeof tg.setHeaderColor === "function") tg.setHeaderColor(preset.bar);
@@ -4605,8 +4632,10 @@
 
     const wallpapers = [
       { id: "glow", label: "Свечение" },
+      { id: "aurora", label: "Аврора" },
       { id: "dots", label: "Точки" },
       { id: "grid", label: "Сетка" },
+      { id: "diag", label: "Штрихи" },
       { id: "none", label: "Чистый" },
     ];
     const radii = [
@@ -4638,13 +4667,21 @@
 
       <div class="card">
         <div class="card-title">🎨 Тема интерфейса</div>
+        <div class="small muted" style="margin-top:2px">Подбирает палитру интерфейса и фирменный цвет чата</div>
         <div class="theme-grid">
           ${THEME_PRESETS.map((t) => `
             <button class="theme-card ${prefs.theme === t.id ? "active" : ""}" data-set-theme="${t.id}">
-              <span class="theme-swatch" style="background:${t.bg2}">
-                <span class="theme-swatch-dot" style="background:${t.bg}"></span>
+              <span class="theme-mini" style="background:${t.bg2};--t-dot:${t.dot}">
+                <span class="theme-mini-top" style="background:${t.bar}"></span>
+                <span class="theme-mini-body">
+                  <span class="theme-mini-in" style="background:${t.inBg || t.bg}"></span>
+                  <span class="theme-mini-out" style="background:${t.dot}"></span>
+                </span>
               </span>
-              <span>${esc(t.name)}</span>
+              <span class="theme-card-info">
+                <span class="theme-card-name">${esc(t.name)}</span>
+                <span class="theme-card-tag">${esc(t.tag || "")}</span>
+              </span>
             </button>
           `).join("")}
         </div>
@@ -4662,7 +4699,7 @@
         </div>
 
         <div class="card-title" style="margin-top:14px">🖼 Фон чата</div>
-        <div class="seg-group cols-4">
+        <div class="seg-group cols-3">
           ${wallpapers.map((w) => `
             <button class="seg-btn ${prefs.wallpaper === w.id ? "active" : ""}" data-set-wp="${w.id}">${esc(w.label)}</button>
           `).join("")}
@@ -4721,7 +4758,12 @@
     };
 
     box.querySelectorAll("[data-set-theme]").forEach((b) => {
-      b.onclick = () => updatePrefs({ theme: b.dataset.setTheme });
+      b.onclick = () => {
+        const t = THEME_PRESETS.find((x) => x.id === b.dataset.setTheme);
+        const patch = { theme: b.dataset.setTheme };
+        if (t && t.dot) patch.accent = t.dot;
+        updatePrefs(patch);
+      };
     });
     box.querySelectorAll("[data-set-accent]").forEach((b) => {
       b.onclick = () => updatePrefs({ accent: b.dataset.setAccent });

@@ -13,6 +13,9 @@
   --accent: #3b82f6;
   --accent-2: #2563eb;
   --accent-soft: rgba(59, 130, 246, 0.18);
+  --aura-2: rgba(139, 92, 246, 0.11);
+  --wp-ink: rgba(160, 190, 224, 0.12);
+  --wp-grid: rgba(160, 190, 224, 0.055);
   --accent-text: #ffffff;
   --danger: #f05a5a;
   --success: #3fb975;
@@ -36,16 +39,131 @@
 
 :root[data-theme="amoled"] {
   --bg2: #000000;
-  --bg: #12161f;
-  --section: #1a2130;
-  --bg-inset: #080b10;
-  --bar-bg: rgba(9, 12, 18, 0.95);
-  --sticky-bg: rgba(0, 0, 0, 0.92);
-  --chat-bg: #020305;
-  --border: rgba(180, 204, 235, 0.15);
+  --bg: #0e1117;
+  --section: #171d27;
+  --bg-inset: #06080c;
+  --bar-bg: rgba(7, 9, 14, 0.96);
+  --sticky-bg: rgba(0, 0, 0, 0.94);
+  --chat-bg: #000000;
+  --border: rgba(180, 204, 235, 0.14);
   --border-strong: rgba(180, 204, 235, 0.26);
-  --bubble-in: #18202e;
+  --bubble-in: #141a24;
   --bubble-in-border: rgba(180, 204, 235, 0.22);
+}
+
+:root[data-theme="graphite"] {
+  --bg2: #11100f;
+  --bg: #1c1a17;
+  --section: #28241f;
+  --bg-inset: #151311;
+  --bar-bg: rgba(24, 22, 19, 0.95);
+  --sticky-bg: rgba(17, 16, 15, 0.93);
+  --chat-bg: #12110f;
+  --text: #f5f2eb;
+  --hint: #a69c8e;
+  --link: #fbbf24;
+  --aura-2: rgba(245, 158, 11, 0.11);
+  --wp-ink: rgba(235, 218, 192, 0.11);
+  --wp-grid: rgba(235, 218, 192, 0.05);
+  --border: rgba(235, 215, 185, 0.12);
+  --border-strong: rgba(235, 215, 185, 0.22);
+  --bubble-in: #26231e;
+  --bubble-in-text: #f5f2eb;
+  --bubble-in-border: rgba(235, 215, 185, 0.18);
+  --pill-sys-bg: rgba(42, 37, 31, 0.88);
+  --pill-sys-text: #cbbda9;
+}
+
+:root[data-theme="emerald"] {
+  --bg2: #06100c;
+  --bg: #0d1f19;
+  --section: #152e25;
+  --bg-inset: #081510;
+  --bar-bg: rgba(9, 24, 19, 0.95);
+  --sticky-bg: rgba(6, 16, 12, 0.93);
+  --chat-bg: #07130e;
+  --text: #ecfdf5;
+  --hint: #7db59f;
+  --link: #34d399;
+  --aura-2: rgba(20, 184, 166, 0.13);
+  --wp-ink: rgba(110, 231, 183, 0.12);
+  --wp-grid: rgba(110, 231, 183, 0.05);
+  --border: rgba(110, 231, 183, 0.13);
+  --border-strong: rgba(110, 231, 183, 0.24);
+  --bubble-in: #122921;
+  --bubble-in-text: #ecfdf5;
+  --bubble-in-border: rgba(110, 231, 183, 0.20);
+  --pill-sys-bg: rgba(18, 44, 35, 0.88);
+  --pill-sys-text: #99d8bf;
+}
+
+:root[data-theme="amethyst"] {
+  --bg2: #0c0716;
+  --bg: #171029;
+  --section: #23193c;
+  --bg-inset: #100a1e;
+  --bar-bg: rgba(18, 12, 33, 0.95);
+  --sticky-bg: rgba(12, 7, 22, 0.93);
+  --chat-bg: #0e091a;
+  --text: #f5f0ff;
+  --hint: #a796ce;
+  --link: #c084fc;
+  --aura-2: rgba(236, 72, 153, 0.13);
+  --wp-ink: rgba(196, 165, 255, 0.12);
+  --wp-grid: rgba(196, 165, 255, 0.05);
+  --border: rgba(192, 132, 252, 0.14);
+  --border-strong: rgba(192, 132, 252, 0.25);
+  --bubble-in: #21173b;
+  --bubble-in-text: #f5f0ff;
+  --bubble-in-border: rgba(192, 132, 252, 0.22);
+  --pill-sys-bg: rgba(38, 25, 64, 0.88);
+  --pill-sys-text: #cbb8f2;
+}
+
+:root[data-theme="crimson"] {
+  --bg2: #11070b;
+  --bg: #1f0f15;
+  --section: #2d161f;
+  --bg-inset: #160a0e;
+  --bar-bg: rgba(26, 12, 17, 0.95);
+  --sticky-bg: rgba(17, 7, 11, 0.93);
+  --chat-bg: #13080d;
+  --text: #fff1f2;
+  --hint: #c4929f;
+  --link: #fb7185;
+  --aura-2: rgba(249, 115, 22, 0.12);
+  --wp-ink: rgba(251, 113, 133, 0.12);
+  --wp-grid: rgba(251, 113, 133, 0.05);
+  --border: rgba(251, 113, 133, 0.14);
+  --border-strong: rgba(251, 113, 133, 0.25);
+  --bubble-in: #2a141c;
+  --bubble-in-text: #fff1f2;
+  --bubble-in-border: rgba(251, 113, 133, 0.22);
+  --pill-sys-bg: rgba(48, 21, 31, 0.88);
+  --pill-sys-text: #e2b4bf;
+}
+
+:root[data-theme="cyber"] {
+  --bg2: #060918;
+  --bg: #0e1530;
+  --section: #17224a;
+  --bg-inset: #090e22;
+  --bar-bg: rgba(11, 17, 39, 0.95);
+  --sticky-bg: rgba(6, 9, 24, 0.93);
+  --chat-bg: #070b1d;
+  --text: #e6f6ff;
+  --hint: #7fa7cf;
+  --link: #22d3ee;
+  --aura-2: rgba(217, 70, 239, 0.14);
+  --wp-ink: rgba(34, 211, 238, 0.12);
+  --wp-grid: rgba(34, 211, 238, 0.055);
+  --border: rgba(56, 189, 248, 0.16);
+  --border-strong: rgba(56, 189, 248, 0.28);
+  --bubble-in: #152047;
+  --bubble-in-text: #e6f6ff;
+  --bubble-in-border: rgba(56, 189, 248, 0.24);
+  --pill-sys-bg: rgba(22, 33, 72, 0.88);
+  --pill-sys-text: #9fd0ec;
 }
 
 :root[data-theme="tgdark"] {
@@ -73,6 +191,9 @@
   --text: #0f172a;
   --hint: #64748b;
   --link: #2563eb;
+  --aura-2: rgba(59, 130, 246, 0.10);
+  --wp-ink: rgba(15, 23, 42, 0.10);
+  --wp-grid: rgba(15, 23, 42, 0.05);
   --border: rgba(15, 23, 42, 0.10);
   --border-strong: rgba(15, 23, 42, 0.18);
   --card-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
@@ -82,6 +203,56 @@
   --bubble-meta-in: rgba(15, 23, 42, 0.50);
   --pill-sys-bg: rgba(255, 255, 255, 0.88);
   --pill-sys-text: #475569;
+}
+
+:root[data-theme="warm"] {
+  --bg2: #efe6d8;
+  --bg: #fcf8f1;
+  --section: #f3eadc;
+  --bg-inset: #f6efe3;
+  --bar-bg: rgba(252, 248, 241, 0.95);
+  --sticky-bg: rgba(239, 230, 216, 0.93);
+  --chat-bg: #e8dccb;
+  --text: #35271a;
+  --hint: #7c6955;
+  --link: #b45309;
+  --aura-2: rgba(217, 119, 6, 0.11);
+  --wp-ink: rgba(71, 50, 31, 0.11);
+  --wp-grid: rgba(71, 50, 31, 0.055);
+  --border: rgba(92, 66, 40, 0.12);
+  --border-strong: rgba(92, 66, 40, 0.22);
+  --card-shadow: 0 2px 10px rgba(68, 46, 24, 0.08);
+  --bubble-in: #fffcf7;
+  --bubble-in-text: #35271a;
+  --bubble-in-border: rgba(92, 66, 40, 0.14);
+  --bubble-meta-in: rgba(53, 39, 26, 0.55);
+  --pill-sys-bg: rgba(255, 250, 242, 0.90);
+  --pill-sys-text: #65513d;
+}
+
+:root[data-theme="lavender"] {
+  --bg2: #ebe7f8;
+  --bg: #ffffff;
+  --section: #f2eefc;
+  --bg-inset: #f6f4fd;
+  --bar-bg: rgba(255, 255, 255, 0.94);
+  --sticky-bg: rgba(235, 231, 248, 0.92);
+  --chat-bg: #e2dcf5;
+  --text: #1c1638;
+  --hint: #665c8c;
+  --link: #6d28d9;
+  --aura-2: rgba(236, 72, 153, 0.10);
+  --wp-ink: rgba(49, 36, 99, 0.11);
+  --wp-grid: rgba(49, 36, 99, 0.055);
+  --border: rgba(67, 46, 130, 0.11);
+  --border-strong: rgba(67, 46, 130, 0.20);
+  --card-shadow: 0 2px 10px rgba(45, 31, 94, 0.08);
+  --bubble-in: #ffffff;
+  --bubble-in-text: #1c1638;
+  --bubble-in-border: rgba(67, 46, 130, 0.13);
+  --bubble-meta-in: rgba(28, 22, 56, 0.52);
+  --pill-sys-bg: rgba(255, 255, 255, 0.90);
+  --pill-sys-text: #4c4274;
 }
 
 :root[data-theme="telegram"] {
@@ -105,6 +276,7 @@
   --border-strong: rgba(180, 206, 238, 0.34);
   --bubble-in-border: rgba(180, 206, 238, 0.30);
 }
+:root[data-light="1"][data-hc="1"],
 :root[data-theme="light"][data-hc="1"] {
   --border: rgba(15, 23, 42, 0.18);
   --border-strong: rgba(15, 23, 42, 0.28);
@@ -222,8 +394,11 @@ html, body {
 .chip-btn.warn {
   background: rgba(229, 169, 60, 0.16); color: #f4c15d; border-color: rgba(229, 169, 60, 0.42);
 }
+:root[data-light="1"] .chip-btn.danger,
 :root[data-theme="light"] .chip-btn.danger { color: #c81e1e; }
+:root[data-light="1"] .chip-btn.success,
 :root[data-theme="light"] .chip-btn.success { color: #15803d; }
+:root[data-light="1"] .chip-btn.warn,
 :root[data-theme="light"] .chip-btn.warn { color: #a16207; }
 .chip-btn.icon-pill { padding: 7px 10px; min-width: 34px; }
 .chip-btn:active:not(:disabled) { transform: scale(0.95); opacity: 0.9; }
@@ -369,28 +544,40 @@ body.compact .list { gap: 4px; padding: 6px 8px 12px; }
   display: flex; flex-direction: column; gap: 4px;
   background-color: var(--chat-bg);
 }
-body[data-wallpaper="glow"] .msg-list {
+body[data-wallpaper="glow"] .msg-list,
+body[data-wallpaper="glow"] .preview-chat {
   background-image:
-    radial-gradient(circle at 85% 12%, var(--accent-soft), transparent 46%),
-    radial-gradient(circle at 12% 85%, rgba(139, 92, 246, 0.08), transparent 45%);
+    radial-gradient(circle at 86% 12%, var(--accent-soft), transparent 48%),
+    radial-gradient(circle at 12% 86%, var(--aura-2), transparent 46%);
 }
-body[data-wallpaper="dots"] .msg-list {
-  background-image: radial-gradient(rgba(160, 190, 224, 0.11) 1px, transparent 1px);
-  background-size: 18px 18px;
-}
-body[data-wallpaper="grid"] .msg-list {
+body[data-wallpaper="aurora"] .msg-list,
+body[data-wallpaper="aurora"] .preview-chat {
   background-image:
-    linear-gradient(rgba(160, 190, 224, 0.05) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(160, 190, 224, 0.05) 1px, transparent 1px);
-  background-size: 24px 24px;
+    radial-gradient(ellipse 85% 55% at 15% 8%, var(--accent-soft), transparent 60%),
+    radial-gradient(ellipse 75% 60% at 88% 92%, var(--aura-2), transparent 58%),
+    linear-gradient(160deg, transparent 20%, rgba(255, 255, 255, 0.025) 100%);
 }
-:root[data-theme="light"] body[data-wallpaper="dots"] .msg-list {
-  background-image: radial-gradient(rgba(15, 23, 42, 0.10) 1px, transparent 1px);
+body[data-wallpaper="dots"] .msg-list,
+body[data-wallpaper="dots"] .preview-chat {
+  background-image: radial-gradient(var(--wp-ink) 1.15px, transparent 1.15px);
+  background-size: 16px 16px;
 }
-:root[data-theme="light"] body[data-wallpaper="grid"] .msg-list {
+body[data-wallpaper="grid"] .msg-list,
+body[data-wallpaper="grid"] .preview-chat {
   background-image:
-    linear-gradient(rgba(15, 23, 42, 0.05) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(15, 23, 42, 0.05) 1px, transparent 1px);
+    linear-gradient(var(--wp-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--wp-grid) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+body[data-wallpaper="diag"] .msg-list,
+body[data-wallpaper="diag"] .preview-chat {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--wp-grid) 0px,
+    var(--wp-grid) 1px,
+    transparent 1px,
+    transparent 11px
+  );
 }
 
 .msg-sys {
@@ -620,22 +807,51 @@ body.compact .card { padding: 10px 11px; margin: 6px 8px; }
 
 /* Customization controls */
 .theme-grid {
-  display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 8px;
+  display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px;
 }
 .theme-card {
-  display: flex; align-items: center; gap: 9px; padding: 9px 10px;
-  border-radius: 12px; background: var(--bg-inset); border: 1.5px solid var(--border);
+  display: flex; align-items: center; gap: 10px; padding: 9px 10px;
+  border-radius: 13px; background: var(--bg-inset); border: 1.5px solid var(--border);
   color: var(--text); cursor: pointer; text-align: left; font-size: 13px; font-weight: 500;
-  transition: border-color .15s ease, background .15s ease;
+  transition: border-color .15s ease, background .15s ease, transform .1s ease, box-shadow .15s ease;
 }
+.theme-card:active { transform: scale(0.975); }
 .theme-card.active {
-  border-color: var(--accent); background: var(--accent-soft); font-weight: 600;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent), 0 4px 12px var(--accent-soft);
+  font-weight: 600;
 }
-.theme-swatch {
-  width: 24px; height: 24px; border-radius: 8px; flex-shrink: 0;
-  border: 1px solid rgba(255, 255, 255, 0.22); display: flex; align-items: flex-end; justify-content: flex-end; padding: 2px;
+.theme-mini {
+  width: 38px; height: 34px; border-radius: 9px; flex-shrink: 0; overflow: hidden;
+  border: 1px solid rgba(148, 179, 214, 0.28);
+  display: flex; flex-direction: column; justify-content: space-between;
+  padding: 0; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
-.theme-swatch-dot { width: 9px; height: 9px; border-radius: 50%; }
+.theme-mini-top {
+  height: 9px; width: 100%; border-bottom: 1px solid rgba(148, 179, 214, 0.16);
+  display: flex; align-items: center; gap: 2px; padding: 0 4px;
+}
+.theme-mini-top::before {
+  content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--t-dot, #3b82f6);
+}
+.theme-mini-body {
+  flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 3px; padding: 3px 4px;
+}
+.theme-mini-in {
+  width: 62%; height: 5px; border-radius: 3px; align-self: flex-start;
+  border: 1px solid rgba(148, 179, 214, 0.18);
+}
+.theme-mini-out {
+  width: 58%; height: 5px; border-radius: 3px; align-self: flex-end;
+}
+.theme-card-info { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.theme-card-name {
+  font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25;
+}
+.theme-card-tag {
+  font-size: 10.5px; color: var(--hint); line-height: 1.15;
+}
 
 .swatch-row {
   display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin-top: 8px;
@@ -659,6 +875,7 @@ body.compact .card { padding: 10px 11px; margin: 6px 8px; }
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px;
 }
 .seg-group.cols-4 { grid-template-columns: repeat(4, 1fr); }
+.seg-group.cols-3 { grid-template-columns: repeat(3, 1fr); }
 .seg-btn {
   padding: 7px 6px; border-radius: 10px; border: 1px solid var(--border);
   background: var(--bg-inset); color: var(--hint); font-size: 12px; font-weight: 500;
