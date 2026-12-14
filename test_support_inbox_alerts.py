@@ -2825,6 +2825,61 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
         ]
         self.assertEqual(bot._ai_latest_buyer_image_link(msgs_burst, 100), "https://sfunpay.com/s/chat/b2.jpg")
 
+    def test_chat_messages_fast_and_swr_cache(self):
+        import asyncio
+        import time
+        from types import SimpleNamespace
+        import webapp_server as ws
+
+        calls = {"hist": 0, "online": 0}
+        msgs = [
+            SimpleNamespace(id=101, author_id=777, author="Davidezy5", chat_name="Davidezy5", text="Привет", image_link="", html="", type=bot.enums.MessageTypes.NON_SYSTEM),
+        ]
+
+        def fake_hist(cid, cname=None):
+            calls["hist"] += 1
+            return msgs
+
+        def fake_online(uid):
+            calls["online"] += 1
+            return True, "Онлайн"
+
+        fake_acc = SimpleNamespace(
+            id=100,
+            get_chat_history_full=fake_hist,
+        )
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: fake_acc,
+            "chat_names": {900: "Davidezy5"},
+            "fetch_user_online": fake_online,
+        })
+
+        async def _run():
+            # 1) fast=True отдаёт сообщения сразу без ожидания HTML-онлайна, но заполняет _chat_msgs_cache
+            r_fast = await srv._api_chat_messages(900, fast=True, swr=True)
+            self.assertEqual(len(r_fast["messages"]), 1)
+            self.assertEqual(r_fast["messages"][0]["text"], "Привет")
+            self.assertFalse(r_fast.get("stale", False))
+            self.assertEqual(calls["hist"], 1)
+            await asyncio.sleep(0.05)
+
+            # 2) Повторный swr=True сразу возвращает кэш (<5 мс, без повторного FunPay-запроса)
+            srv._chat_msgs_cache[900] = (time.time() - 5.0, r_fast["messages"], 777, "Davidezy5")
+            r_swr = await srv._api_chat_messages(900, fast=True, swr=True)
+            self.assertTrue(r_swr.get("stale"))
+            self.assertEqual(calls["hist"], 1)
+
+            # 3) Отправка нового сообщения обновляет _chat_msgs_cache, не дожидаясь полного переобхода
+            sent_m = SimpleNamespace(id=102, author_id=100, text="Отвечаю!", image_link="", html="")
+            async def _fake_send(cid, txt, source=""):
+                return sent_m
+            srv.ctx["_send_manual_reply_resilient"] = _fake_send
+            await srv._api_chat_send(900, "Отвечаю!")
+            r_swr2 = await srv._api_chat_messages(900, fast=True, swr=True)
+            self.assertEqual([m["id"] for m in r_swr2["messages"]], [101, 102])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

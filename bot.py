@@ -704,15 +704,15 @@ _lock_owned = False
 
 _chat_lock = threading.Lock()
 _bg_lock = threading.Lock()
-_bg_sem = threading.BoundedSemaphore(1)
+_bg_sem = threading.BoundedSemaphore(4)
 _last_chat_ts = {"t": 0.0}
 _last_bg_ts = {"t": 0.0}
 MIN_REQUEST_INTERVAL = 0.7  # сек между POST /runner/ (антифлуд FunPay)
-MIN_GET_INTERVAL = 0.15     # сек между фоновыми GET-ами (чтобы edge FunPay не рвал TLS SSLEOFError)
+MIN_GET_INTERVAL = 0.08     # сек между фоновыми GET-ами (параллельный пул до 4 воркеров без очередей на 50+ запросов)
 
 
 def patch_account_method(acc: Account):
-    # Два независимых канала: единый тёплый keep-alive чат-канал под lock (Runner + ответы делят открытый TLS-сокет)
+    # Три канала: чат-отправка/поллер под lock, read-only история чата по thread-local keep-alive
     # и thread-local сессия для фона, с общим CookieJar и ретраем SSLEOFError
     ua = acc.user_agent or DEFAULT_UA
     shared_cookies = _requests.cookies.RequestsCookieJar()
@@ -730,19 +730,20 @@ def patch_account_method(acc: Account):
         sess.cookies = shared_cookies
         return sess
 
-    def _get_thread_session(is_chat: bool) -> _requests.Session:
-        if is_chat:
+    def _get_thread_session(is_chat: bool, is_ro_chat: bool = False) -> _requests.Session:
+        if is_chat and not is_ro_chat:
             if chat_sess_box["sess"] is None:
                 chat_sess_box["sess"] = _new_session()
             return chat_sess_box["sess"]
-        sess = getattr(tls, "bg_sess", None)
+        attr = "chat_ro_sess" if is_ro_chat else "bg_sess"
+        sess = getattr(tls, attr, None)
         if sess is None:
             sess = _new_session()
-            setattr(tls, "bg_sess", sess)
+            setattr(tls, attr, sess)
         return sess
 
-    def _reset_thread_session(is_chat: bool):
-        if is_chat:
+    def _reset_thread_session(is_chat: bool, is_ro_chat: bool = False):
+        if is_chat and not is_ro_chat:
             with chat_io_lock:
                 sess = chat_sess_box["sess"]
                 chat_sess_box["sess"] = None
@@ -752,26 +753,27 @@ def patch_account_method(acc: Account):
                 except Exception:
                     pass
             return
-        sess = getattr(tls, "bg_sess", None)
+        attr = "chat_ro_sess" if is_ro_chat else "bg_sess"
+        sess = getattr(tls, attr, None)
         if sess is not None:
             try:
                 sess.close()
             except Exception:
                 pass
-            setattr(tls, "bg_sess", None)
+            setattr(tls, attr, None)
 
     def method(request_method, api_method, headers, payload,
                exclude_phpsessid=False, raise_not_200=False):
         link = api_method if api_method.startswith("https://funpay.com") else "https://funpay.com/" + api_method
         is_chat = "runner/" in link
+        req_val = payload.get("request") if (is_chat and isinstance(payload, dict)) else None
+        is_readonly_node = is_chat and ((req_val is False) or (isinstance(req_val, str) and req_val.strip().lower() == "false"))
         lock = _chat_lock if is_chat else _bg_lock
         ts_box = _last_chat_ts if is_chat else _last_bg_ts
         if is_chat:
-            req_val = payload.get("request") if isinstance(payload, dict) else None
-            is_readonly_node = (req_val is False) or (isinstance(req_val, str) and req_val.strip().lower() == "false")
             is_send_action = isinstance(req_val, str) and '"chat_message"' in req_val
             if is_readonly_node:
-                interval = 0.22
+                interval = 0.10
             elif is_send_action:
                 interval = 0.25
             else:
@@ -796,9 +798,9 @@ def patch_account_method(acc: Account):
                 "proxies": acc.proxy or {},
             }
             try:
-                if is_chat:
+                if is_chat and not is_readonly_node:
                     with chat_io_lock:
-                        sess = _get_thread_session(True)
+                        sess = _get_thread_session(True, False)
                         if exclude_phpsessid:
                             no_php = {c.name: c.value for c in shared_cookies if c.name != "PHPSESSID"}
                             no_php.setdefault("golden_key", acc.golden_key)
@@ -807,9 +809,12 @@ def patch_account_method(acc: Account):
                                 shared_cookies.update(response.cookies)
                         else:
                             response = sess.request(request_method, link, **req_kw)
+                elif is_readonly_node:
+                    sess = _get_thread_session(True, True)
+                    response = sess.request(request_method, link, **req_kw)
                 else:
                     with _bg_sem:
-                        sess = _get_thread_session(False)
+                        sess = _get_thread_session(False, False)
                         if exclude_phpsessid:
                             no_php = {c.name: c.value for c in shared_cookies if c.name != "PHPSESSID"}
                             no_php.setdefault("golden_key", acc.golden_key)
@@ -838,7 +843,7 @@ def patch_account_method(acc: Account):
                 if isinstance(e, _requests.exceptions.ReadTimeout) and request_method.lower() != "get":
                     raise
                 last_exc = e
-                _reset_thread_session(is_chat)
+                _reset_thread_session(is_chat, is_readonly_node)
                 if attempt + 1 >= 5:
                     raise
                 time.sleep((0.6, 1.5, 3.0, 5.0)[attempt])

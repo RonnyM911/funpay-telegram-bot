@@ -111,7 +111,7 @@ async function proxyToBot(req, res) {
     path: targetUrl.pathname + targetUrl.search,
     method: req.method,
     headers: outHeaders,
-    timeout: 26000,
+    timeout: 22000,
     agent: isHttps ? httpsAgent : httpAgent,
   };
 
@@ -152,7 +152,7 @@ async function proxyToBot(req, res) {
       upstream.on("error", (err) => {
         if (settled) return;
         const code = err.code || err.message || "";
-        const isTransient = /ECONNRESET|EPIPE|ETIMEDOUT|ECONNABORTED|UPSTREAM_TIMEOUT/i.test(code);
+        const isTransient = /ECONNRESET|EPIPE|ECONNABORTED/i.test(code);
         const canStaleRetry = Boolean(upstream.reusedSocket) && /ECONNRESET|EPIPE/i.test(code);
         if ((canRetry || canStaleRetry) && isTransient && attempts < 2) {
           settled = true;

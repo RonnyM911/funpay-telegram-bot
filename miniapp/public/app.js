@@ -1644,10 +1644,17 @@
     state.pendingImages = [];
     state.justSent = [];
 
+    const cachedChat = getCached(`chat:${chatId}`);
+    const initSub = cachedHit?.online
+      ? "🟢 В сети"
+      : (cachedHit?.online_status
+        ? `⚪ ${cachedHit.online_status}`
+        : (cachedChat?.online ? "🟢 В сети" : (cachedChat?.online_status ? `⚪ ${cachedChat.online_status}` : "Обновляю...")));
+
     view.classList.add("chat-mode");
     setHeader(
       state.activeChatName,
-      "Загружаю сообщения...",
+      initSub,
       `<button class="chip-btn primary" id="btn-chat-creds">${SVG_ICONS.key}<span>Заказ</span></button><button class="icon-btn" id="btn-chat-menu" title="Действия">${SVG_ICONS.dots}</button>`,
       true,
       renderAvatar(state.activeChatName, chatAvatar, 36)
@@ -1783,15 +1790,20 @@
       });
     };
 
-    const cachedChat = getCached(`chat:${chatId}`);
-    if (cachedChat && Array.isArray(cachedChat.messages)) {
+    const chatOpenToken = (state.chatOpenSeq = (state.chatOpenSeq || 0) + 1);
+    const hasLocalCache = Boolean(cachedChat && Array.isArray(cachedChat.messages) && cachedChat.messages.length);
+    if (hasLocalCache) {
       state.activeChatMsgs = cachedChat.messages;
       renderActive(true, true);
     }
 
-    // Открытый чат обновляется вживую каждые 3 сек; таймер запускаем сразу, не блокируясь первым запросом
-    startLiveRefresh(() => refreshActiveChat(false, true), LIVE.chat, () => false, () => state.activeChatId === chatId);
-    await refreshActiveChat(true);
+    const firstRes = await refreshActiveChat(!hasLocalCache, hasLocalCache, { swr: !hasLocalCache, fast: true, token: chatOpenToken });
+    if (state.activeChatId !== chatId || state.chatOpenSeq !== chatOpenToken) return;
+    if (firstRes && firstRes.stale) {
+      refreshActiveChat(true, true, { swr: false, fast: true, token: chatOpenToken });
+    }
+    // Открытый чат обновляется вживую каждые 3 сек без пересечения с идущим запросом
+    startLiveRefresh(() => refreshActiveChat(false, true, { fast: true }), LIVE.chat, () => Boolean(state.chatFetchInFlight), () => state.activeChatId === chatId);
   }
 
   // ---- Прикреплённые фото: панель предпросмотра над полем ввода ----
@@ -1953,12 +1965,21 @@
     }
   }
 
-  async function refreshActiveChat(scrollBottom = false, silent = false) {
+  async function refreshActiveChat(scrollBottom = false, silent = false, opts = {}) {
     const cid = state.activeChatId;
-    if (!cid) return;
+    if (!cid) return null;
+    const swr = Boolean(opts && opts.swr);
+    const fast = opts && opts.fast !== undefined ? Boolean(opts.fast) : true;
+    const openTok = opts && opts.token;
+    const qsParts = [];
+    if (fast) qsParts.push("fast=1");
+    if (swr) qsParts.push("swr=1");
+    const qStr = qsParts.length ? `?${qsParts.join("&")}` : "";
+    if (!swr) state.chatFetchInFlight = (state.chatFetchInFlight || 0) + 1;
     try {
-      const data = await api(`/api/chats/${cid}/messages`, { timeout: silent ? 20000 : 45000 });
-      if (state.activeChatId !== cid) return;
+      const data = await api(`/api/chats/${cid}/messages${qStr}`, { timeout: silent ? 18000 : 28000 });
+      if (state.activeChatId !== cid) return null;
+      if (openTok && state.chatOpenSeq && openTok !== state.chatOpenSeq) return null;
       state.activeChatName = data.chat_name || state.activeChatName;
       if (data.avatar) state.activeChatAvatar = data.avatar;
       const avSig = `${state.activeChatName}|${state.activeChatAvatar || ""}`;
@@ -1975,6 +1996,7 @@
       if (data.ai_paused_sec > 0) subParts.push(`AI на паузе ${Math.ceil(data.ai_paused_sec / 60)} мин`);
       if (data.ai_muted_sec > 0) subParts.push(`AI замьючен`);
       if (data.banned) subParts.push("Забанен");
+      if (data.stale && !subParts.length) subParts.push("Обновляю...");
       state.activeChatNote = { note: data.note || "", tag: data.tag || "", tag_label: data.tag_label || "" };
       state.activeChatMeta = {
         banned: Boolean(data.banned),
@@ -2007,11 +2029,15 @@
         }
       });
       state.activeChatMsgs = srvMsgs;
-      setCached(`chat:${cid}`, { ...data, messages: srvMsgs });
+      setCached(`chat:${cid}`, { ...data, stale: false, messages: srvMsgs });
       const hasNewMsg = lastChatMsgId() > prevLastId || state.activeChatMsgs.length > prevCount;
       renderActive(scrollBottom || hasNewMsg);
+      return data;
     } catch (e) {
       if (!silent && !state.activeChatMsgs.length) toast(`⚠️ ${e.message}`);
+      return null;
+    } finally {
+      if (!swr) state.chatFetchInFlight = Math.max(0, (state.chatFetchInFlight || 1) - 1);
     }
   }
 

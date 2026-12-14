@@ -645,6 +645,9 @@ class MiniAppServer:
         self._chat_avatars: dict[int, str] = {}
         self._chat_uids: dict[int, int] = {}
         self._chat_online_cache: dict[int, tuple[float, bool, str]] = {}
+        self._chat_online_inflight: dict[int, asyncio.Task] = {}
+        self._chat_msgs_cache: dict[int, tuple[float, list[dict], int, str]] = {}
+        self._chat_prefetch_ts: float = 0.0
         self._chat_problem_cache: dict[int, tuple[float, tuple, dict]] = {}
         self._order_review_cache: dict[str, tuple[float, int | None, str]] = {}
         self._last_good_balance: dict[str, Any] | None = None
@@ -867,7 +870,9 @@ class MiniAppServer:
             if not acc:
                 return
             await self._load_balance_cached(force=False)
-            await self._cached("chats_list", 4.0, self._load_chats_raw)
+            raw_chats = await self._cached("chats_list", 4.0, self._load_chats_raw)
+            if raw_chats:
+                self._schedule_prefetch_top_chats(raw_chats, limit=6)
             await asyncio.sleep(1.0)
             await self._api_profile(False)
             await asyncio.sleep(1.5)
@@ -1138,7 +1143,9 @@ class MiniAppServer:
             cid = int(m.group(1))
             if method == "GET":
                 after_id = int(qs.get("after_id", "0") or 0)
-                return 200, {"ok": True, "data": await self._api_chat_messages(cid, after_id)}
+                fast = qs.get("fast") in ("1", "true")
+                swr = qs.get("swr") in ("1", "true")
+                return 200, {"ok": True, "data": await self._api_chat_messages(cid, after_id, fast=fast, swr=swr)}
             if method == "POST":
                 return 200, {"ok": True, "data": await self._api_chat_send(cid, str(body.get("text") or ""))}
 
@@ -1596,6 +1603,8 @@ class MiniAppServer:
                     and q not in (row["note"] or "").lower():
                 continue
             items.append(row)
+        if self._server is not None and not query and flt in ("all", "unread", "open"):
+            self._schedule_prefetch_top_chats(raw_chats, limit=6)
         return {"chats": items, "unread_total": unread_total, "escalated_total": esc_total}
 
     # ---- Заметки и метки продавца ----
@@ -1791,6 +1800,12 @@ class MiniAppServer:
             b_uid_known = next(iter(all_other_uids))
             out["buyer_uid"] = b_uid_known
             self._chat_uids[cid] = b_uid_known
+
+        try:
+            fmt_msgs, _fmt_uid, fmt_cname = self._format_chat_messages(acc, msg_list, cid, name)
+            self._store_chat_msgs_cache(cid, fmt_msgs, out.get("buyer_uid") or _fmt_uid, fmt_cname or name)
+        except Exception:
+            pass
 
         scoped_msgs = msg_list[clean_close_boundary + 1:] if clean_close_boundary >= 0 else msg_list
 
@@ -2234,21 +2249,15 @@ class MiniAppServer:
                     self._chat_avatars[it["id"]] = it["avatar"]
             return out
 
-    async def _api_chat_messages(self, chat_id: int, after_id: int = 0) -> dict:
-        acc = self._acc()
+    def _format_chat_messages(self, acc, msgs: list, chat_id: int, cname: str | None) -> tuple[list[dict], int, str]:
+        """Форматирует сообщения чата для Mini App и извлекает (formatted_list, detected_buyer_uid, resolved_cname)."""
         chat_names = self.ctx.get("chat_names", {})
-        cname = chat_names.get(chat_id)
-        if hasattr(acc, "get_chat_history_full"):
-            msgs = await asyncio.to_thread(acc.get_chat_history_full, chat_id, cname)
-        else:
-            h = await asyncio.to_thread(acc.get_chats_histories, {chat_id: cname})
-            msgs = h.get(chat_id) or []
-
         bot_char = getattr(acc, "_Account__bot_character", "⁤")
         my_id = getattr(acc, "id", None)
         is_mod = self.ctx.get("_is_funpay_moderation_or_arb")
         buyer_uid = self._chat_uids.get(chat_id, 0)
         other_msg_uids: set[int] = set()
+        resolved_cname = str(cname or "")
         out = []
         for m in (msgs or []):
             mid = int(getattr(m, "id", 0) or 0)
@@ -2266,16 +2275,14 @@ class MiniAppServer:
                         other_msg_uids.add(int(aid))
                 except (TypeError, ValueError):
                     pass
-            if not cname and not is_sys and aid != my_id:
+            if not resolved_cname and not is_sys and aid != my_id:
                 cand = getattr(m, "chat_name", None) or getattr(m, "author", None)
                 if cand:
-                    cname = str(cand)
-                    chat_names[chat_id] = cname
-            if after_id and mid and mid <= after_id:
-                continue
+                    resolved_cname = str(cand)
+                    chat_names[chat_id] = resolved_cname
             img = getattr(m, "image_link", None) or ""
             tm_m = re.search(r'class="[^"]*chat-msg-date[^"]*"[^>]*>([^<]+)<', raw_html)
-            auth_disp = "FunPay (система)" if (aid == 0 or mod_sys) else (raw_auth or ("Вы" if aid == my_id else (cname or "Покупатель")))
+            auth_disp = "FunPay (система)" if (aid == 0 or mod_sys) else (raw_auth or ("Вы" if aid == my_id else (resolved_cname or "Покупатель")))
             out.append({
                 "id": mid,
                 "author_id": aid,
@@ -2294,37 +2301,130 @@ class MiniAppServer:
         elif len(other_msg_uids) > 1 and chat_id not in self._chat_uids:
             # В чате больше одного собеседника (покупатель + поддержка FunPay) — уточняем UID из .chat-header
             buyer_uid = 0
+        return out, int(buyer_uid or 0), resolved_cname
 
+    def _store_chat_msgs_cache(self, chat_id: int, msgs_list: list[dict], buyer_uid: int = 0, cname: str = ""):
+        if len(self._chat_msgs_cache) >= 250 and chat_id not in self._chat_msgs_cache:
+            try:
+                self._chat_msgs_cache.pop(next(iter(self._chat_msgs_cache)), None)
+            except Exception:
+                pass
+        self._chat_msgs_cache[int(chat_id)] = (time.time(), list(msgs_list), int(buyer_uid or 0), str(cname or ""))
+
+    def _schedule_prefetch_top_chats(self, raw_chats: list[dict], limit: int = 6):
         now = time.time()
-        online, online_status = (False, "")
-        cached_onl = self._chat_online_cache.get(chat_id)
-        fetch_online = self.ctx.get("fetch_user_online")
-        if cached_onl and (now - cached_onl[0] < 45):
-            online, online_status = cached_onl[1], cached_onl[2]
-        elif buyer_uid > 0 and callable(fetch_online):
-            try:
-                online, online_status = await asyncio.to_thread(fetch_online, buyer_uid)
-                self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
-            except Exception:
-                if cached_onl:
-                    online, online_status = cached_onl[1], cached_onl[2]
-        if (buyer_uid <= 0) and not (cached_onl and (now - cached_onl[0] < 45)):
-            try:
-                buid, online_h, st_h, _av = await asyncio.to_thread(self._fetch_chat_header_info, chat_id)
-                if buid > 0:
-                    buyer_uid = buid
-                    if not online_h and not st_h and callable(fetch_online):
-                        online2, st2 = await asyncio.to_thread(fetch_online, buid)
-                        if online2 or st2:
-                            online_h, st_h = online2, st2
-                online, online_status = online_h, st_h
-                self._chat_online_cache[chat_id] = (now, bool(online), str(online_status or ""))
-            except Exception:
-                if cached_onl:
-                    online, online_status = cached_onl[1], cached_onl[2]
+        if (now - self._chat_prefetch_ts) < 20.0:
+            return
+        to_warm = []
+        for c in (raw_chats or [])[:max(1, limit * 2)]:
+            cid = int((c or {}).get("id") or 0)
+            if not cid:
+                continue
+            cached = self._chat_msgs_cache.get(cid)
+            if cached and (now - cached[0]) < 45.0:
+                continue
+            to_warm.append((cid, str(c.get("name") or "")))
+            if len(to_warm) >= limit:
+                break
+        if not to_warm:
+            return
+        self._chat_prefetch_ts = now
 
+        async def _worker():
+            sem = asyncio.Semaphore(2)
+            acc = self._acc()
+            if not acc:
+                return
+
+            async def _one(cid: int, cname: str):
+                async with sem:
+                    key = f"chat_msgs:{cid}"
+                    if key in self._inflight and not self._inflight[key].done():
+                        return
+                    try:
+                        await self._fetch_and_cache_chat_msgs(acc, cid, cname)
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*[_one(cid, nm) for cid, nm in to_warm], return_exceptions=True)
+
+        try:
+            asyncio.create_task(_worker())
+        except Exception:
+            pass
+
+    def _schedule_bg_chat_online(self, chat_id: int, buyer_uid: int = 0):
+        t = self._chat_online_inflight.get(chat_id)
+        if t is not None and not t.done():
+            return
+
+        async def _run():
+            try:
+                fetch_online = self.ctx.get("fetch_user_online")
+                buid = int(buyer_uid or self._chat_uids.get(chat_id, 0) or 0)
+                if buid > 0 and callable(fetch_online):
+                    onl, st = await asyncio.to_thread(fetch_online, buid)
+                    self._chat_online_cache[chat_id] = (time.time(), bool(onl), str(st or ""))
+                elif buid <= 0:
+                    buid_h, onl_h, st_h, _av = await asyncio.to_thread(self._fetch_chat_header_info, chat_id)
+                    if buid_h > 0 and not onl_h and not st_h and callable(fetch_online):
+                        onl2, st2 = await asyncio.to_thread(fetch_online, buid_h)
+                        if onl2 or st2:
+                            onl_h, st_h = onl2, st2
+                    self._chat_online_cache[chat_id] = (time.time(), bool(onl_h), str(st_h or ""))
+            except Exception:
+                pass
+            finally:
+                if self._chat_online_inflight.get(chat_id) is asyncio.current_task():
+                    self._chat_online_inflight.pop(chat_id, None)
+
+        try:
+            self._chat_online_inflight[chat_id] = asyncio.create_task(_run())
+        except Exception:
+            pass
+
+    async def _fetch_and_cache_chat_msgs(self, acc, chat_id: int, cname: str | None) -> tuple[list[dict], int, str]:
+        async def _load():
+            if hasattr(acc, "get_chat_history_full"):
+                msgs = await asyncio.to_thread(acc.get_chat_history_full, chat_id, cname)
+            else:
+                h = await asyncio.to_thread(acc.get_chats_histories, {chat_id: cname})
+                msgs = h.get(chat_id) or []
+            fmt, buid, rcname = self._format_chat_messages(acc, msgs, chat_id, cname)
+            self._store_chat_msgs_cache(chat_id, fmt, buid, rcname)
+            return fmt, buid, rcname
+
+        key = f"chat_msgs:{chat_id}"
+        if key in self._inflight and not self._inflight[key].done():
+            return await self._inflight[key]
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._inflight[key] = fut
+        try:
+            res = await _load()
+            if not fut.done():
+                fut.set_result(res)
+            return res
+        except Exception as e:
+            if not fut.done():
+                fut.set_exception(e)
+            raise
+        finally:
+            if self._inflight.get(key) is fut:
+                self._inflight.pop(key, None)
+
+    def _build_chat_messages_response(
+        self,
+        chat_id: int,
+        cname: str,
+        out: list[dict],
+        online: bool,
+        online_status: str,
+        now: float,
+        stale: bool = False,
+    ) -> dict:
         is_banned = self.ctx.get("is_banned", lambda cid: False)
-        return {
+        resp = {
             "chat_id": chat_id,
             "chat_name": cname or f"Chat #{chat_id}",
             "avatar": self._chat_avatars.get(chat_id, ""),
@@ -2337,6 +2437,106 @@ class MiniAppServer:
             "messages": out,
             **self._note_payload(f"chat:{chat_id}"),
         }
+        if stale:
+            resp["stale"] = True
+        return resp
+
+    async def _api_chat_messages(self, chat_id: int, after_id: int = 0, fast: bool = False, swr: bool = False) -> dict:
+        acc = self._acc()
+        chat_names = self.ctx.get("chat_names", {})
+        cname = chat_names.get(chat_id)
+        now = time.time()
+        cached_onl = self._chat_online_cache.get(chat_id)
+        need_online = not (cached_onl and (now - cached_onl[0] < 45))
+
+        if swr and not after_id:
+            cached_m = self._chat_msgs_cache.get(chat_id)
+            if cached_m and (now - cached_m[0]) < 180.0:
+                _, fmt_all, c_buid, c_name = cached_m
+                onl, st = (cached_onl[1], cached_onl[2]) if cached_onl else (False, "")
+                if need_online:
+                    self._schedule_bg_chat_online(chat_id, c_buid)
+                return self._build_chat_messages_response(
+                    chat_id,
+                    cname or c_name or "",
+                    fmt_all,
+                    onl,
+                    st,
+                    now,
+                    stale=(now - cached_m[0]) > 2.5,
+                )
+
+        fetch_online = self.ctx.get("fetch_user_online")
+        pre_uid = int(self._chat_uids.get(chat_id, 0) or 0)
+
+        # Когда нужны и сообщения, и статус онлайн (fast=False), запускаем их ПАРАЛЛЕЛЬНО
+        hdr_task = None
+        onl_task = None
+        if not fast and need_online:
+            if pre_uid > 0 and callable(fetch_online):
+                onl_task = asyncio.to_thread(fetch_online, pre_uid)
+            elif pre_uid <= 0:
+                hdr_task = asyncio.to_thread(self._fetch_chat_header_info, chat_id)
+
+        if hdr_task is not None or onl_task is not None:
+            results = await asyncio.gather(
+                self._fetch_and_cache_chat_msgs(acc, chat_id, cname),
+                hdr_task or onl_task,
+                return_exceptions=True,
+            )
+            if isinstance(results[0], BaseException):
+                raise results[0]
+            fmt_all, buyer_uid, rcname = results[0]
+            cname = cname or rcname
+            online, online_status = (False, "")
+            extra_res = results[1]
+            if not isinstance(extra_res, BaseException):
+                if hdr_task is not None:
+                    buid_h, online_h, st_h, _av = extra_res
+                    if buid_h > 0:
+                        buyer_uid = buid_h
+                    if buyer_uid > 0 and not online_h and not st_h and callable(fetch_online):
+                        try:
+                            online2, st2 = await asyncio.to_thread(fetch_online, buyer_uid)
+                            if online2 or st2:
+                                online_h, st_h = online2, st2
+                        except Exception:
+                            pass
+                    online, online_status = online_h, st_h
+                else:
+                    online, online_status = extra_res
+                self._chat_online_cache[chat_id] = (time.time(), bool(online), str(online_status or ""))
+            elif cached_onl:
+                online, online_status = cached_onl[1], cached_onl[2]
+        else:
+            fmt_all, buyer_uid, rcname = await self._fetch_and_cache_chat_msgs(acc, chat_id, cname)
+            cname = cname or rcname
+            online, online_status = (cached_onl[1], cached_onl[2]) if cached_onl else (False, "")
+            if need_online:
+                if fast:
+                    self._schedule_bg_chat_online(chat_id, buyer_uid)
+                elif buyer_uid > 0 and callable(fetch_online):
+                    try:
+                        online, online_status = await asyncio.to_thread(fetch_online, buyer_uid)
+                        self._chat_online_cache[chat_id] = (time.time(), bool(online), str(online_status or ""))
+                    except Exception:
+                        if cached_onl:
+                            online, online_status = cached_onl[1], cached_onl[2]
+                elif buyer_uid <= 0:
+                    try:
+                        buid_h, online_h, st_h, _av = await asyncio.to_thread(self._fetch_chat_header_info, chat_id)
+                        if buid_h > 0 and not online_h and not st_h and callable(fetch_online):
+                            online2, st2 = await asyncio.to_thread(fetch_online, buid_h)
+                            if online2 or st2:
+                                online_h, st_h = online2, st2
+                        online, online_status = online_h, st_h
+                        self._chat_online_cache[chat_id] = (time.time(), bool(online), str(online_status or ""))
+                    except Exception:
+                        if cached_onl:
+                            online, online_status = cached_onl[1], cached_onl[2]
+
+        out = [m for m in fmt_all if int(m.get("id") or 0) > after_id] if after_id else list(fmt_all)
+        return self._build_chat_messages_response(chat_id, cname or "", out, online, online_status, time.time(), stale=False)
 
     def _format_outgoing_msg(self, acc, msg, fallback_text: str = "", image_url: str = "") -> dict | None:
         if msg is None:
@@ -2359,6 +2559,20 @@ class MiniAppServer:
             "time": tm_m.group(1).strip() if tm_m else datetime.datetime.now().strftime("%H:%M"),
         }
 
+    def _append_chat_msgs_cache(self, chat_id: int, msg_dict: dict | None):
+        if msg_dict is None:
+            self._chat_msgs_cache.pop(chat_id, None)
+            return
+        cached = self._chat_msgs_cache.get(chat_id)
+        if not cached:
+            return
+        _ts, msgs_list, buid, cname = cached
+        mid = int(msg_dict.get("id") or 0)
+        new_list = list(msgs_list)
+        if not mid or not any(int(m.get("id") or 0) == mid for m in new_list):
+            new_list.append(msg_dict)
+        self._store_chat_msgs_cache(chat_id, new_list, buid, cname)
+
     async def _api_chat_send(self, chat_id: int, text: str) -> dict:
         text = (text or "").strip()
         if not text:
@@ -2374,6 +2588,7 @@ class MiniAppServer:
         self._chat_problem_cache.pop(chat_id, None)
         out = {"sent": True}
         msg_dict = self._format_outgoing_msg(acc, msg, fallback_text=text)
+        self._append_chat_msgs_cache(chat_id, msg_dict)
         if msg_dict is not None:
             out["message"] = msg_dict
         return out
@@ -2410,6 +2625,7 @@ class MiniAppServer:
         self._chat_problem_cache.pop(chat_id, None)
         out = {"sent": True, "image_id": img_id}
         msg_dict = self._format_outgoing_msg(acc, msg)
+        self._append_chat_msgs_cache(chat_id, msg_dict)
         if msg_dict is not None:
             out["message"] = msg_dict
         return out
