@@ -719,7 +719,7 @@ def patch_account_method(acc: Account):
     shared_cookies.set("golden_key", acc.golden_key, domain="funpay.com")
     tls = threading.local()
     chat_io_lock = threading.Lock()
-    chat_sess_box = {"sess": None}
+    chat_sess_box = {"sess": None, "ts": 0.0}
 
     def _new_session() -> _requests.Session:
         sess = _requests.Session()
@@ -731,16 +731,47 @@ def patch_account_method(acc: Account):
         return sess
 
     def _get_thread_session(is_chat: bool, is_ro_chat: bool = False) -> _requests.Session:
+        now_m = time.monotonic()
         if is_chat and not is_ro_chat:
-            if chat_sess_box["sess"] is None:
-                chat_sess_box["sess"] = _new_session()
-            return chat_sess_box["sess"]
+            sess = chat_sess_box["sess"]
+            if sess is not None and (now_m - chat_sess_box["ts"]) >= 14.0:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+                sess = None
+                chat_sess_box["sess"] = None
+            if sess is None:
+                sess = _new_session()
+                chat_sess_box["sess"] = sess
+            chat_sess_box["ts"] = now_m
+            return sess
         attr = "chat_ro_sess" if is_ro_chat else "bg_sess"
+        ts_attr = "chat_ro_ts" if is_ro_chat else "bg_ts"
+        max_idle = 14.0 if is_ro_chat else 25.0
         sess = getattr(tls, attr, None)
+        last_t = getattr(tls, ts_attr, 0.0)
+        if sess is not None and (now_m - last_t) >= max_idle:
+            try:
+                sess.close()
+            except Exception:
+                pass
+            sess = None
+            setattr(tls, attr, None)
         if sess is None:
             sess = _new_session()
             setattr(tls, attr, sess)
+        setattr(tls, ts_attr, now_m)
         return sess
+
+    def _touch_thread_session(is_chat: bool, is_ro_chat: bool = False):
+        now_m = time.monotonic()
+        if is_chat and not is_ro_chat:
+            chat_sess_box["ts"] = now_m
+        elif is_ro_chat:
+            tls.chat_ro_ts = now_m
+        else:
+            tls.bg_ts = now_m
 
     def _reset_thread_session(is_chat: bool, is_ro_chat: bool = False):
         if is_chat and not is_ro_chat:
@@ -779,7 +810,16 @@ def patch_account_method(acc: Account):
             else:
                 interval = MIN_REQUEST_INTERVAL
         else:
+            is_send_action = False
             interval = MIN_GET_INTERVAL
+
+        base_timeout = float(acc.requests_timeout or 12.0)
+        if is_readonly_node:
+            req_timeout = (3.5, min(base_timeout, 5.5))
+        elif is_send_action:
+            req_timeout = (3.5, min(base_timeout, 8.0))
+        else:
+            req_timeout = base_timeout
 
         last_exc = None
         for attempt in range(5):
@@ -794,7 +834,7 @@ def patch_account_method(acc: Account):
             req_kw = {
                 "headers": req_headers,
                 "data": payload,
-                "timeout": acc.requests_timeout,
+                "timeout": req_timeout,
                 "proxies": acc.proxy or {},
             }
             try:
@@ -809,9 +849,11 @@ def patch_account_method(acc: Account):
                                 shared_cookies.update(response.cookies)
                         else:
                             response = sess.request(request_method, link, **req_kw)
+                        _touch_thread_session(True, False)
                 elif is_readonly_node:
                     sess = _get_thread_session(True, True)
                     response = sess.request(request_method, link, **req_kw)
+                    _touch_thread_session(True, True)
                 else:
                     with _bg_sem:
                         sess = _get_thread_session(False, False)
@@ -823,9 +865,13 @@ def patch_account_method(acc: Account):
                                 shared_cookies.update(response.cookies)
                         else:
                             response = sess.request(request_method, link, **req_kw)
+                        _touch_thread_session(False, False)
                 if response.status_code in (429, 502, 503, 504) and attempt + 1 < 5:
                     ra = (getattr(response, "headers", None) or {}).get("Retry-After")
-                    delay = (1.5, 3.0, 5.0, 8.0)[attempt]
+                    if is_chat and response.status_code != 429:
+                        delay = (0.4, 0.9, 1.8, 3.0)[attempt]
+                    else:
+                        delay = (1.5, 3.0, 5.0, 8.0)[attempt]
                     try:
                         if ra is not None:
                             delay = max(delay, min(float(ra), 10.0))
@@ -833,6 +879,8 @@ def patch_account_method(acc: Account):
                         pass
                     log.warning("FunPay HTTP %s (%s), пауза %.1f с (попытка %d/5)",
                                 response.status_code, link, delay, attempt + 1)
+                    if response.status_code in (502, 503, 504):
+                        _reset_thread_session(is_chat, is_readonly_node)
                     with lock:
                         ts_box["t"] = max(ts_box["t"], time.monotonic() + delay)
                     time.sleep(delay)
@@ -4310,7 +4358,7 @@ async def _funpay_reply_already_in_chat(chat_id: int, text: str) -> bool:
 
 
 _AUTO_REPLY_RETRY_DELAY = 4.0
-_MANUAL_REPLY_RETRY_DELAY = 3.0
+_MANUAL_REPLY_RETRY_DELAY = 1.2
 _REVIEW_FETCH_RETRY_DELAY = 2.5
 _TRANSIENT_FUNPAY_ERRORS = (
     _requests.exceptions.SSLError,

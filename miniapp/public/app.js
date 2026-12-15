@@ -43,6 +43,8 @@
     topAvatarSig: "",
     activeChatMsgs: [],
     activeChatSig: "",
+    activeChatLoaded: false,
+    activeChatLoadError: "",
     activeChatNote: null,
     analysis: null,
     analysisFilter: "all",
@@ -1523,6 +1525,20 @@
   function renderChatMessages(box, msgs, scrollBottom) {
     if (!box) return;
     if (!msgs.length) {
+      if (!state.activeChatLoaded) {
+        if (state.activeChatLoadError) {
+          box.innerHTML = `<div class="center-msg"><div>⚠️ Не удалось загрузить переписку<br><span class="small muted">${esc(state.activeChatLoadError)}</span></div><button type="button" class="chip-btn primary" id="btn-retry-chat" style="margin-top:10px">↻ Повторить</button></div>`;
+          const rb = $("btn-retry-chat");
+          if (rb) rb.onclick = () => {
+            state.activeChatLoadError = "";
+            renderActive(false, true);
+            refreshActiveChat(true, false, { swr: false, fast: true });
+          };
+        } else {
+          box.innerHTML = `<div class="center-msg">Загружаю переписку...</div>`;
+        }
+        return;
+      }
       box.innerHTML = `<div class="center-msg">Сообщений нет</div>`;
       return;
     }
@@ -1533,8 +1549,21 @@
       else ch.remove();
     });
 
-    let lastSenderKey = null;
     const frag = document.createDocumentFragment();
+    if (!state.activeChatLoaded) {
+      const banner = document.createElement("div");
+      banner.className = "center-msg";
+      banner.style.padding = "8px 12px";
+      banner.style.fontSize = "12.5px";
+      if (state.activeChatLoadError) {
+        banner.innerHTML = `⚠️ История не загружена (${esc(state.activeChatLoadError)}) <button type="button" class="chip-btn" id="btn-retry-chat" style="margin-left:6px;padding:3px 9px;font-size:12px">↻ Повторить</button>`;
+      } else {
+        banner.textContent = "⏳ Загружаю историю переписки…";
+      }
+      frag.appendChild(banner);
+    }
+
+    let lastSenderKey = null;
     msgs.forEach((m, idx) => {
       const midKey = String(m.id || `idx-${idx}`);
       const senderKey = m.is_system ? "sys" : (m.from_me ? "me" : "in");
@@ -1562,6 +1591,12 @@
     });
     existing.forEach((oldNode) => oldNode.remove());
     box.appendChild(frag);
+    const rbTop = $("btn-retry-chat");
+    if (rbTop) rbTop.onclick = () => {
+      state.activeChatLoadError = "";
+      renderActive(false, true);
+      refreshActiveChat(true, false, { swr: false, fast: true });
+    };
     if (prevNearBottom) {
       requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
     }
@@ -1569,7 +1604,7 @@
 
   // Список не изменился — не трогаем DOM: иначе картинки в пузырях мигают на каждом опросе
   function chatSig(msgs) {
-    return msgs.map((m) => `${m.id}|${m.from_me ? 1 : 0}|${m.is_system ? 1 : 0}|${m.text || ""}|${m.image || ""}|${m.time || ""}|${m.pending ? 1 : 0}`).join("\n");
+    return `${state.activeChatLoaded ? 1 : 0}|${state.activeChatLoadError || ""}\n` + msgs.map((m) => `${m.id}|${m.from_me ? 1 : 0}|${m.is_system ? 1 : 0}|${m.text || ""}|${m.image || ""}|${m.time || ""}|${m.pending ? 1 : 0}`).join("\n");
   }
 
   const normTxt = (t) => String(t || "").replace(/\s+/g, " ").trim();
@@ -1580,7 +1615,7 @@
     const out = msgs.slice();
     const now = Date.now();
     const myTexts = new Set(msgs.filter((m) => m.from_me && m.text).slice(-12).map((m) => normTxt(m.text)));
-    state.justSent = state.justSent.filter((j) => now - j.ts < 25000 && !myTexts.has(normTxt(j.text)));
+    state.justSent = state.justSent.filter((j) => (now - j.ts < (j.inFlight ? 55000 : 25000)) && !myTexts.has(normTxt(j.text)));
     state.justSent.forEach((j) => {
       out.push({ id: j.id, from_me: true, text: j.text, time: "отправляется…", pending: true });
     });
@@ -1645,6 +1680,9 @@
     state.justSent = [];
 
     const cachedChat = getCached(`chat:${chatId}`);
+    const hasLocalCache = Boolean(cachedChat && Array.isArray(cachedChat.messages) && cachedChat.messages.length);
+    state.activeChatLoaded = hasLocalCache;
+    state.activeChatLoadError = "";
     const initSub = cachedHit?.online
       ? "🟢 В сети"
       : (cachedHit?.online_status
@@ -1689,11 +1727,12 @@
         inp.value = "";
         resizeInp();
         // Сразу показываем своё сообщение, не ждём ответа сервера
-        const j = { id: `local-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`, text: txt, ts: Date.now() };
+        const j = { id: `local-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`, text: txt, ts: Date.now(), inFlight: true };
         state.justSent.push(j);
         renderActive(true, true);
         try {
           const sentRes = await api(`/api/chats/${chatId}/messages`, { method: "POST", body: { text: txt }, timeout: 45000 });
+          j.inFlight = false;
           haptic("ok");
           const cMsg = sentRes && sentRes.message;
           if (cMsg && state.activeChatId === chatId) {
@@ -1705,16 +1744,30 @@
               state.activeChatMsgs = [...arr, cMsg];
             }
             renderActive(true, true);
-            refreshActiveChat(false, true);
+            refreshActiveChat(!state.activeChatLoaded, true);
           } else {
             await refreshActiveChat(true);
           }
         } catch (e) {
+          j.inFlight = false;
+          // Перед откатом проверяем, не дошло ли сообщение до FunPay при таймауте прокси
+          let delivered = false;
+          try {
+            const checkData = await refreshActiveChat(false, true, { swr: false, fast: true });
+            const msgsAfter = (checkData && Array.isArray(checkData.messages)) ? checkData.messages : state.activeChatMsgs;
+            delivered = (msgsAfter || []).slice(-6).some((m) => m.from_me && normTxt(m.text) === normTxt(txt));
+          } catch (_) {}
           state.justSent = state.justSent.filter((x) => x !== j);
-          inp.value = txt;
-          resizeInp();
-          haptic("err");
-          toast(`⚠️ ${e.message}`);
+          if (delivered) {
+            haptic("ok");
+          } else {
+            if (!inp.value.trim()) {
+              inp.value = txt;
+              resizeInp();
+            }
+            haptic("err");
+            toast(`⚠️ ${e.message}`);
+          }
           renderActive(true, true);
         }
       }
@@ -1791,19 +1844,32 @@
     };
 
     const chatOpenToken = (state.chatOpenSeq = (state.chatOpenSeq || 0) + 1);
-    const hasLocalCache = Boolean(cachedChat && Array.isArray(cachedChat.messages) && cachedChat.messages.length);
     if (hasLocalCache) {
       state.activeChatMsgs = cachedChat.messages;
       renderActive(true, true);
     }
 
-    const firstRes = await refreshActiveChat(!hasLocalCache, hasLocalCache, { swr: !hasLocalCache, fast: true, token: chatOpenToken });
+    // Открытый чат начинает живой опрос сразу, не дожидаясь первого ответа (чтобы при сбое не зависал на 28 с)
+    state.chatInitInFlight = chatOpenToken;
+    startLiveRefresh(
+      () => refreshActiveChat(!state.activeChatLoaded, state.activeChatLoaded, { fast: true }),
+      LIVE.chat,
+      () => Boolean(state.chatFetchInFlight || state.chatInitInFlight === chatOpenToken),
+      () => state.activeChatId === chatId
+    );
+
+    const firstRes = await refreshActiveChat(!hasLocalCache, hasLocalCache, { swr: !hasLocalCache, fast: true, token: chatOpenToken, timeoutMs: hasLocalCache ? 16000 : 12000 });
+    if (state.chatInitInFlight === chatOpenToken) state.chatInitInFlight = 0;
     if (state.activeChatId !== chatId || state.chatOpenSeq !== chatOpenToken) return;
     if (firstRes && firstRes.stale) {
       refreshActiveChat(true, true, { swr: false, fast: true, token: chatOpenToken });
+    } else if (!firstRes && !state.activeChatLoaded) {
+      setTimeout(() => {
+        if (state.activeChatId === chatId && state.chatOpenSeq === chatOpenToken && !state.activeChatLoaded && !state.chatFetchInFlight) {
+          refreshActiveChat(true, false, { swr: false, fast: true, token: chatOpenToken, timeoutMs: 16000 });
+        }
+      }, 700);
     }
-    // Открытый чат обновляется вживую каждые 3 сек без пересечения с идущим запросом
-    startLiveRefresh(() => refreshActiveChat(false, true, { fast: true }), LIVE.chat, () => Boolean(state.chatFetchInFlight), () => state.activeChatId === chatId);
   }
 
   // ---- Прикреплённые фото: панель предпросмотра над полем ввода ----
@@ -1971,15 +2037,18 @@
     const swr = Boolean(opts && opts.swr);
     const fast = opts && opts.fast !== undefined ? Boolean(opts.fast) : true;
     const openTok = opts && opts.token;
+    const reqTimeout = Number((opts && opts.timeoutMs) || (silent ? 16000 : 22000));
     const qsParts = [];
     if (fast) qsParts.push("fast=1");
     if (swr) qsParts.push("swr=1");
     const qStr = qsParts.length ? `?${qsParts.join("&")}` : "";
     if (!swr) state.chatFetchInFlight = (state.chatFetchInFlight || 0) + 1;
     try {
-      const data = await api(`/api/chats/${cid}/messages${qStr}`, { timeout: silent ? 18000 : 28000 });
+      const data = await api(`/api/chats/${cid}/messages${qStr}`, { timeout: reqTimeout });
       if (state.activeChatId !== cid) return null;
       if (openTok && state.chatOpenSeq && openTok !== state.chatOpenSeq) return null;
+      state.activeChatLoaded = true;
+      state.activeChatLoadError = "";
       state.activeChatName = data.chat_name || state.activeChatName;
       if (data.avatar) state.activeChatAvatar = data.avatar;
       const avSig = `${state.activeChatName}|${state.activeChatAvatar || ""}`;
@@ -2034,6 +2103,13 @@
       renderActive(scrollBottom || hasNewMsg);
       return data;
     } catch (e) {
+      if (state.activeChatId === cid && !state.activeChatLoaded) {
+        state.activeChatLoadError = e.message || "Ошибка сети";
+        if (topSub && topSub.textContent === "Обновляю...") topSub.textContent = "⚠️ Нет ответа • повторяю...";
+        renderActive(false, true);
+      } else if (state.activeChatId === cid && topSub && topSub.textContent === "Обновляю...") {
+        topSub.textContent = "FunPay чат";
+      }
       if (!silent && !state.activeChatMsgs.length) toast(`⚠️ ${e.message}`);
       return null;
     } finally {

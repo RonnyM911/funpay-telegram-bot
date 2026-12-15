@@ -864,7 +864,7 @@ class MiniAppServer:
 
     async def _prewarm(self):
         """Поэтапный тихий прогрев всех тяжёлых экранов (чаты, баланс, профиль, лоты, заказы, финансы, тикеты)."""
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(1.0)
         try:
             acc = self._acc()
             if not acc:
@@ -872,12 +872,12 @@ class MiniAppServer:
             await self._load_balance_cached(force=False)
             raw_chats = await self._cached("chats_list", 4.0, self._load_chats_raw)
             if raw_chats:
-                self._schedule_prefetch_top_chats(raw_chats, limit=6)
-            await asyncio.sleep(1.0)
+                self._schedule_prefetch_top_chats(raw_chats, limit=10)
+            await asyncio.sleep(2.5)
             await self._api_profile(False)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.0)
             await self._cached("sells:None:", 20.0, lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, None, None))
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.0)
             await self._api_finance(False)
             await asyncio.sleep(1.5)
             await self._api_tickets_list(False)
@@ -930,7 +930,7 @@ class MiniAppServer:
             413: "Payload Too Large", 500: "Internal Server Error", 502: "Bad Gateway",
         }.get(status, "OK")
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
-        conn_hdr = "Connection: keep-alive\r\nKeep-Alive: timeout=45, max=200\r\n" if keep_alive else "Connection: close\r\n"
+        conn_hdr = "Connection: keep-alive\r\nKeep-Alive: timeout=60, max=200\r\n" if keep_alive else "Connection: close\r\n"
         head = (
             f"HTTP/1.1 {status} {reason}\r\n"
             f"Content-Type: application/json; charset=utf-8\r\n"
@@ -946,7 +946,7 @@ class MiniAppServer:
         try:
             while req_count < 200:
                 try:
-                    raw_line = await asyncio.wait_for(reader.readline(), timeout=45.0 if req_count > 0 else 15.0)
+                    raw_line = await asyncio.wait_for(reader.readline(), timeout=65.0 if req_count > 0 else 15.0)
                 except asyncio.TimeoutError:
                     if req_count > 0:
                         return
@@ -1604,7 +1604,7 @@ class MiniAppServer:
                 continue
             items.append(row)
         if self._server is not None and not query and flt in ("all", "unread", "open"):
-            self._schedule_prefetch_top_chats(raw_chats, limit=6)
+            self._schedule_prefetch_top_chats(raw_chats, limit=8)
         return {"chats": items, "unread_total": unread_total, "escalated_total": esc_total}
 
     # ---- Заметки и метки продавца ----
