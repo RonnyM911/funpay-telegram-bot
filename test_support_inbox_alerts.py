@@ -3008,5 +3008,245 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
             )
 
 
+class ReviewDisputeAutoTicketTests(unittest.TestCase):
+    def _make_msg(self, author_id, author, text, ts, is_system=False, image_link=""):
+        from types import SimpleNamespace
+        import datetime
+        dt_s = datetime.datetime.fromtimestamp(ts, bot.MSK_TZ).strftime("%d.%m.%Y, %H:%M")
+        raw_html = f'<div class="chat-msg-date" title="{dt_s}">{dt_s}</div>'
+        mtype = bot.enums.MessageTypes.ORDER_PURCHASED if is_system else bot.enums.MessageTypes.NON_SYSTEM
+        return SimpleNamespace(
+            id=int(ts),
+            author_id=author_id,
+            author=author,
+            text=text,
+            html=raw_html,
+            type=mtype,
+            image_link=image_link,
+        )
+
+    def test_schedule_and_active_dispute_postpones_by_one_hour(self):
+        from types import SimpleNamespace
+        now = 1_800_000_000.0
+        fake_acc = SimpleNamespace(
+            id=100,
+            username="Salomen3000",
+            get_order=lambda oid: SimpleNamespace(
+                id=oid,
+                status="PAID",
+                short_description="EKB | БЕЗ ПРИВЯЗОК",
+                review=SimpleNamespace(stars=1, text="аккаунт в бане", reply=""),
+            ),
+            get_chat_history_full=lambda cid, buyer: [
+                self._make_msg(200, buyer, "не заходит", now - 600),  # 10 мин назад -> спор ещё идёт
+            ],
+        )
+        orig_rem = dict(bot.reminders_last)
+        try:
+            bot.reminders_last.clear()
+            with (
+                patch.object(bot, "acc", fake_acc),
+                patch.object(bot, "REVIEW_TICKET_AUTO", True),
+                patch.object(bot, "REVIEW_TICKET_DELAY_SEC", 3600.0),
+                patch.object(bot, "_save_reminders"),
+                patch.object(bot, "_support_session", return_value=(SimpleNamespace(), lambda h: None)),
+                patch.object(bot, "_find_any_ticket_for_order", return_value=None),
+                patch.object(bot, "_llm_post_review_analyst") as m_llm,
+                patch.object(bot.time, "time", return_value=now),
+            ):
+                bot._schedule_review_dispute_watch("ABC12345", 555, "BuyerX", 1, "аккаунт в бане")
+                rec = bot._review_disputes_store()["ABC12345"]
+                self.assertEqual(rec["status"], "watching")
+                self.assertAlmostEqual(rec["next_check_at"], now + 3600.0, delta=5.0)
+
+                st, note, _ = bot._evaluate_review_dispute_sync("ABC12345", rec)
+                self.assertEqual(st, "watching")
+                self.assertEqual(note, "")
+                m_llm.assert_not_called()
+                self.assertGreaterEqual(rec["next_check_at"], now + 3000.0)
+
+                # Покупатель поднял оценку до 5★ -> снимается с контроля
+                bot._schedule_review_dispute_watch("ABC12345", 555, "BuyerX", 5, "всё ок")
+                self.assertEqual(rec["status"], "resolved")
+        finally:
+            bot.reminders_last.clear()
+            bot.reminders_last.update(orig_rem)
+
+    def test_wait_proof_48h_then_submits_topic_203_ticket_without_duplicates(self):
+        import json
+        from types import SimpleNamespace
+        t0 = 1_800_000_000.0
+        now_quiet = t0 + 7200.0  # прошло 2 часа тишины
+        msgs_box = [
+            self._make_msg(100, "Salomen3000", "Ник: Test_Acc | Пароль: 123", t0 - 120),
+            self._make_msg(200, "BuyerBad", "аккаунт в бане", t0),
+        ]
+        sent_chat_msgs = []
+        created_posts = []
+
+        class FakeResp:
+            def __init__(self, status_code=200, text=""):
+                self.status_code = status_code
+                self.content = text.encode("utf-8")
+                self.text = text
+
+        class FakeSess:
+            def __init__(self):
+                self.headers = {}
+
+            def get(self, url, timeout=15):
+                if url.endswith("/tickets"):
+                    return FakeResp(200, '<a href="/tickets/999001">999001</a>')
+                if url.endswith("/tickets/new/1"):
+                    return FakeResp(200, '<input type="hidden" name="ticket[_token]" value="tok_xyz">')
+                if "/tickets/999001" in url:
+                    return FakeResp(200, "<body>Номер заказа OTHER111 Тема заявки Покупатель забыл подтвердить заказ</body>")
+                return FakeResp(200, "")
+
+            def post(self, url, data=None, timeout=15):
+                created_posts.append((url, dict(data or {})))
+                return FakeResp(200, "{}")
+
+        fake_acc = SimpleNamespace(
+            id=100,
+            username="Salomen3000",
+            get_order=lambda oid: SimpleNamespace(
+                id=oid,
+                status="PAID",
+                short_description="EKB | БЕЗ ПРИВЯЗОК",
+                review=SimpleNamespace(stars=1, text="аккаунт в бане", reply=""),
+            ),
+            get_chat_history_full=lambda cid, buyer: list(msgs_box),
+        )
+        long_ticket = (
+            "Здравствуйте!\n\n"
+            "По заказу #ORD77788 покупатель BuyerBad оставил отзыв 1★ без доказательств. "
+            "Продавец запросил скриншот/видео в чате, прошло более 48 часов, ответа нет. "
+            "Прошу рассмотреть переписку и удалить необъективный отзыв к заказу #ORD77788. Спасибо!"
+        )
+
+        orig_rem = dict(bot.reminders_last)
+        try:
+            bot.reminders_last.clear()
+            bot._review_disputes_store()["ORD77788"] = {
+                "oid": "ORD77788",
+                "chat_id": 777,
+                "buyer": "BuyerBad",
+                "stars": 1,
+                "review_text": "аккаунт в бане",
+                "created_at": t0,
+                "updated_at": t0,
+                "next_check_at": now_quiet,
+                "last_msg_sig": "",
+                "last_msg_ts": t0,
+                "proof_requested_at": 0.0,
+                "proof_request_sent_by_bot": False,
+                "notified_wait_48h": False,
+                "status": "watching",
+                "ticket_id": None,
+                "vision_cache": {},
+            }
+            rec = bot._review_disputes_store()["ORD77788"]
+            fake_sess = FakeSess()
+
+            # 1) Первая проверка -> wait_proof_48h, ИИ просит доказательства в чат
+            with (
+                patch.object(bot, "acc", fake_acc),
+                patch.object(bot, "LLM_ENABLED", 1),
+                patch.object(bot, "REVIEW_TICKET_DELAY_SEC", 3600.0),
+                patch.object(bot, "REVIEW_TICKET_PROOF_WAIT_SEC", 48 * 3600.0),
+                patch.object(bot, "_save_reminders"),
+                patch.object(bot, "_support_session", return_value=(fake_sess, lambda h: None)),
+                patch.object(bot, "send_funpay_message", side_effect=lambda cid, txt, is_ai=False: sent_chat_msgs.append((cid, txt, is_ai))),
+                patch.object(
+                    bot,
+                    "_llm_post_review_analyst",
+                    return_value=json.dumps({
+                        "action": "wait_proof_48h",
+                        "reason": "покупатель не прислал скрин, нужен запрос и ожидание 48 ч",
+                        "proof_already_requested": False,
+                        "proof_request_msg": "Здравствуйте! Пришлите, пожалуйста, скриншот окна блокировки с ником и сервером EKB для проверки.",
+                        "ticket_body": "",
+                    }),
+                ),
+                patch.object(bot.time, "time", return_value=now_quiet),
+            ):
+                st, note, _ = bot._evaluate_review_dispute_sync("ORD77788", rec)
+                self.assertEqual(st, "waiting_proof_48h")
+                self.assertEqual(len(sent_chat_msgs), 1)
+                self.assertIn("48 ч", note)
+
+            # 2) Через 10 часов тишины (меньше 48 ч) -> LLM НЕ вызывается повторно
+            with (
+                patch.object(bot, "acc", fake_acc),
+                patch.object(bot, "REVIEW_TICKET_DELAY_SEC", 3600.0),
+                patch.object(bot, "REVIEW_TICKET_PROOF_WAIT_SEC", 48 * 3600.0),
+                patch.object(bot, "_save_reminders"),
+                patch.object(bot, "_support_session", return_value=(fake_sess, lambda h: None)),
+                patch.object(bot, "_llm_post_review_analyst") as m_llm_mid,
+                patch.object(bot.time, "time", return_value=now_quiet + 10 * 3600),
+            ):
+                st2, note2, _ = bot._evaluate_review_dispute_sync("ORD77788", rec)
+                self.assertEqual(st2, "waiting_proof_48h")
+                self.assertEqual(note2, "")
+                m_llm_mid.assert_not_called()
+
+            # 3) Через 49 часов -> умная модель решает submit_ticket -> POST topic 203!
+            with (
+                patch.object(bot, "acc", fake_acc),
+                patch.object(bot, "REVIEW_TICKET_DELAY_SEC", 3600.0),
+                patch.object(bot, "REVIEW_TICKET_PROOF_WAIT_SEC", 48 * 3600.0),
+                patch.object(bot, "_save_reminders"),
+                patch.object(bot, "_support_session", return_value=(fake_sess, lambda h: None)),
+                patch.object(bot, "_ticket_list_ids", side_effect=[{999001}, {999001, 1690001}]),
+                patch.object(
+                    bot,
+                    "_llm_post_review_analyst",
+                    return_value=json.dumps({
+                        "action": "submit_ticket",
+                        "reason": "покупатель 48 ч не предоставил доказательств",
+                        "proof_already_requested": True,
+                        "proof_request_msg": "",
+                        "ticket_body": long_ticket,
+                    }),
+                ),
+                patch.object(bot.time, "time", return_value=now_quiet + 49 * 3600),
+            ):
+                st3, note3, btns3 = bot._evaluate_review_dispute_sync("ORD77788", rec)
+                self.assertEqual(st3, "ticket_created")
+                self.assertEqual(rec["ticket_id"], 1690001)
+                self.assertIn("1690001", note3)
+                self.assertTrue(btns3)
+                self.assertEqual(len(created_posts), 1)
+                self.assertEqual(created_posts[0][1]["ticket[fields][5]"], "203")
+                self.assertEqual(created_posts[0][1]["ticket[fields][2]"], "ORD77788")
+        finally:
+            bot.reminders_last.clear()
+            bot.reminders_last.update(orig_rem)
+
+    def test_review_analyst_uses_smarter_gemini_model_with_medium_reasoning(self):
+        from types import SimpleNamespace
+        seen = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            seen.append((url, (json or {}).get("model"), (json or {}).get("reasoning_effort"), timeout))
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: {"choices": [{"message": {"content": '{"action":"wait_more","reason":"ok"}'}}]},
+            )
+
+        with (
+            patch.object(bot, "GEMINI_API_KEY", "AQ.TestKey"),
+            patch.object(bot, "GEMINI_REVIEW_MODEL", "gemini-3.5-flash"),
+            patch.object(bot._requests, "post", side_effect=fake_post),
+        ):
+            out = bot._llm_post_review_analyst([{"role": "user", "content": "test"}])
+            self.assertIn("wait_more", out)
+            self.assertEqual(seen[0][1], "gemini-3.5-flash")
+            self.assertEqual(seen[0][2], "medium")
+            self.assertEqual(seen[0][3], (8, 45))
+
+
 if __name__ == "__main__":
     unittest.main()
