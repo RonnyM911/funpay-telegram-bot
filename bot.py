@@ -37,6 +37,7 @@ import re
 from urllib.parse import urljoin, urlsplit
 import sys
 import threading
+import ssl
 import time
 from logging.handlers import RotatingFileHandler
 
@@ -704,26 +705,49 @@ _lock_owned = False
 
 _chat_lock = threading.Lock()
 _bg_lock = threading.Lock()
-_bg_sem = threading.BoundedSemaphore(4)
+_bg_sem = threading.BoundedSemaphore(2)
 _last_chat_ts = {"t": 0.0}
 _last_bg_ts = {"t": 0.0}
 MIN_REQUEST_INTERVAL = 0.7  # сек между POST /runner/ (антифлуд FunPay)
-MIN_GET_INTERVAL = 0.08     # сек между фоновыми GET-ами (параллельный пул до 4 воркеров без очередей на 50+ запросов)
+MIN_GET_INTERVAL = 0.16     # сек между фоновыми GET-ами (без шторма новых TLS-хендшейков к FunPay)
+
+
+class _FunPayTLSAdapter(_requests.adapters.HTTPAdapter):
+    """Общий пул keep-alive сокетов с терпимым OpenSSL 3.x контекстом (без ложного SSLEOFError)."""
+
+    def __init__(self, ssl_ctx: ssl.SSLContext, *args, **kwargs):
+        self._ssl_ctx = ssl_ctx
+        super().__init__(*args, **kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["ssl_context"] = self._ssl_ctx
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, *args, **kwargs):
+        kwargs["ssl_context"] = self._ssl_ctx
+        return super().proxy_manager_for(*args, **kwargs)
 
 
 def patch_account_method(acc: Account):
-    # Три канала: чат-отправка/поллер под lock, read-only история чата по thread-local keep-alive
-    # и thread-local сессия для фона, с общим CookieJar и ретраем SSLEOFError
+    # Три канала: чат-отправка/поллер, read-only история чата и фоновый пул — на двух
+    # общих потокобезопасных HTTPAdapter-пулах, чтобы потоки переиспользовали TLS-сессии и сокеты.
     ua = acc.user_agent or DEFAULT_UA
     shared_cookies = _requests.cookies.RequestsCookieJar()
     shared_cookies.set("golden_key", acc.golden_key, domain="funpay.com")
+    tls_ctx = ssl.create_default_context()
+    tls_ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    try:
+        tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    except Exception:
+        pass
+    chat_adapter = _FunPayTLSAdapter(tls_ctx, pool_connections=6, pool_maxsize=6)
+    bg_adapter = _FunPayTLSAdapter(tls_ctx, pool_connections=4, pool_maxsize=4)
     tls = threading.local()
     chat_io_lock = threading.Lock()
     chat_sess_box = {"sess": None, "ts": 0.0}
 
-    def _new_session() -> _requests.Session:
+    def _new_session(adapter: _requests.adapters.HTTPAdapter) -> _requests.Session:
         sess = _requests.Session()
-        adapter = _requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
         sess.headers["user-agent"] = ua
@@ -731,67 +755,29 @@ def patch_account_method(acc: Account):
         return sess
 
     def _get_thread_session(is_chat: bool, is_ro_chat: bool = False) -> _requests.Session:
-        now_m = time.monotonic()
         if is_chat and not is_ro_chat:
-            sess = chat_sess_box["sess"]
-            if sess is not None and (now_m - chat_sess_box["ts"]) >= 14.0:
-                try:
-                    sess.close()
-                except Exception:
-                    pass
-                sess = None
-                chat_sess_box["sess"] = None
-            if sess is None:
-                sess = _new_session()
-                chat_sess_box["sess"] = sess
-            chat_sess_box["ts"] = now_m
-            return sess
+            if chat_sess_box["sess"] is None:
+                chat_sess_box["sess"] = _new_session(chat_adapter)
+            return chat_sess_box["sess"]
         attr = "chat_ro_sess" if is_ro_chat else "bg_sess"
-        ts_attr = "chat_ro_ts" if is_ro_chat else "bg_ts"
-        max_idle = 14.0 if is_ro_chat else 25.0
         sess = getattr(tls, attr, None)
-        last_t = getattr(tls, ts_attr, 0.0)
-        if sess is not None and (now_m - last_t) >= max_idle:
-            try:
-                sess.close()
-            except Exception:
-                pass
-            sess = None
-            setattr(tls, attr, None)
         if sess is None:
-            sess = _new_session()
+            sess = _new_session(chat_adapter if is_ro_chat else bg_adapter)
             setattr(tls, attr, sess)
-        setattr(tls, ts_attr, now_m)
         return sess
 
     def _touch_thread_session(is_chat: bool, is_ro_chat: bool = False):
-        now_m = time.monotonic()
         if is_chat and not is_ro_chat:
-            chat_sess_box["ts"] = now_m
-        elif is_ro_chat:
-            tls.chat_ro_ts = now_m
-        else:
-            tls.bg_ts = now_m
+            chat_sess_box["ts"] = time.monotonic()
 
     def _reset_thread_session(is_chat: bool, is_ro_chat: bool = False):
+        # При shared HTTPAdapter не закрываем общий пул на чужих потоках — достаточно сбросить ссылку
         if is_chat and not is_ro_chat:
             with chat_io_lock:
-                sess = chat_sess_box["sess"]
                 chat_sess_box["sess"] = None
-            if sess is not None:
-                try:
-                    sess.close()
-                except Exception:
-                    pass
             return
         attr = "chat_ro_sess" if is_ro_chat else "bg_sess"
-        sess = getattr(tls, attr, None)
-        if sess is not None:
-            try:
-                sess.close()
-            except Exception:
-                pass
-            setattr(tls, attr, None)
+        setattr(tls, attr, None)
 
     def method(request_method, api_method, headers, payload,
                exclude_phpsessid=False, raise_not_200=False):
@@ -891,10 +877,9 @@ def patch_account_method(acc: Account):
                 if isinstance(e, _requests.exceptions.ReadTimeout) and request_method.lower() != "get":
                     raise
                 last_exc = e
-                _reset_thread_session(is_chat, is_readonly_node)
                 if attempt + 1 >= 5:
                     raise
-                time.sleep((0.6, 1.5, 3.0, 5.0)[attempt])
+                time.sleep(((0.25, 0.6, 1.2, 2.0) if is_chat else (0.6, 1.5, 3.0, 5.0))[attempt])
         else:
             raise last_exc
 
@@ -1129,6 +1114,25 @@ def patch_account_parsers(acc: Account):
             pass  # не JSON — считаем успехом, если код 200
         return response
 
+    def patched_request_chats() -> list[types.ChatShortcut]:
+        r = acc.method("get", "chat/", {"accept": "text/html"}, {}, raise_not_200=True)
+        raw_html = r.content.decode("utf-8", "replace")
+        parser = BeautifulSoup(raw_html, "html.parser")
+        chats_objs = []
+        for msg in parser.find_all("a", {"class": "contact-item"})[:60]:
+            cid_s = msg.get("data-id") or ""
+            if not cid_s.isdigit():
+                continue
+            chat_id = int(cid_s)
+            msg_el = msg.find("div", {"class": "contact-item-message"})
+            last_msg_text = msg_el.get_text(" ", strip=True) if msg_el else ""
+            unread = "unread" in (msg.get("class") or [])
+            nm_el = msg.find("div", {"class": "media-user-name"})
+            chat_with = nm_el.get_text(" ", strip=True) if nm_el else f"Chat #{chat_id}"
+            chats_objs.append(types.ChatShortcut(chat_id, chat_with, last_msg_text, unread, str(msg)))
+        return chats_objs
+
+    acc.request_chats = patched_request_chats
     acc.get_lot_fields = patched_get_lot_fields
     acc.save_lot = patched_save_lot
 
@@ -11744,7 +11748,7 @@ def _schedule_stats_refresh(delay: float = 1.2):
 async def stats_refresh_loop():
     """Каждые 45 секунд держит кэш /stats, /top и RAM-профиль Mini App горячим (инкрементально за 1 страницу),
     чтобы вкладка «Профиль» открывалась за ~0 мс и пушила свежие цифры в реальном времени без ручного клика."""
-    await asyncio.sleep(3.5)
+    await asyncio.sleep(20.0)
     while True:
         try:
             _invalidate_stats_cache(keep_raw=True)
@@ -11756,7 +11760,7 @@ async def stats_refresh_loop():
                 _webapp_server._invalidate("profile", "balance")
         except Exception as e:
             log.debug("Фоновый цикл /stats: %s", e)
-        await asyncio.sleep(45.0)
+        await asyncio.sleep(90.0)
 
 
 def _collect_missed_paid_orders_sync(max_age_sec: float = 1200.0) -> list:

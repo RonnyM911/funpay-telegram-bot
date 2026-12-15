@@ -864,26 +864,27 @@ class MiniAppServer:
 
     async def _prewarm(self):
         """Поэтапный тихий прогрев всех тяжёлых экранов (чаты, баланс, профиль, лоты, заказы, финансы, тикеты)."""
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(2.5)
         try:
             acc = self._acc()
             if not acc:
                 return
-            await self._load_balance_cached(force=False)
-            raw_chats = await self._cached("chats_list", 4.0, self._load_chats_raw)
+            raw_chats = await self._cached_swr("chats_list", 5.0, 300.0, self._load_chats_raw, force=False)
             if raw_chats:
-                self._schedule_prefetch_top_chats(raw_chats, limit=10)
-            await asyncio.sleep(2.5)
+                self._schedule_prefetch_top_chats(raw_chats, limit=6)
+            await asyncio.sleep(5.0)
+            await self._load_balance_cached(force=False)
+            await asyncio.sleep(3.0)
             await self._api_profile(False)
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(3.0)
             await self._cached("sells:None:", 20.0, lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, None, None))
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(2.5)
             await self._api_finance(False)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.5)
             await self._api_tickets_list(False)
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(4.0)
             await self._cached("all_lots_br", 120.0, lambda: self._load_all_lots_safe(only_br=True))
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(4.0)
             await self._api_chats_analysis(False, False)
         except Exception as e:
             log.debug("MiniApp prewarm skipped: %s", e)
@@ -1486,7 +1487,7 @@ class MiniAppServer:
     )
 
     async def _api_chats(self, query: str, flt: str, force: bool) -> dict:
-        raw_chats = await self._cached("chats_list", 2.5, self._load_chats_raw, force=force)
+        raw_chats = await self._cached_swr("chats_list", 5.0, 300.0, self._load_chats_raw, force=force)
         now = time.time()
         esc_map = self.ctx.get("_ai_escalated", {})
         pause_map = self.ctx.get("_ai_manual_pause_until", {})
