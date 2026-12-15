@@ -9248,9 +9248,13 @@ def _ai_match_lots_reply(
             r"(?:ещ[её]\s+(?:прода[её]\w*|актуальн\w*|есть|не\s+продан\w*)|"
             r"не\s+продан[аоы]?|"
             r"прода[её](?:тся|шь|те)|"
-            r"(?:в\s+продаж[еу]|в\s+наличи[ие]|актуальн\w*|можно\s+(?:купить|брать)|свобод(?:ен|но|на))|"
+            r"(?:в\s+продаж[еу]|в\s+наличи[ие]|актуальн\w*|можно\s+(?:купить|брать|оплат\w*|оплачивать|заказ\w*)|"
+            r"мог[ую]\s+(?:оплат\w*|оплачивать|покуп\w*|куп\w*|брать)|"
+            r"оплач\w*\s+можно|оплатить\s+можно|"
+            r"(?:ты|вы|продавец)\s+(?:тут|здесь|на\s+месте|онлайн)|"
+            r"автовыдача\s+(?:работа\w*|ворк\w*)|сразу\s+(?:выдаст|прид[её]т|приходит)|свобод(?:ен|но|на))|"
             r"есть\s+ли\b|"
-            r"(?:still\s+(?:available|for\s+sale)|not\s+sold))",
+            r"(?:still\s+(?:available|for\s+sale)|not\s+sold|can\s+i\s+(?:buy|pay)))",
             txt,
             re.I,
         )
@@ -9417,11 +9421,14 @@ _RE_BUYER_WHERE_LOOT = re.compile(
     re.I,
 )
 _RE_BUYER_MISSING_ASSETS = re.compile(
-    r"(?:нет\s+(?:денег|вирт|баланс\w*|имуществ\w*|имущк\w*|машин\w*|тачк\w*)|меньше\s+(?:денег|вирт|баланс\w*|лвл|уровн\w*)|"
-    r"где\s+(?:мо[ияй]\s+)?(?:машин\w*|тачк\w*|авто\w*|имуществ\w*|имущк\w*|деньг\w*|вирт\w*|баланс\w*|вещи|скин\w*|наград\w*)|"
+    r"(?:нет[у]?\s+(?:[а-яё]{1,10}\s+){0,2}(?:денег|вирт\w*|баланс\w*|опыт\w*|xp|хп|лвл\w*|уровн\w*|имуществ\w*|имущк\w*|машин\w*|тачк\w*)|"
+    r"(?:денег|вирт\w*|баланс\w*|опыт\w*|xp|хп|имуществ\w*|имущк\w*|машин\w*|тачк\w*)\s+(?:[а-яё]{1,10}\s+){0,2}нет[у]?|"
+    r"меньше\s+(?:денег|вирт|баланс\w*|лвл|уровн\w*)|"
+    r"(?:^|\b)(?:1|перв(?:ый|ом)|2|втор(?:ой|ом))\s*(?:лвл\w*|уров\w*)|"
+    r"где\s+(?:мо[ияй]\s+)?(?:машин\w*|тачк\w*|авто\w*|имуществ\w*|имущк\w*|деньг\w*|вирт\w*|баланс\w*|опыт\w*|вещи|скин\w*|наград\w*)|"
     r"пуст(?:ой|о)\s+(?:баланс|акк)|(?:там|в\s+добыч\w*)\s+(?:пусто|н[еи]чего\s+нет[у]?|нет[у]?\s+н[еи]чего)|"
     r"^(?:там\s+)?(?:нет[у]?\s+н[еи]чего|н[еи]чего\s+нет[у]?|пусто)[!.\s]*$|"
-    r"не\s+хватает\s+(?:денег|баланс|лвл|имущ)|другой\s+(?:сервер|лвл|уровень)|не\s+тот\s+акк)",
+    r"не\s+хватает\s+(?:денег|баланс\w*|опыт\w*|лвл\w*|уров\w*|имущ\w*)|другой\s+(?:сервер|лвл|уровень)|не\s+тот\s+акк)",
     re.I,
 )
 _RE_ORDER_PROBLEM_HINT = re.compile(
@@ -10288,21 +10295,51 @@ def _ai_route_by_rules(
         )
         return f"{tag} {body}", False, "как открыть Добычу (Планшет)"
 
-    # 8.5. Вопрос после покупки про баланс / уровень / имущество / «там ничего нет»
+    # 8.5. Вопрос после покупки про баланс / уровень / опыт / имущество / «там ничего нет»
     if _RE_BUYER_MISSING_ASSETS.search(txt):
-        if gave_loot_hint:
+        already_checked_loot = bool(re.search(r"(?:там\b|добыч|посмотрел|проверил|наград|пусто)", txt, re.I))
+        is_wrong_spec = bool(re.search(r"(?:другой\s+(?:сервер|лвл|уровень)|не\s+тот\s+акк)", txt, re.I))
+        if gave_loot_hint and already_checked_loot:
             body = (
                 "Got it — since 'Loot/Rewards' (Tablet → «Добыча») is also empty, please upload a video from the moment of purchase (showing login and empty «Добыча») or a screenshot to YouTube / Google Drive and send the link here — calling the seller now!"
                 if is_en else
                 "Понял, раз в разделе «Добыча» (Планшет → «Добыча») тоже пусто — запишите или залейте видео с момента покупки (где виден вход и пустая «Добыча») на YouTube, Google Диск или Яндекс Диск и скиньте ссылку сюда, уже зову продавца!"
             )
             return f"{tag} {body}", True, "повторное уточнение по добыче"
+        if is_wrong_spec:
+            body = (
+                "Open Tablet → «Добыча» first; if the account really doesn't match the server/level from the order, send a screenshot or video from purchase here — calling the seller!"
+                if is_en else
+                "Проверь Планшет → раздел «Добыча» (опыт и вирты часто там). Если данные аккаунта всё равно не совпадают с заказом — скинь скриншот или видео входа сюда в чат, уже позвал продавца!"
+            )
+            return f"{tag} {body}", True, "несовпадение параметров аккаунта"
         body = (
-            "Open your in-game Tablet → 'Loot/Rewards' («Добыча») first — currency, XP and items are often stored there! If it's empty or something doesn't match, upload a video from the moment of purchase (showing login and «Добыча») to YouTube / Google Drive and send the link here — calling the seller now!"
+            "Open your in-game Tablet → 'Loot/Rewards' («Добыча») first — currency, XP for level, and items are stored there! If it's still empty after checking «Добыча», send a screenshot or video from purchase here and I'll call the seller!"
             if is_en else
-            "Проверь сначала Планшет → раздел «Добыча» (Награды) в игре — вирты, XP для уровня и вещи обычно лежат там! Если там пусто или данные не совпадают — залей видео с момента покупки (с проверкой входа и «Добычи») на YouTube, Google Диск или Яндекс Диск (доступ по ссылке) и отправь сюда в чат, я позвал продавца!"
+            "Проверь сначала в игре Планшет → раздел «Добыча» (Награды) — вирты, опыт (XP) для уровня и вещи лежат там! Если проверили «Добычу» и там всё равно пусто — напишите сюда (желательно со скрином или видео проверки «Добычи»), сразу позову продавца!"
         )
-        return f"{tag} {body}", True, "вопрос по балансу/уровню/имуществу"
+        return f"{tag} {body}", False, "подсказка проверить Добычу без лишнего вызова продавца"
+
+    # 8.55. Банальные вопросы про смену пароля / PIN и как зайти / где данные (без жалоб/ошибок)
+    if not _RE_BUYER_DISPUTE.search(txt) and not _RE_BUYER_LOGIN_ERROR.search(txt):
+        if re.search(r"(?:смен\w*|помен\w*|измен\w*)\s+парол|(?:поставить|сделать|сменить)\s+пин", txt, re.I):
+            body = (
+                "Yes, after logging in you can change the password, set a PIN, and link your email/social accounts in game security settings!"
+                if is_en else
+                "Да, после входа вы сможете сменить пароль, поставить PIN-код и привязать свою почту или соцсети в настройках безопасности игры!"
+            )
+            return f"{tag} {body}", False, "вопрос про смену пароля/PIN"
+        if has_order_ctx and re.search(
+            r"(?:где\s+(?:данн\w*|ник|парол\w*|акк\w*)|куда\s+(?:вводить|заходить|писать)|как\s+(?:войти|зайти|вход\w*))",
+            txt,
+            re.I,
+        ):
+            body = (
+                "Your login details (nick, password, server) were sent above in this chat. Select the order server, tap 'I'm a guest' → gear → Security → Information → turn off 'New Authorization', then sign in with the nick (with '_') and password!"
+                if is_en else
+                "Ник и пароль отправлены выше в этом чате. Выбери сервер из заказа, нажми «Я гость» → шестерёнка → «Безопасность» → «Информация» → выключи «Новая авторизация», затем войди по нику (через «_») и паролю!"
+            )
+            return f"{tag} {body}", False, "инструкция входа по заказу"
 
     # 8.6. Вопрос про место/город/область регистрации аккаунта или провайдера (до и после покупки, без спора/возврата)
     if not pasted_card and not _RE_BUYER_DISPUTE.search(txt) and _RE_BUYER_REG_LOCATION.search(txt):

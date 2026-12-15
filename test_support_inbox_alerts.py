@@ -2942,6 +2942,36 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
         finally:
             bot._llm_last_free_ts = orig_ts
 
+        # 4) Банальные предпродажные и постоплатные вопросы не зовут продавца (кейсы FFFU124 и Deltabustit1287)
+        r_pay = bot._ai_route_by_rules("Ку\nМогу оплачивать\n?", has_order=False)
+        self.assertIsNotNone(r_pay)
+        self.assertFalse(r_pay[1])
+        self.assertIn("автовыдача", r_pay[0].lower())
+
+        r_online = bot._ai_route_by_rules("вы тут? можно покупать?", has_order=False)
+        self.assertIsNotNone(r_online)
+        self.assertFalse(r_online[1])
+
+        hist_loot = [{"role": "assistant", "content": "[Авто-сообщение]: 💎 Валюта и опыт с аккаунта лежат в добыче — проверь их сразу после входа."}]
+        r_xp = bot._ai_route_by_rules("опыта ток нет", recent_msgs=hist_loot, has_order=True)
+        self.assertIsNotNone(r_xp)
+        self.assertFalse(r_xp[1])
+        self.assertIn("Добыча", r_xp[0])
+
+        r_lvl = bot._ai_route_by_rules("тут 1 лвл", recent_msgs=hist_loot, has_order=True)
+        self.assertIsNotNone(r_lvl)
+        self.assertFalse(r_lvl[1])
+        self.assertIn("Добыча", r_lvl[0])
+
+        r_pass = bot._ai_route_by_rules("можно сменить пароль и поставить пин?", has_order=True)
+        self.assertIsNotNone(r_pass)
+        self.assertFalse(r_pass[1])
+
+        r_where = bot._ai_route_by_rules("куда вводить ник и пароль?", has_order=True)
+        self.assertIsNotNone(r_where)
+        self.assertFalse(r_where[1])
+        self.assertIn("Новая авторизация", r_where[0])
+
 
 if __name__ == "__main__":
     unittest.main()
