@@ -2880,6 +2880,68 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_ai_order_complaint_and_pollinations_hardening(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        # 1) "Ак ваще другой" (кейс alekssyvorov) ловится и правилом, и безопасным fallback'ом (никогда не молчит)
+        r_ak = bot._ai_route_by_rules("Ак ваще другой", has_order=True)
+        self.assertIsNotNone(r_ak)
+        self.assertTrue(r_ak[1])
+        fb_ak = bot._ai_safe_fallback_reply("Ак ваще другой", has_order_ctx=True)
+        self.assertIsNotNone(fb_ak)
+        self.assertTrue(fb_ak[1])
+
+        # 2) Жалоба по заказу ("не соответствует описанию ... нету машин нету", кейс Brae72) никогда не рекламирует новые лоты
+        self.assertIsNone(bot._ai_match_lots_reply(
+            "почему аккаунт не соответствует описанию,я зашёл баланс 55 тысяч и больше ничего нету машин нету"
+        ))
+        bad_pitch, ok_pitch = bot._ai_verify_reply_rules(
+            f"{bot.AI_TAG_RU} Сейчас в продаже 13 аккаунтов от 19 ₽ (серверы: SARATOV и др.). Какой именно сервер вас интересует?",
+            "почему аккаунт не соответствует описанию,я зашёл баланс 55 тысяч и больше ничего нету машин нету",
+            has_order=True,
+        )
+        self.assertFalse(ok_pitch)
+        self.assertEqual(bad_pitch, "")
+
+        # 3) _llm_post_chat на бесплатном Pollinations нормализует "openai" -> "openai-fast", урезает >12500 символов и не ставит паузу на 400
+        seen = {}
+        class _FakeResp:
+            def __init__(self, status_code, payload=None):
+                self.status_code = status_code
+                self._payload = payload or {}
+                self.headers = {}
+                self.text = ""
+            def json(self):
+                return self._payload
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    err = bot._requests.exceptions.HTTPError(f"HTTP {self.status_code}")
+                    err.response = self
+                    raise err
+
+        def fake_post(url, json=None, timeout=None, headers=None):
+            seen["model"] = json["model"]
+            seen["total_chars"] = sum(len(str(m.get("content") or "")) for m in json["messages"])
+            return _FakeResp(200, {"choices": [{"message": {"content": "Позову продавца [NEED_SELLER]"}}]})
+
+        orig_ts = bot._llm_last_free_ts
+        try:
+            bot._llm_last_free_ts = 0.0
+            long_sys = "S" * 5000 + "\n[АКТУАЛЬНЫЕ ЛОТЫ В ПРОДАЖЕ СЕЙЧАС:\n" + ("- lot\n" * 900) + "]"
+            with patch.object(bot._requests, "post", side_effect=fake_post):
+                out = bot._llm_post_chat(
+                    "https://text.pollinations.ai/openai",
+                    "",
+                    "openai",
+                    [{"role": "system", "content": long_sys}, {"role": "user", "content": "Привет"}],
+                )
+            self.assertEqual(seen["model"], "openai-fast")
+            self.assertLessEqual(seen["total_chars"], 12500)
+            self.assertIn("Позову продавца", out)
+        finally:
+            bot._llm_last_free_ts = orig_ts
+
 
 if __name__ == "__main__":
     unittest.main()

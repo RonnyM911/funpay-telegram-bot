@@ -8407,16 +8407,39 @@ def _parse_retry_wait(resp) -> float:
     return 47.0
 
 
+def _trim_messages_for_free_llm(messages: list, max_chars: int = 12500) -> list:
+    """Сжимает длинный контекст до безопасного лимита бесплатного Pollinations (<= 16k символов)."""
+    msgs = [dict(m) for m in (messages or [])]
+    if sum(len(str(m.get("content") or "")) for m in msgs) <= max_chars:
+        return msgs
+    if msgs and msgs[0].get("role") == "system":
+        sc = str(msgs[0].get("content") or "")
+        sc = re.sub(r"\n\[АКТУАЛЬНЫЕ ЛОТЫ В ПРОДАЖЕ СЕЙЧАС[\s\S]*?\]", "", sc)
+        if len(sc) > 5500:
+            sc = sc[:5500]
+        msgs[0]["content"] = sc
+    if sum(len(str(m.get("content") or "")) for m in msgs) > max_chars and len(msgs) > 9:
+        msgs = [msgs[0]] + msgs[-8:]
+    if sum(len(str(m.get("content") or "")) for m in msgs) > max_chars:
+        for i in range(1, max(1, len(msgs) - 1)):
+            c = str(msgs[i].get("content") or "")
+            if len(c) > 350:
+                msgs[i]["content"] = c[:350] + "…"
+    return msgs
+
+
 def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None:
     """Единичный POST к OpenAI-совместимому эндпоинту с учётом паузы бесплатного Pollinations."""
     global _llm_last_free_ts
     headers = {"Content-Type": "application/json", "user-agent": DEFAULT_UA}
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    is_free_pollinations = (not key) and ("pollinations.ai" in (url or "").lower())
+    is_pollinations = "pollinations.ai" in (url or "").lower()
+    is_free_pollinations = (not key) and is_pollinations
 
     last_err = None
-    cur_model = model
+    cur_model = "openai-fast" if (is_pollinations and (model or "").strip().lower() in ("", "openai")) else model
+    req_messages = _trim_messages_for_free_llm(messages) if is_free_pollinations else messages
     for attempt in range(2):
         if is_free_pollinations and _llm_last_free_ts > 0:
             elapsed = time.time() - _llm_last_free_ts
@@ -8427,11 +8450,11 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
         try:
             r = _requests.post(
                 url,
-                json={"model": cur_model, "messages": messages},
+                json={"model": cur_model, "messages": req_messages},
                 timeout=(7, 14),
                 headers=headers,
             )
-            if is_free_pollinations:
+            if is_free_pollinations and r.status_code not in (400, 404, 422):
                 _llm_last_free_ts = time.time()
             if r.status_code in (402, 429):
                 last_err = RuntimeError(f"HTTP {r.status_code} от LLM")
@@ -8441,7 +8464,11 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
                     time.sleep(wait_s)
                     continue
                 raise last_err
-            if r.status_code in (400, 404, 422) and attempt == 0 and cur_model != "openai-fast" and "pollinations.ai" in (url or "").lower():
+            if r.status_code in (500, 502, 503, 504) and attempt == 0:
+                last_err = RuntimeError(f"HTTP {r.status_code} от LLM")
+                time.sleep(3.0)
+                continue
+            if r.status_code in (400, 404, 422) and attempt == 0 and is_pollinations and cur_model != "openai-fast":
                 cur_model = "openai-fast"
                 continue
             r.raise_for_status()
@@ -8451,7 +8478,7 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
             if text:
                 return text
         except Exception as e:
-            if is_free_pollinations:
+            if is_free_pollinations and not (isinstance(e, _requests.exceptions.HTTPError) and getattr(e.response, "status_code", None) in (400, 404, 422)):
                 _llm_last_free_ts = time.time()
             last_err = e
             if attempt == 0 and not isinstance(e, RuntimeError):
@@ -8462,20 +8489,22 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
 
 
 def _llm_request(messages: list) -> str | None:
-    """Блокирующий запрос к LLM (Pollinations или любой OpenAI-совместимый API + опциональный fallback)."""
+    """Блокирующий запрос к LLM (Pollinations или любой OpenAI-совместимый API + fallback/Gemini)."""
     try:
         res = _llm_post_chat(LLM_API_URL, LLM_API_KEY, LLM_MODEL, messages)
         if res:
             return res
     except Exception as primary_err:
-        if LLM_FALLBACK_URL:
+        fb_url = LLM_FALLBACK_URL
+        fb_key = LLM_FALLBACK_KEY
+        fb_model = LLM_FALLBACK_MODEL or LLM_MODEL
+        if not fb_url and GEMINI_API_KEY:
+            fb_url = _GEMINI_OPENAI_CHAT_URL
+            fb_key = GEMINI_API_KEY
+            fb_model = _GEMINI_DEFAULT_VISION_MODEL
+        if fb_url:
             try:
-                res2 = _llm_post_chat(
-                    LLM_FALLBACK_URL,
-                    LLM_FALLBACK_KEY,
-                    LLM_FALLBACK_MODEL or LLM_MODEL,
-                    messages,
-                )
+                res2 = _llm_post_chat(fb_url, fb_key, fb_model, messages)
                 if res2:
                     return res2
             except Exception as fb_err:
@@ -9191,8 +9220,11 @@ def _ai_match_lots_reply(
     pure_server_query = allow_pure_server and bool(srv) and len(txt.split()) <= 6 and not _RE_ORDER_PROBLEM_HINT.search(txt)
     if not (pasted or asks_price_or_stock or pure_server_query):
         return None
-    # Если покупатель спрашивает «на каком сервере» про проблему с заказом — пусть разбирают правила/LLM
-    if re.search(r"(?:не\s+заход|не\s+могу|ошибк|бан|парол|возврат|возрат|замен|промо)", txt, re.I) and not pasted:
+    # Если покупатель спрашивает «на каком сервере» про проблему с заказом или жалуется на несоответствие — пусть разбирают правила/LLM
+    if (
+        re.search(r"(?:не\s+заход|не\s+могу|ошибк|бан|парол|возврат|возрат|замен|промо|не\s+соответств|пуст\w*\s+акк|ваще\s+другой)", txt, re.I)
+        or _RE_BUYER_DISPUTE.search(txt)
+    ) and not pasted:
         return None
 
     tag = AI_TAG_EN if is_en else AI_TAG_RU
@@ -9409,7 +9441,8 @@ _RE_BUYER_OFFTOPIC = re.compile(
 )
 _RE_BUYER_DISPUTE = re.compile(
     r"(?:не\s*валид|невалид|не\s*подходит|не\s*(?:ворк\w*|верн\w*|правильн\w*|правельн\w*|тот)\s+(?:п[ао]рол\w*|ник\w*|логин\w*)|"
-    r"(?:п[ао]рол\w*|ник\w*|акк\w*)\s+не\s*(?:подходит|ворк\w*|верн\w*|правильн\w*|правельн\w*|работа\w*)|не\s+могу\s+(?:войти|зайти)|"
+    r"(?:п[ао]рол\w*|ник\w*|акк?\w*|перс\w*|сервер\w*|баланс\w*|имущ\w*|данн\w*)[^\n.!?]{0,25}(?:не\s*(?:подходит|ворк\w*|верн\w*|правильн\w*|правельн\w*|работа\w*|совпада\w*|соответств\w*)|(?:ваще\s+|вообще\s+|совсем\s+)?(?:друг(?:ой|ая|ое|ие)|не\s+т(?:от|а|о|е)))|"
+    r"\b(?:ваще|вообще)\s+другой\b|пуст(?:ой|ая|ое)\s+акк?\w*|не\s+соответств\w*\s+описан\w*|не\s+могу\s+(?:войти|зайти)|"
     r"кто-?то\s+(?:на\s+акк|играет|сидит)|восстановили|вернули\s+акк|аккаунт\s+в\s+бан|дали\s+бан|забанен|в\s+бане\b|"
     r"верни(?:те)?\s+(?:деньги|средства|акк)|(?:можно|хочу|нужен|сделай\w*|оформи\w*|закинь\w*|дай\w*|го)\s+(?:возврат\w*|возрат\w*|возырат\w*|возраст\w*|вазврат\w*)|"
     r"(?:возврат\w*|возрат\w*|возырат\w*|возраст)\s+(?:сделай\w*|оформи\w*|пожал\w*|пж|пш|давай|го)\b|"
@@ -10382,6 +10415,9 @@ def _ai_verify_reply_rules(
         return "", False
     if has_order is False and _RE_REPLY_UNCONFIRMED_ORDER.search(body):
         return "", False
+    if has_order and is_img_or_problem and not re.search(r"(?:куплю\s+ещ|ещ[её]\s+один|в\s+наличии|какие\s+сервер)", btxt, re.I):
+        if re.search(r"(?:сейчас\s+в\s+продаже\s+\d+\s+акк|какой\s+именно\s+сервер\s+вас\s+интересует)", body, re.I):
+            return "", False
     return reply, True
 
 
@@ -10543,15 +10579,23 @@ def _ai_safe_fallback_reply(
     """Гарантирует осмысленный безопасный ответ даже при сбое/402 бесплатной LLM (чтобы чат не оставался без ответа)."""
     is_en = _detect_buyer_en(buyer_text, recent_msgs)
     tag = AI_TAG_EN if is_en else AI_TAG_RU
-    lot_match = _ai_match_lots_reply(
-        buyer_text,
-        recent_msgs,
-        is_en=is_en,
-        allow_pure_server=True,
+    txt = (buyer_text or "").strip()
+    is_problem_order = bool(
+        has_order_ctx
+        and (escalated_hint or neg_rev is not None or _RE_ORDER_PROBLEM_HINT.search(txt) or _RE_BUYER_DISPUTE.search(txt))
+    )
+    lot_match = (
+        None
+        if is_problem_order else
+        _ai_match_lots_reply(
+            buyer_text,
+            recent_msgs,
+            is_en=is_en,
+            allow_pure_server=True,
+        )
     )
     if lot_match is not None:
         return lot_match
-    txt = (buyer_text or "").strip()
     is_img_msg = bool(has_image) or "[изображение" in txt.lower() or "[покупатель отправил скриншот" in txt.lower()
     if is_img_msg:
         body = (
@@ -10565,14 +10609,14 @@ def _ai_safe_fallback_reply(
             return _ai_video_fallback_reply(buyer_text, recent_msgs), True, "резервный запрос видео + вызов продавца"
         if escalated_hint or _RE_ORDER_PROBLEM_HINT.search(txt) or _RE_BUYER_DISPUTE.search(txt):
             return _ai_video_fallback_reply(buyer_text, recent_msgs), True, "резервный запрос видео + вызов продавца"
-        if re.search(r"[?]|(?:почему|когда|где|как|что|помоги|провер|позови)", txt, re.I):
-            body = (
-                "I've called the seller to check this and reply personally here in chat!"
-                if is_en else
-                "Позову продавца по этому вопросу — он заглянет и ответит здесь в чате!"
-            )
-            return f"{tag} {body}", True, "резервный вызов продавца по заказу"
-        return None
+        if _ai_should_skip_silent(txt, recent_msgs, has_order=True):
+            return None
+        body = (
+            "I've called the seller to check this and reply personally here in chat!"
+            if is_en else
+            "Позову продавца по этому вопросу — он заглянет и ответит здесь в чате!"
+        )
+        return f"{tag} {body}", True, "резервный вызов продавца по заказу"
     # Предпродажный вопрос без заказа: никогда не бросаем покупателя молча (без навязчивой рекламы на оффтоп/флейм)
     if _ai_should_skip_silent(txt, recent_msgs, has_order=False):
         return None
@@ -10898,12 +10942,14 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     rule_backup = routed
                     routed = None
             if routed is not None and escalated_active and _ai_video_state.get(chat_id):
-                if routed[2] in (
+                suppress_repeat = [
                     "критическая жалоба/спор",
                     "инструкция входа / Новая авторизация",
-                    "вопрос по балансу/уровню/имуществу",
                     "повторное уточнение по добыче",
-                ):
+                ]
+                if _recent_gave_loot_hint(hist):
+                    suppress_repeat.append("вопрос по балансу/уровню/имуществу")
+                if routed[2] in suppress_repeat:
                     # Не повторяем дословно один и тот же шаблон при повторной реплике — даём LLM ответить по сути
                     routed = None
             rule_reason = ""
@@ -10913,7 +10959,12 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                 log.info("AI: чат %s обработан по правилу (%s)", chat_id, rule_reason)
             else:
                 need_intro = False
-                sys_prompt = AI_SYSTEM_PROMPT + _shop_context_snippet()
+                skip_catalog = bool(
+                    has_order_ctx
+                    and (escalated_active or _RE_BUYER_DISPUTE.search(buyer_last) or _RE_ORDER_PROBLEM_HINT.search(buyer_last))
+                    and not re.search(r"(?:куплю\s+ещ|ещ[её]\s+один|другой\s+лот|в\s+наличии)", buyer_last, re.I)
+                )
+                sys_prompt = AI_SYSTEM_PROMPT + ("" if skip_catalog else _shop_context_snippet())
                 if substantive_cnt >= 2:
                     sys_prompt += (
                         "\n[СЕРИЯ СООБЩЕНИЙ: Покупатель отправил несколько сообщений подряд — "
