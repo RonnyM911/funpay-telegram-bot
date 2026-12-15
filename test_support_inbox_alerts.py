@@ -2972,6 +2972,41 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
         self.assertFalse(r_where[1])
         self.assertIn("Новая авторизация", r_where[0])
 
+        # 5) При заданном GEMINI_API_KEY запрос идёт напрямую в Gemini (без Pollinations) с откатом 404 -> flash-lite
+        seen_calls = []
+
+        def fake_post(url, json=None, timeout=None, headers=None):
+            seen_calls.append((url, (json or {}).get("model")))
+            if (json or {}).get("model") == "gemini-3.5-flash":
+                resp404 = SimpleNamespace(status_code=404, text='{"error":{"code":404}}', headers={})
+                err = bot._requests.exceptions.HTTPError("404 Not Found")
+                err.response = resp404
+                raise err
+            return SimpleNamespace(
+                status_code=200,
+                headers={},
+                raise_for_status=lambda: None,
+                json=lambda: {"choices": [{"message": {"content": "Ответ от Gemini"}}]},
+            )
+
+        with (
+            patch.object(bot, "GEMINI_API_KEY", "AQ.TestKey"),
+            patch.object(bot, "GEMINI_MODEL", ""),
+            patch.object(bot, "LLM_API_KEY", ""),
+            patch.object(bot, "LLM_API_URL", "https://text.pollinations.ai/openai"),
+            patch.object(bot, "LLM_FALLBACK_URL", ""),
+            patch.object(bot._requests, "post", side_effect=fake_post),
+        ):
+            ans = bot._llm_request([{"role": "user", "content": "привет"}])
+            self.assertEqual(ans, "Ответ от Gemini")
+            self.assertEqual(
+                seen_calls,
+                [
+                    (bot._GEMINI_OPENAI_CHAT_URL, "gemini-3.5-flash"),
+                    (bot._GEMINI_OPENAI_CHAT_URL, "gemini-3.5-flash-lite"),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

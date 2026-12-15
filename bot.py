@@ -193,6 +193,7 @@ LLM_COOLDOWN = float(os.getenv("LLM_COOLDOWN", "5"))
 LLM_MAX_CHARS = int(os.getenv("LLM_MAX_CHARS", "450"))
 LLM_HISTORY = int(os.getenv("LLM_HISTORY", "20"))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
 LLM_VISION_ENABLED = os.getenv("LLM_VISION_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 LLM_VISION_URL = os.getenv("LLM_VISION_URL", "").strip()
 LLM_VISION_KEY = os.getenv("LLM_VISION_KEY", "").strip()
@@ -1723,7 +1724,7 @@ def _llm_assess_support_dialog(
         _LLM_JUDGE_CACHE[f"{oid}:{sig}"] = res
         return res
 
-    has_paid_llm = bool(LLM_API_KEY) or (bool(LLM_FALLBACK_URL) and bool(LLM_FALLBACK_KEY))
+    has_paid_llm = bool(LLM_API_KEY) or bool(GEMINI_API_KEY) or (bool(LLM_FALLBACK_URL) and bool(LLM_FALLBACK_KEY))
     if not has_paid_llm and "pollinations.ai" in (LLM_API_URL or "").lower():
         if _llm_last_free_ts > 0 and time.time() - _llm_last_free_ts < 55.0:
             return None
@@ -6576,7 +6577,9 @@ def _ai_status_payload() -> tuple[str, list]:
     state = "🟢 включён" if LLM_ENABLED else "🔴 выключен"
     btn_label = "🔴 Выключить AI" if LLM_ENABLED else "🟢 Включить AI"
     btn_data = b"ai:0" if LLM_ENABLED else b"ai:1"
-    api_label = "свой API" if LLM_API_KEY else "бесплатный API, без ключей"
+    using_gemini_primary = bool(GEMINI_API_KEY) and not LLM_API_KEY and "pollinations.ai" in (LLM_API_URL or "").lower()
+    api_label = "свой API" if LLM_API_KEY else ("Gemini API" if using_gemini_primary else "бесплатный API, без ключей")
+    active_model = (GEMINI_MODEL or _GEMINI_DEFAULT_VISION_MODEL) if using_gemini_primary else LLM_MODEL
     vis_cfg = _resolve_vision_endpoint() if callable(globals().get("_resolve_vision_endpoint")) else None
     if vis_cfg:
         vis_line = f"Анализ скриншотов (Vision): 🟢 включён (<i>{esc(vis_cfg[2])}</i>)\n"
@@ -6586,7 +6589,7 @@ def _ai_status_payload() -> tuple[str, list]:
         vis_line = "Анализ скриншотов (Vision): ⚪ нужен <code>GEMINI_API_KEY</code> или <code>LLM_VISION_KEY</code> в <code>.env</code>\n"
     txt = (
         f"🤖 AI-автоответчик: <b>{state}</b>\n"
-        f"Модель: <i>{esc(LLM_MODEL)}</i> ({api_label})\n"
+        f"Модель: <i>{esc(active_model)}</i> ({api_label})\n"
         f"{vis_line}"
         f"Задержка ответа: {LLM_REPLY_DELAY:.0f} с, кулдаун на чат: {LLM_COOLDOWN:.0f} с\n"
         f"Пауза после ручного ответа: <b>{esc(_fmt_ai_pause())}</b> (сбрасывается каждым вашим сообщением; "
@@ -8533,6 +8536,8 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
             if is_free_pollinations and not (isinstance(e, _requests.exceptions.HTTPError) and getattr(e.response, "status_code", None) in (400, 404, 422)):
                 _llm_last_free_ts = time.time()
             last_err = e
+            if isinstance(e, _requests.exceptions.HTTPError) and getattr(getattr(e, "response", None), "status_code", 0) in (400, 401, 403, 404, 422):
+                break
             if attempt == 0 and not isinstance(e, RuntimeError):
                 time.sleep(1.0)
     if last_err:
@@ -8540,8 +8545,36 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
     return None
 
 
+def _llm_post_gemini(messages: list) -> str | None:
+    """Запрос к Gemini OpenAI-совместимому API с мягким откатом на flash-lite при 404."""
+    model = GEMINI_MODEL or _GEMINI_DEFAULT_VISION_MODEL
+    try:
+        return _llm_post_chat(_GEMINI_OPENAI_CHAT_URL, GEMINI_API_KEY, model, messages)
+    except Exception as e:
+        resp = getattr(e, "response", None)
+        if not GEMINI_MODEL and getattr(resp, "status_code", None) == 404 and model != "gemini-3.5-flash-lite":
+            return _llm_post_chat(_GEMINI_OPENAI_CHAT_URL, GEMINI_API_KEY, "gemini-3.5-flash-lite", messages)
+        raise
+
+
 def _llm_request(messages: list) -> str | None:
     """Блокирующий запрос к LLM (Pollinations или любой OpenAI-совместимый API + fallback/Gemini)."""
+    use_gemini_primary = bool(GEMINI_API_KEY) and not LLM_API_KEY and "pollinations.ai" in (LLM_API_URL or "").lower()
+    if use_gemini_primary:
+        try:
+            res = _llm_post_gemini(messages)
+            if res:
+                return res
+        except Exception as gem_err:
+            if LLM_FALLBACK_URL:
+                try:
+                    res2 = _llm_post_chat(LLM_FALLBACK_URL, LLM_FALLBACK_KEY, LLM_FALLBACK_MODEL or LLM_MODEL, messages)
+                    if res2:
+                        return res2
+                except Exception as fb_err:
+                    raise fb_err from gem_err
+            raise
+
     try:
         res = _llm_post_chat(LLM_API_URL, LLM_API_KEY, LLM_MODEL, messages)
         if res:
@@ -8550,17 +8583,27 @@ def _llm_request(messages: list) -> str | None:
         fb_url = LLM_FALLBACK_URL
         fb_key = LLM_FALLBACK_KEY
         fb_model = LLM_FALLBACK_MODEL or LLM_MODEL
-        if not fb_url and GEMINI_API_KEY:
-            fb_url = _GEMINI_OPENAI_CHAT_URL
-            fb_key = GEMINI_API_KEY
-            fb_model = _GEMINI_DEFAULT_VISION_MODEL
         if fb_url:
             try:
                 res2 = _llm_post_chat(fb_url, fb_key, fb_model, messages)
                 if res2:
                     return res2
             except Exception as fb_err:
+                if GEMINI_API_KEY:
+                    try:
+                        res3 = _llm_post_gemini(messages)
+                        if res3:
+                            return res3
+                    except Exception:
+                        pass
                 raise fb_err from primary_err
+        if GEMINI_API_KEY:
+            try:
+                res3 = _llm_post_gemini(messages)
+                if res3:
+                    return res3
+            except Exception as gem_err:
+                raise gem_err from primary_err
         raise
     return None
 
@@ -8819,6 +8862,9 @@ def _analyze_chat_screenshot_sync(url: str) -> dict | None:
     }
     try:
         r = _requests.post(endpoint_url, json=payload, headers=headers, timeout=(7, 16))
+        if r.status_code == 404 and endpoint_url == _GEMINI_OPENAI_CHAT_URL and not LLM_VISION_MODEL and model != "gemini-3.5-flash-lite":
+            payload["model"] = "gemini-3.5-flash-lite"
+            r = _requests.post(endpoint_url, json=payload, headers=headers, timeout=(7, 16))
         if r.status_code != 200:
             log.warning("AI Vision HTTP %s: %.200s", r.status_code, (r.text or "").replace("\n", " "))
             return None
