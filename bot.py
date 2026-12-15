@@ -6579,7 +6579,7 @@ def _ai_status_payload() -> tuple[str, list]:
     btn_data = b"ai:0" if LLM_ENABLED else b"ai:1"
     using_gemini_primary = bool(GEMINI_API_KEY) and not LLM_API_KEY and "pollinations.ai" in (LLM_API_URL or "").lower()
     api_label = "свой API" if LLM_API_KEY else ("Gemini API" if using_gemini_primary else "бесплатный API, без ключей")
-    active_model = (GEMINI_MODEL or _GEMINI_DEFAULT_VISION_MODEL) if using_gemini_primary else LLM_MODEL
+    active_model = (GEMINI_MODEL or "gemini-3.5-flash-lite") if using_gemini_primary else LLM_MODEL
     vis_cfg = _resolve_vision_endpoint() if callable(globals().get("_resolve_vision_endpoint")) else None
     if vis_cfg:
         vis_line = f"Анализ скриншотов (Vision): 🟢 включён (<i>{esc(vis_cfg[2])}</i>)\n"
@@ -8491,6 +8491,8 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
         headers["Authorization"] = f"Bearer {key}"
     is_pollinations = "pollinations.ai" in (url or "").lower()
     is_free_pollinations = (not key) and is_pollinations
+    is_gemini_oai = "generativelanguage.googleapis.com" in (url or "").lower()
+    req_timeout = (7, 25) if is_gemini_oai else (7, 14)
 
     last_err = None
     cur_model = "openai-fast" if (is_pollinations and (model or "").strip().lower() in ("", "openai")) else model
@@ -8503,10 +8505,13 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
                 log.info("AI пауза %.0f с до следующего бесплатного LLM-запроса", gap)
                 time.sleep(gap)
         try:
+            payload = {"model": cur_model, "messages": req_messages}
+            if is_gemini_oai:
+                payload["reasoning_effort"] = "minimal"
             r = _requests.post(
                 url,
-                json={"model": cur_model, "messages": req_messages},
-                timeout=(7, 14),
+                json=payload,
+                timeout=req_timeout,
                 headers=headers,
             )
             if is_free_pollinations and r.status_code not in (400, 404, 422):
@@ -8546,14 +8551,14 @@ def _llm_post_chat(url: str, key: str, model: str, messages: list) -> str | None
 
 
 def _llm_post_gemini(messages: list) -> str | None:
-    """Запрос к Gemini OpenAI-совместимому API с мягким откатом на flash-lite при 404."""
-    model = GEMINI_MODEL or _GEMINI_DEFAULT_VISION_MODEL
+    """Запрос к Gemini OpenAI-совместимому API (быстрая flash-lite по умолчанию + откат на 3.5-flash при 404)."""
+    model = GEMINI_MODEL or "gemini-3.5-flash-lite"
     try:
         return _llm_post_chat(_GEMINI_OPENAI_CHAT_URL, GEMINI_API_KEY, model, messages)
     except Exception as e:
         resp = getattr(e, "response", None)
-        if not GEMINI_MODEL and getattr(resp, "status_code", None) == 404 and model != "gemini-3.5-flash-lite":
-            return _llm_post_chat(_GEMINI_OPENAI_CHAT_URL, GEMINI_API_KEY, "gemini-3.5-flash-lite", messages)
+        if not GEMINI_MODEL and getattr(resp, "status_code", None) == 404 and model != _GEMINI_DEFAULT_VISION_MODEL:
+            return _llm_post_chat(_GEMINI_OPENAI_CHAT_URL, GEMINI_API_KEY, _GEMINI_DEFAULT_VISION_MODEL, messages)
         raise
 
 
@@ -8860,11 +8865,13 @@ def _analyze_chat_screenshot_sync(url: str) -> dict | None:
         "max_tokens": 240,
         "temperature": 0.0,
     }
+    if endpoint_url == _GEMINI_OPENAI_CHAT_URL:
+        payload["reasoning_effort"] = "minimal"
     try:
-        r = _requests.post(endpoint_url, json=payload, headers=headers, timeout=(7, 16))
+        r = _requests.post(endpoint_url, json=payload, headers=headers, timeout=(7, 25))
         if r.status_code == 404 and endpoint_url == _GEMINI_OPENAI_CHAT_URL and not LLM_VISION_MODEL and model != "gemini-3.5-flash-lite":
             payload["model"] = "gemini-3.5-flash-lite"
-            r = _requests.post(endpoint_url, json=payload, headers=headers, timeout=(7, 16))
+            r = _requests.post(endpoint_url, json=payload, headers=headers, timeout=(7, 25))
         if r.status_code != 200:
             log.warning("AI Vision HTTP %s: %.200s", r.status_code, (r.text or "").replace("\n", " "))
             return None

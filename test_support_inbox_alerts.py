@@ -2972,12 +2972,12 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
         self.assertFalse(r_where[1])
         self.assertIn("Новая авторизация", r_where[0])
 
-        # 5) При заданном GEMINI_API_KEY запрос идёт напрямую в Gemini (без Pollinations) с откатом 404 -> flash-lite
+        # 5) При заданном GEMINI_API_KEY запрос идёт напрямую в Gemini (flash-lite + reasoning_effort=minimal) с откатом 404 -> 3.5-flash
         seen_calls = []
 
         def fake_post(url, json=None, timeout=None, headers=None):
-            seen_calls.append((url, (json or {}).get("model")))
-            if (json or {}).get("model") == "gemini-3.5-flash":
+            seen_calls.append((url, (json or {}).get("model"), (json or {}).get("reasoning_effort")))
+            if (json or {}).get("model") == "gemini-3.5-flash-lite":
                 resp404 = SimpleNamespace(status_code=404, text='{"error":{"code":404}}', headers={})
                 err = bot._requests.exceptions.HTTPError("404 Not Found")
                 err.response = resp404
@@ -3002,8 +3002,8 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
             self.assertEqual(
                 seen_calls,
                 [
-                    (bot._GEMINI_OPENAI_CHAT_URL, "gemini-3.5-flash"),
-                    (bot._GEMINI_OPENAI_CHAT_URL, "gemini-3.5-flash-lite"),
+                    (bot._GEMINI_OPENAI_CHAT_URL, "gemini-3.5-flash-lite", "minimal"),
+                    (bot._GEMINI_OPENAI_CHAT_URL, "gemini-3.5-flash", "minimal"),
                 ],
             )
 
