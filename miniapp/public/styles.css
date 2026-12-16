@@ -639,12 +639,24 @@ body[data-wallpaper="diag"] .preview-chat {
 }
 .bubble-meta {
   font-size: 10.5px; color: var(--bubble-meta-in);
-  margin-top: 3px; text-align: right; line-height: 1;
+  margin-top: 4px; text-align: right; line-height: 1.15;
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px;
+  float: none; width: 100%;
 }
 .bubble.me .bubble-meta,
 .bubble.out .bubble-meta {
   color: var(--bubble-meta-out);
 }
+.msg-tick {
+  font-weight: 700; font-size: 11px; letter-spacing: -1.5px; opacity: .82;
+  display: inline-flex; align-items: center; gap: 3px;
+}
+.msg-tick.read { color: #7dd3fc; opacity: 1; }
+.msg-tick-lbl {
+  letter-spacing: 0; font-weight: 500; font-size: 9.8px; opacity: .88;
+}
+.msg-tick.unread .msg-tick-lbl { color: #fcd34d; opacity: 1; }
+.msg-tick.online .msg-tick-lbl { color: #86efac; opacity: 1; }
 .bubble img {
   max-width: 100%; max-height: 240px; border-radius: 10px;
   display: block; margin-bottom: 5px; cursor: pointer;

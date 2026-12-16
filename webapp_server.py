@@ -44,35 +44,107 @@ _RU_MONTHS_NUM = {
 
 def _parse_chat_ts(val: str) -> float | None:
     """Время сообщения из .chat-msg-date FunPay («сегодня, 21:30», «вчера, 21:30», «18 ноября, 21:30»,
-    «04.12.2026, 21:30») в unix timestamp (московское время)."""
+    «04.12.2026, 21:30», «21:30:11») в unix timestamp (московское время)."""
     s = str(val or "").strip().lower()
     if not s:
         return None
-    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})[,\s]+(\d{1,2}):(\d{2})", s)
+    msk_tz = datetime.timezone(datetime.timedelta(hours=3))
+    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{2,4})(?:[,\s]+в?[,\s]*|\s+в\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
     if m:
-        dd, mo, yy, hh, mi = map(int, m.groups())
-        base = datetime.datetime(yy, mo, dd, hh, mi, tzinfo=datetime.timezone(datetime.timedelta(hours=3)))
-    else:
-        m = re.match(r"^(сегодня|вчера|\d{1,2}\s+[а-я]+)?[,\s]*(\d{1,2}):(\d{2})", s)
-        if not m:
+        dd, mo, yy_s, hh, mi, sec_s = m.groups()
+        yy = int(yy_s)
+        if yy < 100:
+            yy += 2000
+        sec = int(sec_s or 0)
+        base = datetime.datetime(yy, int(mo), int(dd), int(hh), int(mi), sec, tzinfo=msk_tz)
+        return base.timestamp()
+    m = re.match(r"^(?:(сегодня|вчера|\d{1,2}\s+[а-я]+(?:\s+\d{4})?)[,\s]+(?:в\s+)?)?(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
+    if not m:
+        return None
+    word = (m.group(1) or "").strip()
+    hh, mi, sec = int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)
+    now = datetime.datetime.now(msk_tz)
+    day = now.replace(hour=hh, minute=mi, second=sec, microsecond=0)
+    if word == "вчера":
+        day -= datetime.timedelta(days=1)
+    elif word and word != "сегодня":
+        dm = re.match(r"^(\d{1,2})\s+([а-я]+)(?:\s+(\d{4}))?", word)
+        mon = _RU_MONTHS_NUM.get(dm.group(2)[:3]) if dm else None
+        if not mon:
             return None
-        hh, mi = int(m.group(2)), int(m.group(3))
-        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
-        day = now.replace(hour=hh, minute=mi, second=0, microsecond=0)
-        word = (m.group(1) or "").strip()
-        if word == "вчера":
-            day -= datetime.timedelta(days=1)
-        elif word and word != "сегодня":
-            dm = re.match(r"^(\d{1,2})\s+([а-я]+)", word)
-            mon = _RU_MONTHS_NUM.get(dm.group(2)[:3]) if dm else None
-            if not mon:
-                return None
-            yy = now.year if mon <= now.month else now.year - 1
-            day = day.replace(year=yy, month=mon, day=int(dm.group(1)))
-        if day > now:
-            day -= datetime.timedelta(days=1)
-        base = day
-    return base.timestamp()
+        yy = int(dm.group(3)) if (dm and dm.group(3)) else (now.year if mon <= now.month else now.year - 1)
+        day = day.replace(year=yy, month=mon, day=int(dm.group(1)))
+    elif day > now + datetime.timedelta(minutes=5):
+        day -= datetime.timedelta(days=1)
+    return day.timestamp()
+
+
+def _extract_msg_time_and_ts(raw_html: str) -> tuple[str, float | None]:
+    """Достаёт отображаемые дату/время (всегда со временем, если оно есть в title) и unix ts."""
+    if not raw_html:
+        return "", None
+    m_tag = re.search(r'<div\b([^>]*\bchat-msg-date\b[^>]*)>(.*?)</div>', raw_html, re.S | re.I)
+    if not m_tag:
+        m_tag = re.search(r'class="[^"]*chat-msg-date[^"]*"([^>]*)>([^<]*)<', raw_html, re.S | re.I)
+        if not m_tag:
+            return "", None
+        attrs, inner = m_tag.group(1) or "", m_tag.group(2) or ""
+    else:
+        attrs, inner = m_tag.group(1) or "", m_tag.group(2) or ""
+    vis = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", inner)).strip()
+    m_title = re.search(r'\btitle="([^"]+)"', attrs, re.I)
+    if not m_title:
+        m_title = re.search(r"\btitle='([^']+)'", attrs, re.I)
+    title = (m_title.group(1) or "").strip() if m_title else ""
+    ts = _parse_chat_ts(title or vis)
+
+    if vis and re.search(r"\b\d{1,2}:\d{2}\b", vis):
+        return vis, ts
+    if title:
+        m_hm = re.search(r"(\d{1,2}:\d{2})", title)
+        if m_hm:
+            hhmm = m_hm.group(1)
+            if vis:
+                return f"{vis}, {hhmm}", ts
+            if ts is not None:
+                dt = datetime.datetime.fromtimestamp(ts, datetime.timezone(datetime.timedelta(hours=3)))
+                return dt.strftime("%d.%m.%y, %H:%M"), ts
+            return title, ts
+    if ts is not None:
+        dt = datetime.datetime.fromtimestamp(ts, datetime.timezone(datetime.timedelta(hours=3)))
+        return dt.strftime("%d.%m.%y, %H:%M"), ts
+    return vis or title, ts
+
+
+def _parse_online_status_ts(online: bool, status: str) -> float | None:
+    """Оценивает примерный unix timestamp последнего визита собеседника на FunPay по его статусу."""
+    now = time.time()
+    if online:
+        return now
+    s = re.sub(r"\s+", " ", str(status or "").strip().lower())
+    if not s:
+        return None
+    if ("онлайн" in s or s == "в сети") and "был" not in s and "не " not in s:
+        return now
+    if "только что" in s or "сейчас" in s:
+        return now
+    m_rel = re.search(r"(\d+)?\s*(секунд\w*|минут\w*|час\w*|дн\w*|день|суток|сутк\w*|недел\w*)\s+назад", s)
+    if m_rel:
+        n = int(m_rel.group(1) or 1)
+        unit = m_rel.group(2)
+        if unit.startswith("сек"):
+            return now - n
+        if unit.startswith("мин"):
+            return now - n * 60
+        if unit.startswith("час"):
+            return now - n * 3600
+        if unit.startswith(("дн", "ден", "сут")):
+            return now - n * 86400
+        if unit.startswith("нед"):
+            return now - n * 7 * 86400
+    cleaned = re.sub(r"^(?:был[аи]?\s+(?:в\s+сети\s+)?)", "", s).strip()
+    cleaned = re.sub(r"\s+в\s+(\d{1,2}:\d{2})", r", \1", cleaned)
+    return _parse_chat_ts(cleaned)
 
 
 def detect_image_type(raw: bytes) -> tuple[str, str]:
@@ -2294,6 +2366,8 @@ class MiniAppServer:
         other_msg_uids: set[int] = set()
         resolved_cname = str(cname or "")
         out = []
+        last_time = ""
+        last_ts = 0.0
         for m in (msgs or []):
             mid = int(getattr(m, "id", 0) or 0)
             mtype = getattr(m, "type", None)
@@ -2316,7 +2390,15 @@ class MiniAppServer:
                     resolved_cname = str(cand)
                     chat_names[chat_id] = resolved_cname
             img = getattr(m, "image_link", None) or ""
-            tm_m = re.search(r'class="[^"]*chat-msg-date[^"]*"[^>]*>([^<]+)<', raw_html)
+            msg_time, parsed_ts = _extract_msg_time_and_ts(raw_html)
+            if msg_time:
+                last_time = msg_time
+            elif last_time and not is_sys:
+                msg_time = last_time
+            if parsed_ts is not None:
+                last_ts = float(parsed_ts)
+            elif last_ts > 0 and not is_sys:
+                parsed_ts = last_ts
             auth_disp = "FunPay (система)" if (aid == 0 or mod_sys) else (raw_auth or ("Вы" if aid == my_id else (resolved_cname or "Покупатель")))
             out.append({
                 "id": mid,
@@ -2327,7 +2409,8 @@ class MiniAppServer:
                 "type": mtype_name,
                 "text": text,
                 "image": img,
-                "time": tm_m.group(1).strip() if tm_m else "",
+                "time": msg_time,
+                "ts": round(float(parsed_ts), 1) if parsed_ts else 0.0,
             })
 
         if len(other_msg_uids) == 1 and buyer_uid <= 0:
@@ -2459,12 +2542,14 @@ class MiniAppServer:
         stale: bool = False,
     ) -> dict:
         is_banned = self.ctx.get("is_banned", lambda cid: False)
+        last_seen_ts = _parse_online_status_ts(bool(online), str(online_status or ""))
         resp = {
             "chat_id": chat_id,
             "chat_name": cname or f"Chat #{chat_id}",
             "avatar": self._chat_avatars.get(chat_id, ""),
             "online": bool(online),
             "online_status": str(online_status or ""),
+            "last_seen_ts": round(float(last_seen_ts), 1) if last_seen_ts else 0.0,
             "ai_paused_sec": max(0, int(self.ctx.get("_ai_manual_pause_until", {}).get(chat_id, 0) - now)),
             "ai_muted_sec": max(0, int(self.ctx.get("_ai_muted_until", {}).get(chat_id, 0) - now)),
             "escalated": (now - self.ctx.get("_ai_escalated", {}).get(chat_id, 0)) < float(self.ctx.get("AI_ESCALATION_PAUSE", 1800)),
@@ -2578,7 +2663,11 @@ class MiniAppServer:
             return None
         mid = int(getattr(msg, "id", 0) or 0)
         raw_html = getattr(msg, "html", None) or getattr(msg, "raw_html", "") or ""
-        tm_m = re.search(r'class="[^"]*chat-msg-date[^"]*"[^>]*>([^<]+)<', raw_html)
+        msg_time, parsed_ts = _extract_msg_time_and_ts(raw_html)
+        if not msg_time:
+            msg_time = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).strftime("%H:%M:%S")
+        if not parsed_ts:
+            parsed_ts = time.time()
         bot_char = getattr(acc, "_Account__bot_character", "⁤")
         text_val = (getattr(msg, "text", None) or fallback_text or "").replace(bot_char, "", 1).strip()
         img_val = getattr(msg, "image_link", None) or image_url or ""
@@ -2591,7 +2680,8 @@ class MiniAppServer:
             "type": "NON_SYSTEM",
             "text": "" if (img_val and text_val in ("Изображение", "🖼 Изображение")) else text_val,
             "image": img_val,
-            "time": tm_m.group(1).strip() if tm_m else datetime.datetime.now().strftime("%H:%M"),
+            "time": msg_time,
+            "ts": round(float(parsed_ts), 1),
         }
 
     def _append_chat_msgs_cache(self, chat_id: int, msg_dict: dict | None):

@@ -1474,7 +1474,58 @@
     return { card: false, text: raw };
   }
 
-  function buildMsgNode(m, senderKey, grp) {
+  function computeReadMarks(msgs) {
+    let lastInIdx = -1;
+    let lastConfirmIdx = -1;
+    let lastOutIdx = -1;
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (!m.is_system && !m.from_me) lastInIdx = i;
+      if (m.is_system && /подтвердил успешное выполнение|отзыв к заказу|ответил на отзыв/i.test(String(m.text || ""))) {
+        lastConfirmIdx = i;
+      }
+      if (m.from_me && !m.pending) lastOutIdx = i;
+    }
+    const activityAfterIdx = Math.max(lastInIdx, lastConfirmIdx);
+    const meta = state.activeChatMeta || {};
+    const onl = Boolean(meta.online);
+    const lastSeen = Number(meta.last_seen_ts || 0);
+
+    return msgs.map((m, idx) => {
+      if (!m.from_me || m.is_system) return null;
+      if (m.pending) {
+        return { icon: "⏳", cls: "pending", lbl: "", title: "Отправляется на FunPay..." };
+      }
+      if (idx < activityAfterIdx) {
+        return { icon: "✓✓", cls: "read", lbl: "", title: "Покупатель отвечал / закрывал заказ после этого сообщения — точно видел" };
+      }
+      if (idx === lastOutIdx) {
+        if (onl) {
+          return { icon: "✓", cls: "online", lbl: "в сети", title: "Покупатель сейчас онлайн на FunPay (площадка не отслеживает открытие чата)" };
+        }
+        const mTs = Number(m.ts || 0);
+        if (lastSeen > 0 && mTs > 0 && lastSeen < mTs - 60) {
+          return { icon: "✓", cls: "unread", lbl: "не заходил", title: "Последний визит на FunPay был раньше отправки — точно ещё не видел" };
+        }
+        if (lastSeen > 0 && mTs > 0 && lastSeen >= mTs - 60) {
+          return { icon: "✓", cls: "seen-site", lbl: "был на сайте", title: "Заходил на FunPay после отправки, но ответа пока нет (прочтение FunPay не показывает)" };
+        }
+      }
+      return { icon: "✓", cls: "sent", lbl: "", title: "Доставлено на FunPay" };
+    });
+  }
+
+  function applyMetaContent(metaEl, m, readMark) {
+    const timeStr = m.time ? String(m.time) : (m.pending ? "отправляется…" : "");
+    let html = timeStr ? `<span>${esc(timeStr)}</span>` : "";
+    if (readMark) {
+      const lbl = readMark.lbl ? `<span class="msg-tick-lbl">· ${esc(readMark.lbl)}</span>` : "";
+      html += `<span class="msg-tick ${esc(readMark.cls || "sent")}" title="${esc(readMark.title || "")}">${esc(readMark.icon)}${lbl}</span>`;
+    }
+    metaEl.innerHTML = html;
+  }
+
+  function buildMsgNode(m, senderKey, grp, readMark = null) {
     const el = document.createElement("div");
     el.dataset.mid = String(m.id || "");
     if (m.is_system) {
@@ -1515,17 +1566,18 @@
       txt.textContent = m.text;
       el.appendChild(txt);
     }
-    if (m.time) {
+    if (m.time || readMark) {
       const meta = document.createElement("div");
       meta.className = "bubble-meta";
-      meta.textContent = `${m.pending ? "⏳ " : ""}${m.time}`;
+      applyMetaContent(meta, m, readMark);
       el.appendChild(meta);
     }
     return el;
   }
 
-  function msgRenderSig(m, senderKey, grp) {
-    return `${m.is_system ? 1 : 0}|${senderKey}|${grp}|${m.pending ? 1 : 0}|${m.image || ""}|${m.text || ""}|${m.time || ""}`;
+  function msgRenderSig(m, senderKey, grp, readMark = null) {
+    const rmKey = readMark ? `${readMark.cls}|${readMark.icon}|${readMark.lbl || ""}` : "";
+    return `${m.is_system ? 1 : 0}|${senderKey}|${grp}|${m.pending ? 1 : 0}|${m.image || ""}|${m.text || ""}|${m.time || ""}|${rmKey}`;
   }
 
   function renderChatMessages(box, msgs, scrollBottom) {
@@ -1570,25 +1622,27 @@
     }
 
     let lastSenderKey = null;
+    const readMarks = computeReadMarks(msgs);
     msgs.forEach((m, idx) => {
       const midKey = String(m.id || `idx-${idx}`);
       const senderKey = m.is_system ? "sys" : (m.from_me ? "me" : "in");
       const grp = (!m.is_system && senderKey !== lastSenderKey) ? " group-start" : "";
       lastSenderKey = senderKey;
-      const sig = msgRenderSig(m, senderKey, grp);
+      const readMark = readMarks[idx];
+      const sig = msgRenderSig(m, senderKey, grp, readMark);
       let node = existing.get(midKey);
       if (node && node.dataset.rsig === sig) {
         existing.delete(midKey);
-      } else if (node && !m.is_system && node.dataset.imgSrc === (m.image || "") && (m.image || "")) {
-        // Не пересоздаём <img>, чтобы загруженное фото не мигало — обновляем только pending/meta/text
+      } else if (node && !m.is_system && node.dataset.imgSrc === (m.image || "") && ((m.image || "") || node.querySelector(".bubble-meta"))) {
+        // Не пересоздаём DOM/картинку при обновлении галочки прочтения — обновляем только meta/pending
         node.className = `bubble ${senderKey}${grp}${m.pending ? " pending" : ""}`;
         const meta = node.querySelector(".bubble-meta");
-        if (meta && m.time) meta.textContent = `${m.pending ? "⏳ " : ""}${m.time}`;
+        if (meta && (m.time || readMark)) applyMetaContent(meta, m, readMark);
         node.dataset.rsig = sig;
         existing.delete(midKey);
       } else {
         if (node) existing.delete(midKey);
-        node = buildMsgNode(m, senderKey, grp);
+        node = buildMsgNode(m, senderKey, grp, readMark);
         node.dataset.mid = midKey;
         node.dataset.rsig = sig;
         node.dataset.imgSrc = m.image || "";
@@ -1610,7 +1664,8 @@
 
   // Список не изменился — не трогаем DOM: иначе картинки в пузырях мигают на каждом опросе
   function chatSig(msgs) {
-    return `${state.activeChatLoaded ? 1 : 0}|${state.activeChatLoadError || ""}\n` + msgs.map((m) => `${m.id}|${m.from_me ? 1 : 0}|${m.is_system ? 1 : 0}|${m.text || ""}|${m.image || ""}|${m.time || ""}|${m.pending ? 1 : 0}`).join("\n");
+    const cm = state.activeChatMeta || {};
+    return `${state.activeChatLoaded ? 1 : 0}|${state.activeChatLoadError || ""}|${cm.online ? 1 : 0}|${Number(cm.last_seen_ts || 0)}\n` + msgs.map((m) => `${m.id}|${m.from_me ? 1 : 0}|${m.is_system ? 1 : 0}|${m.text || ""}|${m.image || ""}|${m.time || ""}|${Number(m.ts || 0)}|${m.pending ? 1 : 0}`).join("\n");
   }
 
   const normTxt = (t) => String(t || "").replace(/\s+/g, " ").trim();
@@ -1672,8 +1727,15 @@
     state.activeChatMsgs = [];
     state.activeChatSig = "";
     state.activeChatNote = cachedHit ? { note: cachedHit.note || "", tag: cachedHit.tag || "", tag_label: cachedHit.tag_label || "" } : null;
+    const cachedChat = getCached(`chat:${chatId}`);
+    const hasLocalCache = Boolean(cachedChat && Array.isArray(cachedChat.messages) && cachedChat.messages.length);
+    state.activeChatLoaded = hasLocalCache;
+    state.activeChatLoadError = "";
     state.activeChatMeta = {
       banned: Boolean(cachedHit?.banned),
+      online: Boolean(cachedHit?.online || cachedChat?.online),
+      online_status: cachedHit?.online_status || cachedChat?.online_status || "",
+      last_seen_ts: Number(cachedChat?.last_seen_ts || 0),
       ai_paused_sec: 0,
       ai_muted_sec: 0,
       escalated: Boolean(cachedHit?.escalated),
@@ -1684,11 +1746,6 @@
     };
     state.pendingImages = [];
     state.justSent = [];
-
-    const cachedChat = getCached(`chat:${chatId}`);
-    const hasLocalCache = Boolean(cachedChat && Array.isArray(cachedChat.messages) && cachedChat.messages.length);
-    state.activeChatLoaded = hasLocalCache;
-    state.activeChatLoadError = "";
     const initSub = cachedHit?.online
       ? "🟢 В сети"
       : (cachedHit?.online_status
@@ -2075,6 +2132,9 @@
       state.activeChatNote = { note: data.note || "", tag: data.tag || "", tag_label: data.tag_label || "" };
       state.activeChatMeta = {
         banned: Boolean(data.banned),
+        online: Boolean(data.online),
+        online_status: data.online_status || "",
+        last_seen_ts: Number(data.last_seen_ts || 0),
         ai_paused_sec: Number(data.ai_paused_sec || 0),
         ai_muted_sec: Number(data.ai_muted_sec || 0),
         escalated: Boolean(data.escalated),

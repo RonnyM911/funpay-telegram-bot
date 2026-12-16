@@ -3380,5 +3380,45 @@ class SalesHistoryAndFullStatsTests(unittest.TestCase):
                 os.remove(tmp_path)
 
 
+class ChatTimeAndReadMarksTests(unittest.TestCase):
+    def test_extract_msg_time_and_online_status_ts(self):
+        import time
+        from types import SimpleNamespace
+        import webapp_server as ws_mod
+
+        # Старое сообщение: внутри div только дата, а точное время в title
+        html_old = '<div class="chat-msg-item"><div class="chat-msg-date" title="15 декабря, 21:34:12">15.12.26</div><div class="chat-msg-text">Привет</div></div>'
+        t_str, ts_val = ws_mod._extract_msg_time_and_ts(html_old)
+        self.assertEqual(t_str, "15.12.26, 21:34")
+        self.assertIsNotNone(ts_val)
+
+        # Сегодняшнее сообщение с точным временем
+        html_today = '<div class="chat-msg-item"><div class="chat-msg-date" title="сегодня, 18:02:11">18:02:11</div><div class="chat-msg-text">Ок</div></div>'
+        t_str2, ts_val2 = ws_mod._extract_msg_time_and_ts(html_today)
+        self.assertEqual(t_str2, "18:02:11")
+        self.assertIsNotNone(ts_val2)
+
+        # Парсинг последнего визита собеседника
+        now = time.time()
+        ts_onl = ws_mod._parse_online_status_ts(True, "Онлайн")
+        self.assertAlmostEqual(ts_onl, now, delta=5)
+        ts_ago = ws_mod._parse_online_status_ts(False, "Был 2 часа назад")
+        self.assertAlmostEqual(ts_ago, now - 7200, delta=5)
+
+        # Наследование времени для сгруппированного сообщения без chat-msg-date
+        fake_acc = SimpleNamespace(id=777, username="Salomen3000")
+        srv = ws_mod.MiniAppServer({"chat_names": {}, "is_banned": lambda _cid: False})
+        m1 = SimpleNamespace(id=1, author_id=777, author="Вы", text="Раз", html=html_old, image_link=None, type=SimpleNamespace(name="NON_SYSTEM"))
+        m2 = SimpleNamespace(id=2, author_id=777, author="Вы", text="Два", html='<div class="chat-msg-text">Два</div>', image_link=None, type=SimpleNamespace(name="NON_SYSTEM"))
+        fmt, _uid, _cn = srv._format_chat_messages(fake_acc, [m1, m2], 123, "Buyer")
+        self.assertEqual(fmt[0]["time"], "15.12.26, 21:34")
+        self.assertEqual(fmt[1]["time"], "15.12.26, 21:34")
+        self.assertGreater(fmt[1]["ts"], 0)
+
+        resp = srv._build_chat_messages_response(123, "Buyer", fmt, False, "Был 10 минут назад", now)
+        self.assertIn("last_seen_ts", resp)
+        self.assertAlmostEqual(resp["last_seen_ts"], now - 600, delta=5)
+
+
 if __name__ == "__main__":
     unittest.main()
