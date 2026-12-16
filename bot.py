@@ -376,9 +376,9 @@ bot_username: str = ""              # @username нашего бота (для п
 
 # Страховочный обходчик: {(ID чата: текст последнего сообщения)}
 sweep_seen: dict[int, str] = {}
-# (текст, ts) последнего сообщения, уведомлённого обходчиком: Runner может принести то же
+# (текст, ts, image_url) последнего сообщения, уведомлённого обходчиком: Runner может принести то же
 # сообщение позже — тогда второе уведомление не шлём
-_sweep_notified: dict[int, tuple[str, float]] = {}
+_sweep_notified: dict[int, tuple[str, float, str]] = {}
 SWEEP_INTERVAL = 45  # сек между проверками непрочитанных чатов
 
 # Последние известные ID сообщений по чатам (для дельта-запросов к FunPay)
@@ -6241,6 +6241,8 @@ async def notify_sweep_hit(c, prefix: str = "💬 <b>Новое сообщени
     # проверяем автора последнего сообщения чата — своё или бота-помощника
     # (SellNode и т.п.) не уведомляем
     last_author_display = c.name
+    last_image_url = ""
+    last_msg_text = ""
     if mtype is enums.MessageTypes.NON_SYSTEM:
         try:
             if hasattr(acc, "get_chat_history_full"):
@@ -6255,6 +6257,8 @@ async def notify_sweep_hit(c, prefix: str = "💬 <b>Новое сообщени
                     sweep_seen[c.id] = _norm(c.last_message_text)
                     return False
                 last_author_display = _sender_display_name(last_m)
+                last_image_url = str(getattr(last_m, "image_link", None) or "").strip()
+                last_msg_text = str(getattr(last_m, "text", None) or "").strip()
         except Exception as e:
             log.warning("Обходчик: не удалось проверить автора в чате %s: %s", c.id, e)
 
@@ -6271,17 +6275,18 @@ async def notify_sweep_hit(c, prefix: str = "💬 <b>Новое сообщени
     # даёт одинаковый текст, и защита от дублей его отбрасывает
     label = NOTIFY_SYSTEM_TYPES.get(mtype) if mtype else None
     header = label or ("⚠️ <b>Уведомление FunPay</b>" if last_author_display.startswith("FunPay") else prefix)
-    raw_last = (c.last_message_text or "").strip()
+    raw_last = last_msg_text or (c.last_message_text or "").strip()
+    is_img_placeholder = raw_last in ("", "Изображение", "🖼 Изображение")
     if not label and mtype is enums.MessageTypes.NON_SYSTEM:
         hdr_block = f"{header}\n👤 От: <b>{esc(last_author_display)}</b>\n📄 Чат: <i>{esc(c.name)}</i>"
-        body = esc(short(raw_last)) if raw_last not in ("", "Изображение", "🖼 Изображение") else ""
+        body = esc(short(raw_last)) if not is_img_placeholder else ("" if last_image_url else "🖼 <i>Изображение</i>")
         text_n = hdr_block + (f"\n\n{body}" if body else "")
         note_ln = note_line(f"chat:{c.id}")
         if note_ln:
             text_n += f"\n\n{note_ln}"
     else:
         text_n = f"{header}\n📄 Чат: <i>{esc(c.name)}</i>\n\n{esc(short(c.last_message_text))}"
-    buttons = _build_chat_buttons(c.id, c.last_message_text or "", include_ban=True)
+    buttons = _build_chat_buttons(c.id, raw_last or c.last_message_text or "", include_ban=True)
     review_block, auto_status = await _collect_review_and_autoreply(c.id, c.last_message_text or "", mtype)
     if _is_duplicate_feedback_change(c.last_message_text or "", mtype, review_block):
         sweep_seen[c.id] = _norm(c.last_message_text)
@@ -6291,12 +6296,16 @@ async def notify_sweep_hit(c, prefix: str = "💬 <b>Новое сообщени
         text_n += esc(review_block)
     text_n += auto_status
 
-    await notify(fit_text(text_n, 4000), buttons)
+    if not label and mtype is enums.MessageTypes.NON_SYSTEM and last_image_url:
+        await notify_photo(fit_text(text_n, 1000), last_image_url, buttons)
+    else:
+        await notify(fit_text(text_n, 4000), buttons)
     if mtype is enums.MessageTypes.NON_SYSTEM:
-        _sweep_notified[c.id] = (_norm(c.last_message_text or ""), time.time())
+        _sweep_notified[c.id] = (_norm(raw_last or c.last_message_text or ""), time.time(), last_image_url)
     await asyncio.to_thread(_is_our_purchase_sync, c.id, c.last_message_text or "")
-    if mtype is enums.MessageTypes.NON_SYSTEM and (c.last_message_text or "").strip():
-        _ai_schedule(c.id, c.last_message_text or "", c.name or "")
+    if mtype is enums.MessageTypes.NON_SYSTEM and (not is_img_placeholder or last_image_url):
+        ai_txt = "[скриншот]" if (last_image_url and is_img_placeholder) else raw_last
+        _ai_schedule(c.id, ai_txt, c.name or "", has_image=bool(last_image_url))
     return True
 
 
@@ -6455,42 +6464,92 @@ async def notify(text: str, buttons: list | None = None, silent: bool = False):
 
 
 MAX_IMAGE_BYTES = 9 * 1024 * 1024  # лимит фото Telegram ~10 МБ
+_img_tls = threading.local()
+_IMG_MIME_EXT = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def _get_cdn_tls_session() -> _requests.Session:
+    """Потокобезопасная TLS-сессия для скачивания картинок CDN (устойчивая к SSLEOFError)."""
+    sess = getattr(_img_tls, "sess", None)
+    if sess is None:
+        tls_ctx = ssl.create_default_context()
+        tls_ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+        try:
+            tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        except Exception:
+            pass
+        adapter = _FunPayTLSAdapter(tls_ctx, pool_connections=4, pool_maxsize=4)
+        sess = _requests.Session()
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _img_tls.sess = sess
+    return sess
 
 
 def download_image(url: str) -> bytes | None:
-    """Скачивает картинку из FunPay (CDN sfunpay.com)."""
+    """Скачивает картинку из FunPay (CDN sfunpay.com) с ретраями и терпимым TLS."""
     if not url:
         return None
-    try:
-        if url.startswith("/"):
-            url = "https://funpay.com" + url
-        r = _requests.get(url, headers={"user-agent": DEFAULT_UA}, timeout=25)
-        if r.status_code == 200 and r.content and len(r.content) <= MAX_IMAGE_BYTES:
-            ctype = (r.headers.get("content-type") or "").lower()
-            if ctype and not ctype.startswith("image/"):
-                log.warning("Не картинка (%s): %s", ctype, url)
+    full_url = ("https://funpay.com" + url) if url.startswith("/") else str(url).strip()
+    headers = {"user-agent": DEFAULT_UA, "referer": "https://funpay.com/"}
+    sess = _get_cdn_tls_session()
+    for attempt in range(3):
+        r = None
+        try:
+            r = sess.get(full_url, headers=headers, timeout=(8, 25))
+            if r.status_code == 200 and r.content and len(r.content) <= MAX_IMAGE_BYTES:
+                ctype = (r.headers.get("content-type") or "").lower()
+                if ctype and not ctype.startswith("image/"):
+                    log.warning("Не картинка (%s): %s", ctype, full_url)
+                    return None
+                return r.content
+            if r.status_code == 200:
+                log.warning("Картинка слишком большая (%d байт) — пришлю текстом", len(r.content))
                 return None
-            return r.content
-        if r.status_code == 200:
-            log.warning("Картинка слишком большая (%d байт) — пришлю текстом", len(r.content))
-    except Exception as e:
-        log.warning("Не удалось скачать картинку %s: %s", url, e)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            log.warning("Не удалось скачать картинку %s: HTTP %s", full_url, r.status_code)
+            return None
+        except Exception as e:
+            log.warning("Не удалось скачать картинку %s (попытка %d/3): %s", full_url, attempt + 1, e)
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+        finally:
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:
+                    pass
     return None
 
 
 async def notify_photo(text: str, image_url: str, buttons: list | None = None):
-    """Шлёт уведомление с фотографией; при любом сбое — обычным текстом."""
+    """Шлёт уведомление с фотографией; при любом сбое — обычным текстом с пометкой изображения."""
     data = await asyncio.to_thread(download_image, image_url)
     if data:
         try:
             import io
             bio = io.BytesIO(data)
-            bio.name = "funpay.jpg"
+            ext = _IMG_MIME_EXT.get(_detect_image_mime(data) or "", ".jpg")
+            bio.name = f"funpay{ext}"
             await tg.send_file(TG_USER_ID, bio, caption=text, buttons=buttons)
             return
         except Exception as e:
             log.error("Фото не ушло в Telegram: %s", e)
-    await notify(text, buttons)
+    fallback_text = text
+    if "Изображение" not in text:
+        img_href = str(image_url or "").strip()
+        if img_href.startswith("/"):
+            img_href = "https://funpay.com" + img_href
+        img_note = f'🖼 <a href="{esc(img_href)}">Изображение</a>' if img_href.startswith("https://") else "🖼 <i>Изображение</i>"
+        fallback_text = fit_text(f"{text}\n\n{img_note}", 4000)
+    await notify(fallback_text, buttons)
 
 
 # ---------------------------------------------------------------------------- #
@@ -10242,13 +10301,14 @@ def _fetch_chat_image_data_url(url: str, max_bytes: int = LLM_VISION_MAX_BYTES) 
     if not _is_allowed_funpay_image_url(cur_url):
         return None
     cap = max(65536, int(max_bytes or 2_621_440))
-    headers = {"User-Agent": USER_AGENT or "Mozilla/5.0"}
+    headers = {"User-Agent": USER_AGENT or "Mozilla/5.0", "Referer": "https://funpay.com/"}
+    sess = _get_cdn_tls_session()
     resp = None
     try:
         for _ in range(3):
             if not _is_allowed_funpay_image_url(cur_url):
                 return None
-            r = _requests.get(cur_url, headers=headers, timeout=(5, 10), stream=True, allow_redirects=False)
+            r = sess.get(cur_url, headers=headers, timeout=(5, 10), stream=True, allow_redirects=False)
             if 300 <= r.status_code < 400 and r.headers.get("Location"):
                 next_url = urljoin(cur_url, r.headers["Location"])
                 r.close()
@@ -13082,11 +13142,20 @@ async def handle_event(event):
             note_ln = note_line(f"chat:{m.chat_id}")
             if note_ln:
                 text += f"\n\n{note_ln}"
-            # Обходчик мог уведомить об этом же сообщении раньше Runner — повтор текстом не шлём
-            # (скриншот шлём всегда: обходчик присылает его без картинки)
+            # Обходчик мог уведомить об этом же сообщении раньше Runner — повтор не шлём
+            # (но если обходчик не прислал картинку, а у Runner она есть — фото досылаем)
             sv = _sweep_notified.pop(m.chat_id, None)
+            sv_txt = sv[0] if sv else ""
+            sv_ts = sv[1] if sv else 0.0
+            sv_img = sv[2] if (sv and len(sv) > 2) else ""
+            img_norm = str(image_url or "").strip()
+            msg_norm = _norm(m.text or "")
+            same_sweep_text = bool(sv_txt and msg_norm and _same_msg(sv_txt, msg_norm))
             already_by_sweep = bool(
-                not image_url and sv and time.time() - sv[1] < 90 and sv[0] and _same_msg(sv[0], _norm(m.text or ""))
+                sv and time.time() - sv_ts < 90 and (
+                    (img_norm and sv_img == img_norm)
+                    or (not img_norm and not sv_img and same_sweep_text)
+                )
             )
             if already_by_sweep:
                 log.info("Уведомление уже прислал обходчик — повтор пропущен (чат %s)", m.chat_id)
@@ -13109,12 +13178,13 @@ async def handle_event(event):
                         author_name(m) + (f" [{getattr(m, 'badge', '')}]" if getattr(m, "badge", None) else ""),
                         getattr(m, "html", None) or getattr(m, "raw_html", "") or "",
                     )
-            if already_by_sweep and m.text and len(m.text.strip()) >= 1:
+            if already_by_sweep and ((m.text and len(m.text.strip()) >= 1) or image_url):
                 _ai_schedule(
                     m.chat_id,
-                    m.text,
+                    ("[скриншот]" if (image_url and (not m.text or m.text in ("Изображение", "🖼 Изображение"))) else (m.text or "[скриншот]")),
                     author_name(m) + (f" [{getattr(m, 'badge', '')}]" if getattr(m, "badge", None) else ""),
                     getattr(m, "html", None) or getattr(m, "raw_html", "") or "",
+                    has_image=bool(image_url),
                 )
             return
 

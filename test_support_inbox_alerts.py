@@ -3454,5 +3454,113 @@ class RefundDuplicateNotifyTests(unittest.TestCase):
             m_hist.assert_called_once()
 
 
+class SweepPhotoNotificationTests(unittest.TestCase):
+    def test_sweep_sends_photo_and_dedups_runner_event(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        img_url = "https://sfunpay.com/s/chat/test_photo.jpg"
+        chat_obj = SimpleNamespace(
+            id=308177172,
+            name="Firstttme",
+            last_message_text="Изображение",
+            last_message_type=bot.enums.MessageTypes.NON_SYSTEM,
+        )
+        msg_obj = SimpleNamespace(
+            id=999111,
+            chat_id=308177172,
+            chat_name="Firstttme",
+            author="Firstttme",
+            author_username="Firstttme",
+            author_id=555001,
+            text=None,
+            image_link=img_url,
+            type=bot.enums.MessageTypes.NON_SYSTEM,
+            badge=None,
+            html="",
+        )
+        fake_acc = SimpleNamespace(
+            id=777,
+            get_chat_history_full=lambda cid, cname: [msg_obj],
+        )
+        ev = SimpleNamespace(
+            type=bot.enums.EventTypes.NEW_MESSAGE,
+            message=msg_obj,
+        )
+
+        orig_acc = bot.acc
+        orig_sw = dict(bot._sweep_notified)
+        orig_seen = dict(bot.sweep_seen)
+        try:
+            bot.acc = fake_acc
+            bot._sweep_notified.clear()
+            with (
+                patch.object(bot, "notify_photo", new=AsyncMock()) as m_photo,
+                patch.object(bot, "notify", new=AsyncMock()) as m_notify,
+                patch.object(bot, "_ai_schedule") as m_ai,
+                patch.object(bot, "_is_our_purchase_sync", return_value=False),
+                patch.object(bot, "is_banned", return_value=False),
+            ):
+                ok = asyncio.run(bot.notify_sweep_hit(chat_obj, "💬 <b>Непрочитанное сообщение на FunPay</b>"))
+                self.assertTrue(ok)
+                m_notify.assert_not_awaited()
+                m_photo.assert_awaited_once()
+                self.assertEqual(m_photo.await_args.args[1], img_url)
+                self.assertTrue(m_ai.call_args.kwargs.get("has_image"))
+
+                # Тот же самый скриншот приходит из Runner чуть позже — дубль не шлётся
+                asyncio.run(bot.handle_event(ev))
+                self.assertEqual(m_photo.await_count, 1)
+                m_notify.assert_not_awaited()
+        finally:
+            bot.acc = orig_acc
+            bot._sweep_notified.clear()
+            bot._sweep_notified.update(orig_sw)
+            bot.sweep_seen.clear()
+            bot.sweep_seen.update(orig_seen)
+
+    def test_notify_photo_fallback_shows_image_note_and_retries_download(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        calls = {"n": 0}
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+        class _Resp:
+            def __init__(self, status_code, content, ctype="image/png"):
+                self.status_code = status_code
+                self.content = content
+                self.headers = {"content-type": ctype}
+
+            def close(self):
+                pass
+
+        class _Sess:
+            def get(self, url, headers=None, timeout=None):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("EOF occurred in violation of protocol")
+                return _Resp(200, png_bytes)
+
+        with (
+            patch.object(bot, "_get_cdn_tls_session", return_value=_Sess()),
+            patch("bot.time.sleep"),
+        ):
+            data = bot.download_image("https://sfunpay.com/s/chat/retry.png")
+            self.assertEqual(data, png_bytes)
+            self.assertEqual(calls["n"], 2)
+
+        with (
+            patch.object(bot, "download_image", return_value=None),
+            patch.object(bot, "notify", new=AsyncMock()) as m_notify,
+        ):
+            asyncio.run(bot.notify_photo("💬 <b>Новое сообщение</b>\n👤 От: <b>Buyer</b>", "https://sfunpay.com/s/chat/fail.jpg"))
+            m_notify.assert_awaited_once()
+            sent_text = m_notify.await_args.args[0]
+            self.assertIn("Изображение", sent_text)
+            self.assertIn("https://sfunpay.com/s/chat/fail.jpg", sent_text)
+
+
 if __name__ == "__main__":
     unittest.main()
