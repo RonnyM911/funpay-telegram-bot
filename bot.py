@@ -13200,9 +13200,10 @@ async def handle_event(event):
             _invalidate_find_cache(lots=False, sells=True)
             if "REFUND" in str(status).upper():
                 await asyncio.to_thread(_blru_record_order_sync, oid_s, prev_rec, o)
-        # Подтверждение заказа уже присылает подробное уведомление «✅ Заказ подтверждён» из чата —
-        # дублирующее «Статус заказа изменился: CLOSED» пользователю не отправляем.
-        if str(status).upper() == "CLOSED":
+        # Подтверждение и возврат заказа уже присылают подробные уведомления из чата
+        # («✅ Заказ подтверждён» / «💰 Возврат средств») — дубль «Статус заказа изменился» не шлём.
+        st_up = str(status).upper()
+        if st_up == "CLOSED" or "REFUND" in st_up:
             return
         oid_s = str(getattr(o, "id", "") or "")
         buyer_s = str(getattr(o, "buyer_username", "?") or "?")

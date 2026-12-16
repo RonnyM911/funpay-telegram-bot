@@ -702,7 +702,7 @@ class TestSupportTicketClassificationAndFilter(unittest.TestCase):
 
 class TestMiniAppFixes(unittest.TestCase):
     def test_load_balance_supports_balance_object(self):
-        import asyncio
+        import asyncio, datetime
 
         bal_obj = SimpleNamespace(total_rub=5516.68, total_usd=1.25, total_eur=0.0, available_rub=4856.68)
         srv = ws.MiniAppServer({
@@ -720,7 +720,7 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertEqual(bot._order_server(SimpleNamespace(description="💎🔥 ГАЙДЫ И СХЕМЫ: Counter-Strike 2 (CS 2) ⚡ АВТОВЫДАЧА")), "COUNTER-STRIKE 2 (CS 2)")
 
     def test_bot_logs_tail_reads_only_end(self):
-        import asyncio
+        import asyncio, datetime
         import tempfile
 
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
@@ -736,7 +736,7 @@ class TestMiniAppFixes(unittest.TestCase):
             os.remove(path)
 
     def test_profile_concurrent_and_support_session_reuse(self):
-        import asyncio
+        import asyncio, datetime
 
         bal_obj = SimpleNamespace(total_rub=100.0, total_usd=0.0, total_eur=0.0, available_rub=100.0)
 
@@ -872,7 +872,7 @@ class TestMiniAppFixes(unittest.TestCase):
             bot.WEBAPP_URL = orig_url
 
     def test_load_chats_raw_extracts_avatar_and_time_filters_default(self):
-        import asyncio
+        import asyncio, datetime
 
         html_real = (
             '<a class="contact-item unread" data-id="10">'
@@ -902,7 +902,7 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertNotIn(11, srv._chat_avatars)
 
     def test_lots_filter_only_black_russia_and_real_title(self):
-        import asyncio
+        import asyncio, datetime
         from types import SimpleNamespace
 
         prof_html = (
@@ -962,7 +962,7 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertEqual(len(calc["methods"]), 2)
 
     def test_discord_system_author_support_buttons_and_chat_online(self):
-        import asyncio
+        import asyncio, datetime
         discord_txt = "Вы можете перейти в Discord . • Общение за пределами сервера FunPay считается нарушением правил ."
         m_disc = SimpleNamespace(
             id=1,
@@ -1013,7 +1013,7 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertTrue(res["messages"][1]["author"].startswith("FunPay"))
 
     def test_spam_calm_recovery_clears_mute(self):
-        import asyncio
+        import asyncio, datetime
         cid = 888999
         old_llm = bot.LLM_ENABLED
         try:
@@ -1044,7 +1044,7 @@ class TestMiniAppFixes(unittest.TestCase):
             bot._ai_mute_meta.pop(cid, None)
 
     def test_header_online_without_buyer_msgs_and_improved_chat_analysis(self):
-        import asyncio
+        import asyncio, datetime
 
         # 1) Покупатель ни разу не писал в чат (только системки и ответы продавца, как axper001) —
         #    онлайн-статус и uid всё равно вытаскиваются из .chat-header со страницы /chat/?node=...
@@ -1215,7 +1215,7 @@ class TestMiniAppFixes(unittest.TestCase):
             self.assertFalse(bot._is_buyer_looping(9991, long_card))
 
             # 9) silent=True прокидывается в Telegram send_message, а _collect_missed_paid_orders_sync ловит пропущенный за рестарт заказ
-            import asyncio
+            import asyncio, datetime
             import datetime as _dt
             sent_calls = []
             orig_tg = bot.tg
@@ -1610,7 +1610,7 @@ class TestMiniAppFixes(unittest.TestCase):
             bot._ai_repeat_count.update(orig_rep)
 
     def test_balance_resilience_and_week_vs_month_stats(self):
-        import asyncio
+        import asyncio, datetime
         import time
         from types import SimpleNamespace
 
@@ -1679,7 +1679,7 @@ class TestMiniAppFixes(unittest.TestCase):
             bot._order_paid_ts = orig_ts
 
     def test_zero_balance_glitch_does_not_overwrite_last_good_or_poison_cache(self):
-        import asyncio
+        import asyncio, datetime
         from types import SimpleNamespace
 
         # 1) HTML-парсер игнорирует пустой data-balance-total-rub="" и не путает "0 $" с RUB
@@ -1763,7 +1763,7 @@ class TestMiniAppFixes(unittest.TestCase):
         asyncio.run(_check())
 
     def test_chat_ban_unban_and_ai_action_invalidate_cache(self):
-        import asyncio
+        import asyncio, datetime
         bans = {}
         srv = ws.MiniAppServer({
             "bans": bans,
@@ -1813,7 +1813,7 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertGreater(p2["all"], p1["all"])
 
     def test_order_dispute_preview_and_chat_id_resolution(self):
-        import asyncio
+        import asyncio, datetime
         orig_acc = bot.acc
         orig_names = dict(bot.chat_names)
         try:
@@ -2177,7 +2177,7 @@ class TestMiniAppFixes(unittest.TestCase):
             bot.acc = orig_acc
 
     def test_balance_staleness_and_sells_since_out_of_order(self):
-        import asyncio
+        import asyncio, datetime
         # 1) _parse_balance_from_html извлекает ₽, $ и € одновременно
         bal = bot._parse_balance_from_html(
             '<div class="user-link-name">Salomen3000</div>'
@@ -2260,7 +2260,7 @@ class TestMiniAppFixes(unittest.TestCase):
                 os.remove(tf.name)
 
     def test_profile_instant_swr_in_place_refresh_and_bootstrap(self):
-        import asyncio
+        import asyncio, datetime
         import time as _time
 
         state = {
@@ -2486,7 +2486,7 @@ class NegativeReviewAndAutoReplyClassifyTests(unittest.TestCase):
 
 class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
     def test_chat_send_returns_confirmed_message_and_caches_empty_online_status(self):
-        import asyncio
+        import asyncio, datetime
         import webapp_server as ws
 
         online_calls = {"n": 0}
@@ -2567,7 +2567,7 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
         asyncio.run(_scenario())
 
     def test_http_keep_alive_reuses_single_tcp_connection(self):
-        import asyncio
+        import asyncio, datetime
         import webapp_server as ws
 
         srv = ws.MiniAppServer({
@@ -2612,7 +2612,7 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
         asyncio.run(_scenario())
 
     def test_chat_orders_shows_second_account_newest_first_even_when_get_sells_misses(self):
-        import asyncio
+        import asyncio, datetime
         import webapp_server as ws
 
         # 1-й заказ уже в кэше, 2-й только что куплен: _cache_sold_order_by_id теперь принимает (oid, meta)
@@ -2826,7 +2826,7 @@ class ChatSendPerformanceAndKeepAliveTests(unittest.TestCase):
         self.assertEqual(bot._ai_latest_buyer_image_link(msgs_burst, 100), "https://sfunpay.com/s/chat/b2.jpg")
 
     def test_chat_messages_fast_and_swr_cache(self):
-        import asyncio
+        import asyncio, datetime
         import time
         from types import SimpleNamespace
         import webapp_server as ws
@@ -3418,6 +3418,40 @@ class ChatTimeAndReadMarksTests(unittest.TestCase):
         resp = srv._build_chat_messages_response(123, "Buyer", fmt, False, "Был 10 минут назад", now)
         self.assertIn("last_seen_ts", resp)
         self.assertAlmostEqual(resp["last_seen_ts"], now - 600, delta=5)
+
+
+class RefundDuplicateNotifyTests(unittest.TestCase):
+    def test_order_status_changed_refunded_does_not_send_duplicate_notify(self):
+        import asyncio, datetime
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        ev = SimpleNamespace(
+            type=bot.enums.EventTypes.ORDER_STATUS_CHANGED,
+            order=SimpleNamespace(
+                id="UJA95CXC",
+                status=bot.types.OrderStatuses.REFUNDED,
+                price=20.0,
+                description="№31 ЕКБ, Аккаунт 3 лвл",
+                buyer_username="Abdul234111",
+                date=datetime.datetime(2026, 12, 16, 18, 0, tzinfo=bot.SAMARA_TZ),
+                subcategory=SimpleNamespace(id=1442),
+                html="",
+            ),
+        )
+        with (
+            patch.object(bot, "notify", new=AsyncMock()) as m_notify,
+            patch.object(bot, "_blru_record_order_sync") as m_blru,
+            patch.object(bot, "_sales_hist_upsert_order") as m_hist,
+            patch.object(bot, "_schedule_purge"),
+            patch.object(bot, "_invalidate_stats_cache"),
+            patch.object(bot, "_schedule_stats_refresh"),
+            patch.object(bot, "_invalidate_find_cache"),
+        ):
+            asyncio.run(bot.handle_event(ev))
+            m_notify.assert_not_awaited()
+            m_blru.assert_called_once()
+            m_hist.assert_called_once()
 
 
 if __name__ == "__main__":
