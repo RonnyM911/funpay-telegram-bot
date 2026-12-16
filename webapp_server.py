@@ -2422,11 +2422,11 @@ class MiniAppServer:
         return out, int(buyer_uid or 0), resolved_cname
 
     def _store_chat_msgs_cache(self, chat_id: int, msgs_list: list[dict], buyer_uid: int = 0, cname: str = ""):
-        if len(self._chat_msgs_cache) >= 250 and chat_id not in self._chat_msgs_cache:
+        while len(self._chat_msgs_cache) >= 80 and chat_id not in self._chat_msgs_cache:
             try:
                 self._chat_msgs_cache.pop(next(iter(self._chat_msgs_cache)), None)
             except Exception:
-                pass
+                break
         self._chat_msgs_cache[int(chat_id)] = (time.time(), list(msgs_list), int(buyer_uid or 0), str(cname or ""))
 
     def _schedule_prefetch_top_chats(self, raw_chats: list[dict], limit: int = 6):
@@ -4041,8 +4041,10 @@ class MiniAppServer:
 
     def _api_live_pulse(self) -> dict:
         """Сверхлёгкий real-time пульс из RAM: ревизии тем + размер лога + счётчики."""
+        now_m = time.monotonic()
         log_file = self.ctx.get("LOG_FILE")
-        if log_file and os.path.isfile(log_file):
+        if log_file and (now_m - getattr(self, "_last_log_stat_m", 0.0)) >= 4.0 and os.path.isfile(log_file):
+            self._last_log_stat_m = now_m
             try:
                 st = os.stat(log_file)
                 sig = (int(st.st_size), round(float(st.st_mtime), 2))
@@ -4065,8 +4067,10 @@ class MiniAppServer:
         mgr = self.ctx.get("blru_manager")
         if mgr is not None:
             try:
-                bst = mgr.get_state_for_miniapp()
-                cnt = (bst or {}).get("counts") or {}
+                if hasattr(mgr, "get_counts_fast"):
+                    cnt = mgr.get_counts_fast()
+                else:
+                    cnt = (mgr.get_state_for_miniapp() or {}).get("counts") or {}
                 blru_ready = int(cnt.get("eligible_ready") if "eligible_ready" in cnt else cnt.get("ready") or 0)
             except Exception:
                 pass
@@ -4144,12 +4148,13 @@ class MiniAppServer:
     async def _api_blru_sync_ping(self) -> dict:
         mgr = self._blru_mgr()
         acc = self._acc()
-        st = mgr.get_state_for_miniapp()
+        settings = await asyncio.to_thread(mgr.get_settings)
+        counts = await asyncio.to_thread(mgr.get_counts_fast) if hasattr(mgr, "get_counts_fast") else (await asyncio.to_thread(mgr.get_state_for_miniapp))["counts"]
         return {
             "funpay_user": getattr(acc, "username", None) if acc else None,
-            "enabled": bool(st["settings"].get("enabled")),
-            "base_price": st["settings"].get("base_price"),
-            "counts": st["counts"],
+            "enabled": bool(settings.get("enabled")),
+            "base_price": settings.get("base_price"),
+            "counts": counts,
         }
 
     async def _api_blru_sync(self, body: dict) -> dict:
@@ -4191,7 +4196,8 @@ class MiniAppServer:
         if callable(sched) and settings.get("enabled"):
             sched(0.5)
         self._bump_live("blru")
-        return {"settings": settings, "counts": mgr.get_state_for_miniapp()["counts"]}
+        counts = await asyncio.to_thread(mgr.get_counts_fast) if hasattr(mgr, "get_counts_fast") else (await asyncio.to_thread(mgr.get_state_for_miniapp))["counts"]
+        return {"settings": settings, "counts": counts}
 
     async def _api_blru_account_price(self, body: dict) -> dict:
         mgr = self._blru_mgr()
@@ -4279,7 +4285,7 @@ class MiniAppServer:
             "results": results,
             "published_count": len(ok_items),
             "errors": [r.get("message") or r.get("code") for r in fail_items],
-            "state": self._blru_mgr().get_state_for_miniapp(),
+            "state": await asyncio.to_thread(self._blru_mgr().get_state_for_miniapp),
         }
 
     async def _api_blru_reconcile(self, body: dict) -> dict:
@@ -4320,7 +4326,7 @@ class MiniAppServer:
         res = await asyncio.to_thread(rec_fn, force_fill, max_pub)
         self._invalidate("all_lots_br")
         self._invalidate("all_lots_full")
-        res["state"] = self._blru_mgr().get_state_for_miniapp()
+        res["state"] = await asyncio.to_thread(self._blru_mgr().get_state_for_miniapp)
         return res
 
     async def _api_blru_apply_prices_live(self, body: dict) -> dict:

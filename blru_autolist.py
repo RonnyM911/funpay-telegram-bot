@@ -792,6 +792,9 @@ class BlruAutoListManager:
         self._limit_cooldown_until = 0.0
         # Сколько раз подряд аккаунт упал с неопознанной ошибкой FunPay (в памяти, для проверки «виноват ли аккаунт»)
         self._funpay_error_strikes: dict[str, int] = {}
+        self._rev = 0
+        self._counts_cache: tuple[int, dict[str, Any]] | None = None
+        self._state_cache: tuple[int, dict[str, Any]] | None = None
         self._data: dict[str, Any] = self._load_locked()
 
     # ---- Persistence ----
@@ -898,6 +901,9 @@ class BlruAutoListManager:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         os.replace(tmp, self.db_path)
+        self._rev = getattr(self, "_rev", 0) + 1
+        self._counts_cache = None
+        self._state_cache = None
 
     def _push_event_locked(self, text: str, level: str = "info") -> None:
         evs = self._data.setdefault("events", [])
@@ -1272,6 +1278,10 @@ class BlruAutoListManager:
         return cands
 
     def _counts_locked(self) -> dict[str, Any]:
+        cached = getattr(self, "_counts_cache", None)
+        rev = getattr(self, "_rev", 0)
+        if cached is not None and cached[0] == rev:
+            return dict(cached[1])
         counts: dict[str, Any] = {
             "ready": 0,
             "eligible_ready": 0,
@@ -1306,7 +1316,16 @@ class BlruAutoListManager:
                 elif st == "pending_delete":
                     bucket["sold"] += 1
         counts["level_counts"] = dict(sorted(lvl_map.items(), key=lambda x: int(x[0])))
+        self._counts_cache = (getattr(self, "_rev", 0), dict(counts))
         return counts
+
+    def get_counts_fast(self) -> dict[str, Any]:
+        """Сверхлёгкое чтение счётчиков очереди с кэшем по ревизии (для /api/live/pulse)."""
+        cached = getattr(self, "_counts_cache", None)
+        if cached is not None and cached[0] == getattr(self, "_rev", 0):
+            return dict(cached[1])
+        with self._lock:
+            return self._counts_locked()
 
     def upsert_accounts_from_pc(
         self,
@@ -1475,6 +1494,10 @@ class BlruAutoListManager:
 
     def get_state_for_miniapp(self) -> dict[str, Any]:
         with self._lock:
+            rev = getattr(self, "_rev", 0)
+            cached = getattr(self, "_state_cache", None)
+            if cached is not None and cached[0] == rev:
+                return dict(cached[1])
             order_rank = {"ready": 0, "error": 1, "on_sale": 2, "paused": 3, "sold": 4, "refunded": 5}
             rows = []
             wp_metric = str((self._data["settings"].get("wealth_pricing") or {}).get("metric") or "total")
@@ -1525,6 +1548,24 @@ class BlruAutoListManager:
                 "pending_deletions": list(self._data.get("pending_deletions") or []),
                 "events": list(reversed(self._data.get("events") or []))[:25],
             }
+            res = {
+                "settings": self.get_settings(),
+                "sync": {
+                    "token": self.get_sync_token(),
+                    "last_pc_sync_at": self._data.get("last_pc_sync_at") or "",
+                    "last_reconcile_at": self._data.get("last_reconcile_at") or "",
+                    "funpay_total_lots": self._data.get("funpay_total_lots"),
+                    "funpay_active_lots": self._data.get("funpay_active_lots"),
+                    "last_autolist_status": self._data.get("last_autolist_status") or "",
+                    "last_autolist_error": self._data.get("last_autolist_error") or "",
+                },
+                "counts": self._counts_locked(),
+                "accounts": rows,
+                "pending_deletions": list(self._data.get("pending_deletions") or []),
+                "events": list(reversed(self._data.get("events") or []))[:25],
+            }
+            self._state_cache = (rev, res)
+            return dict(res)
 
     def fill_pending(self) -> tuple[int, int]:
         """(свободных слотов, готовых под фильтр аккаунтов) — есть ли ещё что выставлять."""

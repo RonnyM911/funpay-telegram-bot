@@ -713,7 +713,7 @@ _lock_owned = False
 
 _chat_lock = threading.Lock()
 _bg_lock = threading.Lock()
-_bg_sem = threading.BoundedSemaphore(2)
+_bg_sem = threading.BoundedSemaphore(3)
 _last_chat_ts = {"t": 0.0}
 _last_bg_ts = {"t": 0.0}
 MIN_REQUEST_INTERVAL = 0.7  # сек между POST /runner/ (антифлуд FunPay)
@@ -4629,11 +4629,15 @@ def _sync_sales_history(
                     break
                 next_from = nf
             with _sales_hist_lock:
+                was_complete = bool(_sales_hist.get("complete"))
                 if head_updates:
-                    _sales_hist["orders"].update(head_updates)
-                    dirty = True
+                    orders_map = _sales_hist["orders"]
+                    for k_u, v_u in head_updates.items():
+                        if orders_map.get(k_u) != v_u:
+                            orders_map[k_u] = v_u
+                            dirty = True
                 _sales_hist["last_head_ts"] = time.time()
-                if head_done_complete:
+                if head_done_complete and not was_complete:
                     _sales_hist["complete"] = True
                     _sales_hist["backfill_cursor"] = None
                     dirty = True
@@ -4662,8 +4666,11 @@ def _sync_sales_history(
                     pend_updates[rec["id"]] = rec
             with _sales_hist_lock:
                 if pend_updates:
-                    _sales_hist["orders"].update(pend_updates)
-                    dirty = True
+                    orders_map = _sales_hist["orders"]
+                    for k_u, v_u in pend_updates.items():
+                        if orders_map.get(k_u) != v_u:
+                            orders_map[k_u] = v_u
+                            dirty = True
                 stale_paid = [
                     k for k, v in (_sales_hist.get("orders") or {}).items()
                     if v.get("status") == "paid" and k not in pend_ids
@@ -4738,7 +4745,7 @@ def _sync_sales_history(
 def _schedule_sales_backfill():
     """Тихо докачивает и освежает историю продаж в фоновом потоке."""
     global _sales_backfill_thread
-    if _sales_hist.get("complete") and (time.time() - float(_sales_hist.get("last_head_ts") or 0.0) < 45.0):
+    if _sales_hist.get("complete") and (time.time() - float(_sales_hist.get("last_head_ts") or 0.0) < 300.0):
         return
     acc_obj = globals().get("acc")
     if acc_obj is None or not hasattr(acc_obj, "get_sells"):
@@ -4751,16 +4758,18 @@ def _schedule_sales_backfill():
             global _stats_cache, _top_cache, _full_stats_cache
             try:
                 for _ in range(25):
+                    was_complete = bool(_sales_hist.get("complete"))
                     time.sleep(0.8)
                     res = _sync_sales_history(force_head=False, backfill_pages=10, time_budget=18.0, pending=None)
-                    _stats_cache = None
-                    _top_cache = None
-                    _full_stats_cache = None
-                    if _webapp_server is not None:
-                        _webapp_server._invalidate("profile", "stats_history")
-                        _webapp_server._bump_live("profile")
-                    if res.get("complete"):
+                    if res.get("complete") and not was_complete:
+                        _stats_cache = None
+                        _top_cache = None
+                        _full_stats_cache = None
                         log.info("Архив продаж полностью синхронизирован: %s заказов", res.get("total"))
+                        if _webapp_server is not None:
+                            _webapp_server._invalidate("profile", "stats_history")
+                            _webapp_server._bump_live("profile")
+                    if res.get("complete"):
                         break
             except Exception as e:
                 log.debug("Фоновая докачка истории продаж: %s", e)
@@ -4844,7 +4853,7 @@ def collect_full_stats(force: bool = False) -> dict:
         _sync_sales_history(force_head=True, backfill_pages=15 if not has_orders else 6, time_budget=12.0)
     elif not has_orders:
         _sync_sales_history(force_head=False, backfill_pages=0, time_budget=6.0)
-    elif not is_complete or (now - last_head >= 45.0):
+    elif not is_complete or (now - last_head >= 300.0):
         # Не блокируем HTTP-ответ ожиданием сети: отдаём снимок из RAM, докачка/обновление идёт в фоне
         _schedule_sales_backfill()
 
@@ -13160,7 +13169,7 @@ async def handle_event(event):
         _sales_hist_upsert_order(o, save=True)
         _invalidate_stats_cache(keep_raw=True)
         _schedule_stats_refresh(1.0)
-        _invalidate_find_cache(lots=True, sells=True)
+        _invalidate_find_cache(lots=True, sells=False)
         if _webapp_server is not None:
             _webapp_server._invalidate("chats_list", "chats_analysis", "balance", "orders", "profile", "finance", "stats_history")
         asyncio.create_task(_bg_cache_order(str(o.id), o))
@@ -13360,7 +13369,7 @@ async def stats_refresh_loop():
                 _webapp_server._invalidate("profile", "balance")
         except Exception as e:
             log.debug("Фоновый цикл /stats: %s", e)
-        await asyncio.sleep(90.0)
+        await asyncio.sleep(240.0)
 
 
 def _collect_missed_paid_orders_sync(max_age_sec: float = 1200.0) -> list:
@@ -13437,7 +13446,7 @@ async def main():
     global acc, events_queue
 
     asyncio.get_running_loop().set_default_executor(
-        ThreadPoolExecutor(max_workers=24, thread_name_prefix="fp-io")
+        ThreadPoolExecutor(max_workers=12, thread_name_prefix="fp-io")
     )
 
     if not acquire_lock():
