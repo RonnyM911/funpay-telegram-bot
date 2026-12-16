@@ -776,6 +776,14 @@ class MiniAppServer:
             new_prof = await self._build_profile_payload(force=False)
             if isinstance(new_prof, dict) and (new_prof.get("stats") or {}) and not self._balance_unhealthy(new_prof.get("balance")):
                 self._cache["profile"] = (time.time(), new_prof)
+            full_st_fn = self.ctx.get("collect_full_stats")
+            if callable(full_st_fn):
+                try:
+                    new_hist = await asyncio.to_thread(full_st_fn, False)
+                    if isinstance(new_hist, dict) and new_hist.get("summary") is not None:
+                        self._cache["stats_history"] = (time.time(), new_hist)
+                except Exception:
+                    pass
             if include_finance:
                 new_fin = await self._build_finance_payload(force=False)
                 if isinstance(new_fin, dict) and not self._balance_unhealthy(new_fin.get("balance")):
@@ -806,7 +814,7 @@ class MiniAppServer:
         self._profile_bg_task = loop.create_task(_runner())
 
     def _invalidate(self, *prefixes: str):
-        swr_keep_keys = ("profile", "finance", "balance")
+        swr_keep_keys = ("profile", "finance", "balance", "stats_history")
         need_prof_bg = False
         need_fin_bg = False
         now_inv = time.time()
@@ -1246,6 +1254,12 @@ class MiniAppServer:
         # 6. Profile, Finance & Bot Controls
         if method == "GET" and path == "/api/profile":
             return 200, {"ok": True, "data": await self._api_profile(force)}
+
+        if method == "GET" and path == "/api/stats/history":
+            return 200, {"ok": True, "data": await self._api_stats_history(force)}
+
+        if method == "GET" and path == "/api/stats/day":
+            return 200, {"ok": True, "data": await self._api_stats_day(qs.get("date", ""))}
 
         if method == "GET" and path == "/api/finance":
             return 200, {"ok": True, "data": await self._api_finance(force)}
@@ -3810,6 +3824,28 @@ class MiniAppServer:
         if isinstance(res, dict) and (not (res.get("stats") or {}) or self._balance_unhealthy(res.get("balance"))):
             self._cache.pop("profile", None)
         return res
+
+    async def _api_stats_history(self, force: bool) -> dict:
+        fn = self.ctx.get("collect_full_stats")
+        if not callable(fn):
+            return {"complete": True, "total_orders": 0, "summary": {}, "days": {}, "months": [], "servers": {"all": [], "30d": [], "7d": []}, "recent_orders_by_day": {}}
+        if force:
+            inv_stats = self.ctx.get("_invalidate_stats_cache")
+            if callable(inv_stats):
+                inv_stats(keep_raw=True)
+        return await self._cached_swr(
+            "stats_history",
+            55.0,
+            900.0,
+            lambda: asyncio.to_thread(fn, force),
+            force=force,
+        )
+
+    async def _api_stats_day(self, day_str: str) -> dict:
+        fn = self.ctx.get("get_stats_day")
+        if not callable(fn):
+            raise RuntimeError("Функция детальной статистики по дню не подключена")
+        return await asyncio.to_thread(fn, day_str)
 
     async def _build_finance_payload(self, force: bool) -> dict:
         acc = self._acc()

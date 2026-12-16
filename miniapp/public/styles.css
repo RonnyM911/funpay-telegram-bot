@@ -1103,6 +1103,67 @@ details.adv-box > summary {
 .ord-chat-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; margin-bottom: 2px; }
 .ord-chat-txt { font-size: 13px; line-height: 1.38; word-break: break-word; white-space: pre-wrap; }
 
+/* Full Statistics & Day Explorer */
+.stats-cta-btn {
+  width: 100%; margin-top: 10px; padding: 11px 12px; border-radius: 12px;
+  border: 1px solid var(--border-strong); background: var(--accent-soft);
+  color: var(--text); font-weight: 600; font-size: 13.5px; cursor: pointer;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.day-picker-row {
+  display: flex; align-items: center; gap: 6px; margin-top: 8px;
+}
+.day-nav-btn {
+  width: 38px; height: 38px; border-radius: 11px; border: 1px solid var(--border-strong);
+  background: var(--bg-inset); color: var(--text); font-size: 15px; font-weight: 700;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.day-date-input {
+  flex: 1; height: 38px; padding: 0 11px; border-radius: 11px;
+  border: 1px solid var(--border-strong); background: var(--bg-inset);
+  color: var(--text); font-size: 14px; font-weight: 600; color-scheme: dark; min-width: 0;
+}
+.stat-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin-top: 10px; }
+.stat-mini {
+  background: var(--bg-inset); border: 1px solid var(--border); border-radius: 11px; padding: 8px 9px;
+}
+.stat-mini .lbl { font-size: 11px; color: var(--hint); }
+.stat-mini .val { font-size: 15px; font-weight: 700; margin-top: 2px; }
+.stats-bars {
+  display: flex; align-items: flex-end; gap: 3px; height: 118px;
+  padding: 10px 4px 2px; overflow-x: auto; scrollbar-width: none;
+}
+.stats-bars::-webkit-scrollbar { display: none; }
+.stats-bar-col {
+  flex: 1 0 14px; min-width: 11px; max-width: 30px; height: 100%;
+  display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+  cursor: pointer; padding: 0 1px;
+}
+.stats-bar {
+  width: 100%; min-height: 3px; border-radius: 4px 4px 2px 2px;
+  background: rgba(96, 165, 250, 0.36); transition: transform .12s, background .12s;
+}
+.stats-bar-col.zero .stats-bar { background: rgba(140, 160, 184, 0.16); min-height: 2px; }
+.stats-bar-col.best .stats-bar { background: rgba(63, 185, 117, 0.65); }
+.stats-bar-col.active .stats-bar { background: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.stats-bar-lbl { font-size: 9.5px; color: var(--hint); margin-top: 4px; line-height: 1; white-space: nowrap; }
+.stats-bar-col.active .stats-bar-lbl { color: var(--text); font-weight: 700; }
+.srv-bar-row { padding: 7px 0; border-bottom: 1px solid var(--border); }
+.srv-bar-row:last-child { border-bottom: 0; padding-bottom: 2px; }
+.srv-bar-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
+.srv-bar-track {
+  height: 5px; border-radius: 99px; background: var(--bg-inset); margin-top: 5px; overflow: hidden;
+}
+.srv-bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent-2), var(--accent)); }
+.day-orders-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; max-height: 340px; overflow: auto; }
+.day-order-item {
+  padding: 8px 10px; border-radius: 11px; background: var(--bg-inset); border: 1px solid var(--border);
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; cursor: pointer;
+}
+.day-order-item:active { transform: scale(0.99); }
+.clickable-row { cursor: pointer; }
+.clickable-row:active { opacity: 0.78; }
+
 @media (max-width: 420px) {
   .topbar-right { gap: 4px; }
   .chip-btn { padding: 5px 9px; font-size: 12px; }

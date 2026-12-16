@@ -658,6 +658,9 @@ MARK_ON = "✔️"
 # Кэш распарсенных проданных аккаунтов (order_id -> {entries, level, server, ...})
 ORDERS_ACC_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "orders_accounts_cache.json")
 orders_acc_cache: dict[str, dict] = {}
+
+# Полный инкрементальный архив продаж с самого первого заказа (для мгновенной /stats и выбора любого дня)
+SALES_HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sales_history_cache.json")
 _orders_acc_lock = threading.Lock()
 _orders_acc_save_lock = threading.Lock()
 _bot_start_ts: float = time.time()
@@ -4255,9 +4258,10 @@ _raw_sells_lock = threading.Lock()
 
 
 def _invalidate_stats_cache(keep_raw: bool = False):
-    global _stats_cache, _top_cache, _raw_sells_cache, _raw_sells_stale
+    global _stats_cache, _top_cache, _raw_sells_cache, _raw_sells_stale, _full_stats_cache
     _stats_cache = None
     _top_cache = None
+    _full_stats_cache = None
     if keep_raw and _raw_sells_cache is not None:
         _raw_sells_stale = True
     else:
@@ -4372,6 +4376,657 @@ def _get_sells_since(since_ts: float, max_pages: int = 15, time_budget: float = 
         return list(collected), early_stop
 
 
+_sales_hist_lock = threading.Lock()
+_sales_hist_loaded = False
+_sales_hist: dict = {
+    "version": 1,
+    "complete": False,
+    "backfill_cursor": None,
+    "last_head_ts": 0.0,
+    "last_paid_sync": 0.0,
+    "orders": {},
+}
+_full_stats_cache: tuple[float, dict] | None = None
+_sales_backfill_task: asyncio.Task | None = None
+
+_RU_MONTH_NAMES = {
+    1: "Январь", 2: "Февраль", 3: "Март", 4: "Апрель",
+    5: "Май", 6: "Июнь", 7: "Июль", 8: "Август",
+    9: "Сентябрь", 10: "Октябрь", 11: "Ноябрь", 12: "Декабрь",
+}
+
+
+def _status_to_code(status_obj) -> str:
+    if status_obj == types.OrderStatuses.CLOSED:
+        return "closed"
+    if status_obj == types.OrderStatuses.REFUNDED:
+        return "refunded"
+    if status_obj == types.OrderStatuses.PAID:
+        return "paid"
+    name = str(getattr(status_obj, "name", status_obj) or "").lower()
+    if "refund" in name:
+        return "refunded"
+    if "close" in name:
+        return "closed"
+    return "paid"
+
+
+def _code_to_status(code: str):
+    c = str(code or "").lower()
+    if c == "closed":
+        return types.OrderStatuses.CLOSED
+    if c == "refunded":
+        return types.OrderStatuses.REFUNDED
+    return types.OrderStatuses.PAID
+
+
+def _order_to_hist_record(o) -> dict | None:
+    oid = str(getattr(o, "id", "") or "").strip().lstrip("#").upper()
+    if not oid:
+        return None
+    ts = _order_paid_ts(o)
+    if ts is None or ts <= 0:
+        return None
+    dt = datetime.datetime.fromtimestamp(ts, SAMARA_TZ)
+    return {
+        "id": oid,
+        "ts": round(float(ts), 1),
+        "day": dt.strftime("%Y-%m-%d"),
+        "month": dt.strftime("%Y-%m"),
+        "hm": dt.strftime("%H:%M"),
+        "price": round(float(getattr(o, "price", 0) or 0), 2),
+        "status": _status_to_code(getattr(o, "status", None)),
+        "server": _order_server(o),
+        "buyer": str(getattr(o, "buyer_username", None) or "").strip()[:64],
+        "desc": " ".join(str(getattr(o, "description", None) or "").split())[:140],
+    }
+
+
+def _hist_rec_to_pseudo_order(rec: dict):
+    from types import SimpleNamespace
+    ts = float(rec.get("ts") or 0.0)
+    return SimpleNamespace(
+        id=rec.get("id", ""),
+        price=float(rec.get("price") or 0.0),
+        status=_code_to_status(rec.get("status", "closed")),
+        description=rec.get("desc", ""),
+        buyer_username=rec.get("buyer", ""),
+        date=datetime.datetime.fromtimestamp(ts, SAMARA_TZ) if ts > 0 else None,
+        html="",
+    )
+
+
+def _sales_hist_load(force: bool = False):
+    global _sales_hist_loaded, _sales_hist
+    with _sales_hist_lock:
+        if _sales_hist_loaded and not force:
+            return
+        try:
+            with open(SALES_HISTORY_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("orders"), dict):
+                _sales_hist = {
+                    "version": 1,
+                    "complete": bool(data.get("complete", False)),
+                    "backfill_cursor": data.get("backfill_cursor"),
+                    "last_head_ts": float(data.get("last_head_ts") or 0.0),
+                    "last_paid_sync": float(data.get("last_paid_sync") or 0.0),
+                    "orders": {str(k).lstrip("#").upper(): v for k, v in data["orders"].items() if isinstance(v, dict)},
+                }
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning("Не удалось прочитать sales_history_cache.json: %s", e)
+        _sales_hist_loaded = True
+
+
+def _sales_hist_save():
+    try:
+        with _sales_hist_lock:
+            snap = {
+                "version": 1,
+                "complete": bool(_sales_hist.get("complete", False)),
+                "backfill_cursor": _sales_hist.get("backfill_cursor"),
+                "last_head_ts": float(_sales_hist.get("last_head_ts") or 0.0),
+                "last_paid_sync": float(_sales_hist.get("last_paid_sync") or 0.0),
+                "orders": dict(_sales_hist.get("orders") or {}),
+            }
+            tmp = f"{SALES_HISTORY_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, SALES_HISTORY_FILE)
+    except Exception as e:
+        log.warning("Не удалось сохранить sales_history_cache.json: %s", e)
+
+
+def _sales_hist_upsert_order(o, save: bool = False):
+    global _full_stats_cache
+    _sales_hist_load()
+    rec = _order_to_hist_record(o)
+    if rec is None:
+        return
+    with _sales_hist_lock:
+        _sales_hist["orders"][rec["id"]] = rec
+        _full_stats_cache = None
+    if save:
+        _sales_hist_save()
+
+
+def _sync_sales_history(
+    force_head: bool = False,
+    backfill_pages: int = 8,
+    time_budget: float = 12.0,
+    pending: list | None = None,
+) -> dict:
+    """Быстрый инкрементальный синк истории продаж:
+    1) Читает 1–3 свежие страницы (до уже сохранённых закрытых заказов).
+    2) Актуализирует незавершённые ('paid') заказы через pending.
+    3) Если полная история ещё не скачана (complete=False), порционно докачивает хвост до конца."""
+    global _full_stats_cache
+    _sales_hist_load()
+    now = time.time()
+    acc_obj = globals().get("acc")
+    if acc_obj is None or not hasattr(acc_obj, "get_sells"):
+        with _sales_hist_lock:
+            return {"complete": bool(_sales_hist.get("complete")), "total": len(_sales_hist.get("orders") or {})}
+
+    t0 = time.monotonic()
+    dirty = False
+
+    # 1. Быстрый head-sync свежих заказов
+    need_head = force_head or (now - float(_sales_hist.get("last_head_ts") or 0.0) >= 45.0) or not _sales_hist.get("orders")
+    if need_head:
+        with _sales_hist_lock:
+            existing_snapshot = {
+                k: (v.get("status"), float(v.get("ts") or 0.0))
+                for k, v in (_sales_hist.get("orders") or {}).items()
+            }
+        next_from = None
+        head_done_complete = False
+        head_updates: dict[str, dict] = {}
+        try:
+            for p_idx in range(6):
+                if p_idx > 0 and (time.monotonic() - t0 >= max(3.0, time_budget * 0.6)):
+                    break
+                nf, batch = acc_obj.get_sells(start_from=next_from)
+                if not batch:
+                    head_done_complete = True
+                    break
+                settled_streak = 0
+                for o in batch:
+                    rec = _order_to_hist_record(o)
+                    if rec is None:
+                        continue
+                    head_updates[rec["id"]] = rec
+                    prev = existing_snapshot.get(rec["id"])
+                    if (
+                        prev is not None
+                        and prev[0] == rec["status"]
+                        and rec["status"] in ("closed", "refunded")
+                        and (now - rec["ts"]) > 72 * 3600
+                    ):
+                        settled_streak += 1
+                    else:
+                        settled_streak = 0
+                if nf is None:
+                    head_done_complete = True
+                    break
+                if settled_streak >= 20 and p_idx >= 0 and _sales_hist.get("orders"):
+                    break
+                next_from = nf
+            with _sales_hist_lock:
+                if head_updates:
+                    _sales_hist["orders"].update(head_updates)
+                    dirty = True
+                _sales_hist["last_head_ts"] = time.time()
+                if head_done_complete:
+                    _sales_hist["complete"] = True
+                    _sales_hist["backfill_cursor"] = None
+                    dirty = True
+        except Exception as e:
+            log.warning("Head-синк истории продаж прерван: %s", e)
+
+    # 2. Сверяем все 'paid' заказы (чтобы закрытые/отменённые никогда не висели фантомами)
+    if pending is not None or force_head or (now - float(_sales_hist.get("last_paid_sync") or 0.0) >= 180.0):
+        try:
+            pend_list = pending
+            if pend_list is None:
+                _, pend_list = acc_obj.get_sells(state="paid")
+            pend_ids: set[str] = set()
+            pend_updates: dict[str, dict] = {}
+            for o in pend_list or []:
+                rec = _order_to_hist_record(o)
+                if rec is not None:
+                    pend_ids.add(rec["id"])
+                    pend_updates[rec["id"]] = rec
+            with _sales_hist_lock:
+                if pend_updates:
+                    _sales_hist["orders"].update(pend_updates)
+                    dirty = True
+                stale_paid = [
+                    k for k, v in (_sales_hist.get("orders") or {}).items()
+                    if v.get("status") == "paid" and k not in pend_ids
+                ]
+                _sales_hist["last_paid_sync"] = time.time()
+            # Точечно уточняем исчезнувшие из paid заказы (закрыты или возвращены)
+            for oid in stale_paid[:5]:
+                if time.monotonic() - t0 >= time_budget:
+                    break
+                try:
+                    ord_full = acc_obj.get_order(oid)
+                    rec2 = _order_to_hist_record(ord_full)
+                    if rec2 is not None:
+                        with _sales_hist_lock:
+                            _sales_hist["orders"][oid] = rec2
+                            dirty = True
+                except Exception:
+                    pass
+        except Exception as e:
+            log.debug("Сверка paid в архиве продаж пропущена: %s", e)
+
+    # 3. Порционная докачка ранней истории (backfill) до самого первого заказа
+    if backfill_pages > 0 and not _sales_hist.get("complete"):
+        with _sales_hist_lock:
+            cursor = _sales_hist.get("backfill_cursor")
+            if cursor is None and _sales_hist.get("orders"):
+                # Если голова уже есть, а курсор потерян — аккуратно пройдёмся с самого начала
+                cursor = None
+        pages_done = 0
+        try:
+            while pages_done < backfill_pages and (time.monotonic() - t0 < time_budget):
+                nf, batch = acc_obj.get_sells(start_from=cursor)
+                pages_done += 1
+                if not batch:
+                    with _sales_hist_lock:
+                        _sales_hist["complete"] = True
+                        _sales_hist["backfill_cursor"] = None
+                        dirty = True
+                    break
+                batch_updates: dict[str, dict] = {}
+                for o in batch:
+                    rec = _order_to_hist_record(o)
+                    if rec is not None:
+                        batch_updates[rec["id"]] = rec
+                with _sales_hist_lock:
+                    if batch_updates:
+                        _sales_hist["orders"].update(batch_updates)
+                    _sales_hist["backfill_cursor"] = nf
+                    if nf is None:
+                        _sales_hist["complete"] = True
+                    dirty = True
+                if nf is None:
+                    break
+                cursor = nf
+                time.sleep(0.12)
+        except Exception as e:
+            log.warning("Backfill истории продаж прерван на стр. %d: %s", pages_done, e)
+
+    if dirty:
+        with _sales_hist_lock:
+            _full_stats_cache = None
+        _sales_hist_save()
+
+    with _sales_hist_lock:
+        complete = bool(_sales_hist.get("complete"))
+        total = len(_sales_hist.get("orders") or {})
+    if not complete:
+        _schedule_sales_backfill()
+    return {"complete": complete, "total": total}
+
+
+def _schedule_sales_backfill():
+    """Тихо докачивает раннюю историю продаж в фоне, пока complete не станет True."""
+    global _sales_backfill_task
+    if _sales_hist.get("complete"):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _sales_backfill_task is not None and not _sales_backfill_task.done():
+        return
+
+    async def _run():
+        global _stats_cache, _top_cache, _full_stats_cache
+        try:
+            for _ in range(30):
+                await asyncio.sleep(1.5)
+                res = await asyncio.to_thread(_sync_sales_history, False, 10, 15.0, None)
+                _stats_cache = None
+                _top_cache = None
+                _full_stats_cache = None
+                if _webapp_server is not None:
+                    _webapp_server._invalidate("profile", "stats_history")
+                    _webapp_server._bump_live("profile")
+                if res.get("complete"):
+                    break
+        except Exception as e:
+            log.debug("Фоновая докачка истории продаж: %s", e)
+
+    _sales_backfill_task = loop.create_task(_run())
+
+
+def _sales_hist_orders_since(since_ts: float) -> tuple[list, bool] | None:
+    """Если архив покрывает since_ts — возвращает ([pseudo_orders], complete_for_period), иначе None."""
+    _sales_hist_load()
+    with _sales_hist_lock:
+        orders_map = _sales_hist.get("orders") or {}
+        if not orders_map:
+            return None
+        complete = bool(_sales_hist.get("complete"))
+        all_recs = list(orders_map.values())
+    oldest_ts = min(float(r.get("ts") or 0.0) for r in all_recs)
+    if not complete and oldest_ts > since_ts:
+        return None
+    picked = [_hist_rec_to_pseudo_order(r) for r in all_recs if float(r.get("ts") or 0.0) >= since_ts]
+    picked.sort(key=lambda o: -(o.date.timestamp() if o.date else 0.0))
+    return picked, False
+
+
+def _aggregate_day_stats(recs: list[dict]) -> dict:
+    earned = 0.0
+    refund = 0.0
+    closed = paid = refunded = 0
+    srv_map: dict[str, dict] = {}
+    for r in recs:
+        p = float(r.get("price") or 0.0)
+        st = r.get("status") or "closed"
+        srv = r.get("server") or "ПРОЧЕЕ"
+        if st == "refunded":
+            refund += p
+            refunded += 1
+        else:
+            earned += p
+            if st == "paid":
+                paid += 1
+            else:
+                closed += 1
+            s_rec = srv_map.setdefault(srv, {"server": srv, "count": 0, "revenue": 0.0})
+            s_rec["count"] += 1
+            s_rec["revenue"] = round(s_rec["revenue"] + p, 2)
+    sold = closed + paid
+    rev = round(earned - refund, 2)
+    top_srvs = sorted(srv_map.values(), key=lambda x: (-x["revenue"], -x["count"]))
+    return {
+        "revenue": rev,
+        "earned": round(earned, 2),
+        "refund": round(refund, 2),
+        "sold": sold,
+        "closed": closed,
+        "paid": paid,
+        "refunded": refunded,
+        "avg_check": round(earned / sold, 2) if sold > 0 else 0.0,
+        "servers": top_srvs,
+    }
+
+
+def collect_full_stats(force: bool = False) -> dict:
+    """Полная статистика с самого начала аккаунта: по дням, месяцам, серверам и сводка за всё время."""
+    global _full_stats_cache
+    now = time.time()
+    if not force and _full_stats_cache is not None and (now - _full_stats_cache[0] < 55.0):
+        return _full_stats_cache[1]
+
+    if force:
+        _sync_sales_history(force_head=True, backfill_pages=15, time_budget=16.0)
+    else:
+        _sync_sales_history(force_head=False, backfill_pages=6, time_budget=6.0)
+
+    _sales_hist_load()
+    with _sales_hist_lock:
+        complete = bool(_sales_hist.get("complete"))
+        recs = list((_sales_hist.get("orders") or {}).values())
+
+    now_sam = datetime.datetime.now(SAMARA_TZ)
+    today_day = now_sam.strftime("%Y-%m-%d")
+    cut_30d = now - 30 * 86400
+    cut_7d = now - 7 * 86400
+    cut_recent_days = (now_sam - datetime.timedelta(days=13)).strftime("%Y-%m-%d")
+
+    recs.sort(key=lambda r: -float(r.get("ts") or 0.0))
+
+    by_day: dict[str, list[dict]] = {}
+    by_month: dict[str, list[dict]] = {}
+    buyers_cnt: dict[str, int] = {}
+    buyers_rev: dict[str, float] = {}
+    srv_all: dict[str, dict] = {}
+    srv_30d: dict[str, dict] = {}
+    srv_7d: dict[str, dict] = {}
+
+    total_earned = 0.0
+    total_refund = 0.0
+    closed = paid = refunded = 0
+    first_ts = None
+    first_day = today_day
+
+    def _add_srv(target: dict[str, dict], srv: str, st: str, price: float):
+        item = target.setdefault(srv, {"server": srv, "count": 0, "closed": 0, "paid": 0, "refunded": 0, "revenue": 0.0, "earned": 0.0, "refund": 0.0})
+        if st == "refunded":
+            item["refunded"] += 1
+            item["refund"] += price
+        else:
+            item["count"] += 1
+            if st == "paid":
+                item["paid"] += 1
+            else:
+                item["closed"] += 1
+            item["earned"] += price
+        item["revenue"] = round(item["earned"] - item["refund"], 2)
+
+    for r in recs:
+        ts = float(r.get("ts") or 0.0)
+        day = str(r.get("day") or "")
+        month = str(r.get("month") or "")
+        st = r.get("status") or "closed"
+        price = float(r.get("price") or 0.0)
+        srv = str(r.get("server") or "ПРОЧЕЕ")
+        buyer = str(r.get("buyer") or "").strip()
+
+        if ts > 0 and (first_ts is None or ts < first_ts):
+            first_ts = ts
+            first_day = day or first_day
+        if day:
+            by_day.setdefault(day, []).append(r)
+        if month:
+            by_month.setdefault(month, []).append(r)
+
+        if st == "refunded":
+            total_refund += price
+            refunded += 1
+        else:
+            total_earned += price
+            if st == "paid":
+                paid += 1
+            else:
+                closed += 1
+            if buyer:
+                buyers_cnt[buyer] = buyers_cnt.get(buyer, 0) + 1
+                buyers_rev[buyer] = round(buyers_rev.get(buyer, 0.0) + price, 2)
+
+        _add_srv(srv_all, srv, st, price)
+        if ts >= cut_30d:
+            _add_srv(srv_30d, srv, st, price)
+        if ts >= cut_7d:
+            _add_srv(srv_7d, srv, st, price)
+
+    days_map: dict[str, dict] = {}
+    best_day = None
+    for d_key, d_recs in sorted(by_day.items()):
+        agg = _aggregate_day_stats(d_recs)
+        days_map[d_key] = {
+            "day": d_key,
+            "revenue": agg["revenue"],
+            "earned": agg["earned"],
+            "refund": agg["refund"],
+            "sold": agg["sold"],
+            "closed": agg["closed"],
+            "paid": agg["paid"],
+            "refunded": agg["refunded"],
+            "avg_check": agg["avg_check"],
+            "servers": agg["servers"][:8],
+        }
+        if best_day is None or agg["revenue"] > best_day["revenue"] or (agg["revenue"] == best_day["revenue"] and agg["sold"] > best_day["sold"]):
+            best_day = {
+                "day": d_key,
+                "revenue": agg["revenue"],
+                "sold": agg["sold"],
+                "avg_check": agg["avg_check"],
+            }
+
+    months_list = []
+    for m_key in sorted(by_month.keys(), reverse=True):
+        m_recs = by_month[m_key]
+        m_agg = _aggregate_day_stats(m_recs)
+        try:
+            y_s, mn_s = m_key.split("-", 1)
+            m_lbl = f"{_RU_MONTH_NAMES.get(int(mn_s), mn_s)} {y_s}"
+        except Exception:
+            m_lbl = m_key
+        m_days_active = len({r.get("day") for r in m_recs if r.get("status") != "refunded"})
+        months_list.append({
+            "month": m_key,
+            "label": m_lbl,
+            "revenue": m_agg["revenue"],
+            "earned": m_agg["earned"],
+            "refund": m_agg["refund"],
+            "sold": m_agg["sold"],
+            "closed": m_agg["closed"],
+            "paid": m_agg["paid"],
+            "refunded": m_agg["refunded"],
+            "avg_check": m_agg["avg_check"],
+            "days_active": m_days_active,
+        })
+
+    def _finish_srv_list(mp: dict[str, dict]) -> list[dict]:
+        rows = list(mp.values())
+        tot_cnt = sum(x["count"] for x in rows) or 1
+        out = []
+        for x in sorted(rows, key=lambda i: (-i["revenue"], -i["count"])):
+            c = x["count"]
+            out.append({
+                "server": x["server"],
+                "count": c,
+                "closed": x["closed"],
+                "paid": x["paid"],
+                "refunded": x["refunded"],
+                "revenue": round(x["revenue"], 2),
+                "avg_price": round(x["earned"] / c, 2) if c > 0 else 0.0,
+                "share_pct": round(c * 100.0 / tot_cnt, 1),
+            })
+        return out[:25]
+
+    total_sold = closed + paid
+    total_revenue = round(total_earned - total_refund, 2)
+    days_active = sum(1 for d in days_map.values() if d["sold"] > 0)
+    try:
+        d_first = datetime.date.fromisoformat(first_day)
+        d_today = datetime.date.fromisoformat(today_day)
+        days_total = max(1, (d_today - d_first).days + 1) if recs else 0
+    except Exception:
+        days_total = max(1, days_active) if recs else 0
+
+    repeat_buyers = sum(1 for c in buyers_cnt.values() if c >= 2)
+    top_buyer_row = None
+    if buyers_cnt:
+        tb_name = max(buyers_cnt.keys(), key=lambda nm: (buyers_cnt[nm], buyers_rev.get(nm, 0.0)))
+        top_buyer_row = {"name": tb_name, "count": buyers_cnt[tb_name], "revenue": buyers_rev.get(tb_name, 0.0)}
+
+    recent_orders_by_day: dict[str, list[dict]] = {}
+    for d_key, d_recs in by_day.items():
+        if d_key >= cut_recent_days:
+            recent_orders_by_day[d_key] = [
+                {
+                    "id": r.get("id", ""),
+                    "hm": r.get("hm", ""),
+                    "ts": r.get("ts", 0),
+                    "price": r.get("price", 0),
+                    "status": r.get("status", "closed"),
+                    "server": r.get("server", ""),
+                    "buyer": r.get("buyer", ""),
+                    "desc": r.get("desc", ""),
+                }
+                for r in d_recs
+            ]
+
+    payload = {
+        "complete": complete,
+        "total_orders": len(recs),
+        "today_day": today_day,
+        "summary": {
+            "first_day": first_day if recs else None,
+            "first_ts": first_ts,
+            "days_total": days_total,
+            "days_active": days_active,
+            "total_revenue": total_revenue,
+            "total_earned": round(total_earned, 2),
+            "total_refund": round(total_refund, 2),
+            "total_sold": total_sold,
+            "closed": closed,
+            "paid": paid,
+            "refunded": refunded,
+            "avg_check": round(total_earned / total_sold, 2) if total_sold > 0 else 0.0,
+            "avg_per_cal_day": round(total_revenue / days_total, 2) if days_total > 0 else 0.0,
+            "avg_per_active_day": round(total_revenue / days_active, 2) if days_active > 0 else 0.0,
+            "best_day": best_day,
+            "unique_buyers": len(buyers_cnt),
+            "repeat_buyers": repeat_buyers,
+            "top_buyer": top_buyer_row,
+        },
+        "days": days_map,
+        "months": months_list,
+        "servers": {
+            "all": _finish_srv_list(srv_all),
+            "30d": _finish_srv_list(srv_30d),
+            "7d": _finish_srv_list(srv_7d),
+        },
+        "recent_orders_by_day": recent_orders_by_day,
+        "updated_at": int(time.time()),
+    }
+    _full_stats_cache = (time.time(), payload)
+    return payload
+
+
+def get_stats_day(day_str: str) -> dict:
+    """Мгновенный срез всех продаж и итогов за конкретную дату YYYY-MM-DD из архива."""
+    target = str(day_str or "").strip()[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", target):
+        raise ValueError("Некорректная дата (ожидается YYYY-MM-DD)")
+    _sales_hist_load()
+    with _sales_hist_lock:
+        recs = [dict(r) for r in (_sales_hist.get("orders") or {}).values() if r.get("day") == target]
+        complete = bool(_sales_hist.get("complete"))
+    recs.sort(key=lambda r: -float(r.get("ts") or 0.0))
+    agg = _aggregate_day_stats(recs)
+    return {
+        "day": target,
+        "complete": complete,
+        "summary": {
+            "revenue": agg["revenue"],
+            "earned": agg["earned"],
+            "refund": agg["refund"],
+            "sold": agg["sold"],
+            "closed": agg["closed"],
+            "paid": agg["paid"],
+            "refunded": agg["refunded"],
+            "avg_check": agg["avg_check"],
+        },
+        "servers": agg["servers"],
+        "orders": [
+            {
+                "id": r.get("id", ""),
+                "hm": r.get("hm", ""),
+                "ts": r.get("ts", 0),
+                "price": r.get("price", 0),
+                "status": r.get("status", "closed"),
+                "server": r.get("server", ""),
+                "buyer": r.get("buyer", ""),
+                "desc": r.get("desc", ""),
+            }
+            for r in recs
+        ],
+    }
+
+
 def collect_stats(progress=None) -> dict:
     """Баланс + заказы за сегодня, 7 дней, неделю и месяц + неподтверждённые.
     Блокирующая — вызывать в отдельном потоке."""
@@ -4400,14 +5055,25 @@ def collect_stats(progress=None) -> dict:
                 log.warning("Статистика: не удалось получить неподтверждённые: %s", e)
                 return []
 
-        # Запускаем баланс, историю продаж и неподтверждённые заказы (до 2 параллельно, чтобы не рвало TLS)
+        # Запускаем баланс и неподтверждённые; затем используем быстрый инкрементальный архив (1-2 стр.)
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_bal = pool.submit(_get_balance_safe)
-            f_sells = pool.submit(_get_sells_since, fetch_since, 30, 45.0, progress)
             f_paid = pool.submit(_fetch_paid)
             balance = f_bal.result()
-            raw_orders, early_stop = f_sells.result()
             pending = f_paid.result()
+
+        raw_orders = None
+        early_stop = False
+        try:
+            _sync_sales_history(force_head=False, backfill_pages=8, time_budget=12.0, pending=pending)
+            hist_res = _sales_hist_orders_since(fetch_since)
+            if hist_res is not None:
+                raw_orders, early_stop = hist_res
+        except Exception as e:
+            log.debug("collect_stats архив fallback: %s", e)
+
+        if raw_orders is None:
+            raw_orders, early_stop = _get_sells_since(fetch_since, 30, 45.0, progress)
 
         res = _finish_stats(balance, raw_orders, midnight, early_stop,
                             cal_week=cal_week, cal_month=cal_month, pending=pending)
@@ -4530,7 +5196,15 @@ def collect_top(days: int = 30, progress=None) -> list[dict]:
     if _top_cache is not None and _top_cache[1] == days and now_t - _top_cache[0] < STATS_CACHE_TTL:
         return _top_cache[2]
     since = now_t - days * 24 * 3600
-    orders, _ = _get_sells_since(since, max_pages=15, time_budget=18.0, progress=progress)
+    orders = None
+    try:
+        hist_res = _sales_hist_orders_since(since)
+        if hist_res is not None:
+            orders, _ = hist_res
+    except Exception:
+        pass
+    if orders is None:
+        orders, _ = _get_sells_since(since, max_pages=15, time_budget=18.0, progress=progress)
 
     by_server: dict[str, list[float]] = {}
     for o in orders:
@@ -12397,11 +13071,12 @@ async def handle_event(event):
         _schedule_purge([int(sub_id), 1442] if sub_id else [1442])
         _schedule_blru_reconcile(delay_sec=9.0)
         _lots_cache_ts = 0.0
+        _sales_hist_upsert_order(o, save=True)
         _invalidate_stats_cache(keep_raw=True)
         _schedule_stats_refresh(1.0)
         _invalidate_find_cache(lots=True, sells=True)
         if _webapp_server is not None:
-            _webapp_server._invalidate("chats_list", "chats_analysis", "balance", "orders", "profile", "finance")
+            _webapp_server._invalidate("chats_list", "chats_analysis", "balance", "orders", "profile", "finance", "stats_history")
         asyncio.create_task(_bg_cache_order(str(o.id), o))
         _schedule_after_payment_hint(o)
         await _notify_new_order_event(o)
@@ -12422,9 +13097,10 @@ async def handle_event(event):
         sub_id = getattr(getattr(o, "subcategory", None), "id", None)
         _schedule_purge([int(sub_id), 1442] if sub_id else [1442])
         _invalidate_stats_cache(keep_raw=True)
+        _sales_hist_upsert_order(o, save=True)
         _schedule_stats_refresh(1.0)
         if _webapp_server is not None:
-            _webapp_server._invalidate("balance", "orders", "profile", "finance")
+            _webapp_server._invalidate("balance", "orders", "profile", "finance", "stats_history")
         if oid_s:
             _invalidate_find_cache(lots=False, sells=True)
             if "REFUND" in str(status).upper():
@@ -12702,6 +13378,7 @@ async def main():
     await asyncio.to_thread(_load_bans)
     _load_notes()
     await asyncio.to_thread(_load_orders_acc_cache)
+    await asyncio.to_thread(_sales_hist_load)
     if banned_users:
         log.info("Забаненных пользователей: %d", len(banned_users))
 
@@ -12798,6 +13475,8 @@ async def main():
                 "html_escape_basic": html_escape_basic,
                 "collect_stats": collect_stats,
                 "collect_top": collect_top,
+                "collect_full_stats": collect_full_stats,
+                "get_stats_day": get_stats_day,
                 "_invalidate_stats_cache": _invalidate_stats_cache,
                 "_parse_balance_from_html": _parse_balance_from_html,
                 "_bot_start_ts": _bot_start_ts,

@@ -3248,5 +3248,125 @@ class ReviewDisputeAutoTicketTests(unittest.TestCase):
             self.assertEqual(seen[0][3], (8, 45))
 
 
+class SalesHistoryAndFullStatsTests(unittest.TestCase):
+    def test_sales_history_backfill_head_sync_and_full_stats_and_day_api(self):
+        import datetime, tempfile, os, asyncio
+        from types import SimpleNamespace
+
+        now = datetime.datetime(2026, 12, 16, 15, 0, tzinfo=bot.SAMARA_TZ).timestamp()
+        t_today = now - 1800
+        t_yest = now - 26 * 3600
+        t_old_nov = datetime.datetime(2026, 11, 10, 14, 20, tzinfo=bot.SAMARA_TZ).timestamp()
+
+        o1 = SimpleNamespace(id="ORD001", price=25.0, status=bot.types.OrderStatuses.PAID,
+                             description="№10 KAZAN, Аккаунт 3 лвл", buyer_username="B1",
+                             date=datetime.datetime.fromtimestamp(t_today, bot.SAMARA_TZ), html="")
+        o2 = SimpleNamespace(id="ORD002", price=30.0, status=bot.types.OrderStatuses.CLOSED,
+                             description="№10 KAZAN, Аккаунт 3 лвл", buyer_username="B1",
+                             date=datetime.datetime.fromtimestamp(t_yest, bot.SAMARA_TZ), html="")
+        o3 = SimpleNamespace(id="ORD003", price=50.0, status=bot.types.OrderStatuses.CLOSED,
+                             description="№24 SPB, Топ лот", buyer_username="B2",
+                             date=datetime.datetime.fromtimestamp(t_old_nov, bot.SAMARA_TZ), html="")
+        o4_ref = SimpleNamespace(id="ORD004", price=20.0, status=bot.types.OrderStatuses.REFUNDED,
+                                 description="№24 SPB, Возврат", buyer_username="B3",
+                                 date=datetime.datetime.fromtimestamp(t_old_nov + 600, bot.SAMARA_TZ), html="")
+
+        calls = []
+
+        def fake_get_sells(start_from=None, state=None):
+            calls.append((start_from, state))
+            if state == "paid":
+                return None, [o1]
+            if start_from is None:
+                return "page2", [o1, o2]
+            if start_from == "page2":
+                return None, [o3, o4_ref]
+            return None, []
+
+        fake_acc = SimpleNamespace(id=1, username="Salomen3000", get_sells=fake_get_sells, get_order=lambda oid: o1)
+        fd, tmp_path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.remove(tmp_path)
+
+        orig_hist = dict(bot._sales_hist)
+        orig_loaded = bot._sales_hist_loaded
+        orig_full_cache = bot._full_stats_cache
+        orig_stats_cache = bot._stats_cache
+        orig_top_cache = bot._top_cache
+        try:
+            bot._sales_hist = {"version": 1, "complete": False, "backfill_cursor": None, "last_head_ts": 0.0, "last_paid_sync": 0.0, "orders": {}}
+            bot._sales_hist_loaded = True
+            bot._full_stats_cache = None
+            bot._stats_cache = None
+            bot._top_cache = None
+            with (
+                patch.object(bot, "SALES_HISTORY_FILE", tmp_path),
+                patch.object(bot, "acc", fake_acc),
+                patch.object(bot, "_get_balance_safe", return_value={"rub": 500.0}),
+                patch.object(bot, "SAMARA_TZ", bot.SAMARA_TZ),
+            ):
+                full = bot.collect_full_stats(force=True)
+                self.assertTrue(full["complete"])
+                self.assertEqual(full["total_orders"], 4)
+                s = full["summary"]
+                # earned = 25 + 30 + 50 = 105, refund = 20, revenue = 85, sold = 3
+                self.assertEqual(s["total_sold"], 3)
+                self.assertAlmostEqual(s["total_earned"], 105.0)
+                self.assertAlmostEqual(s["total_refund"], 20.0)
+                self.assertAlmostEqual(s["total_revenue"], 85.0)
+                self.assertEqual(s["first_day"], "2026-11-10")
+                self.assertEqual(s["unique_buyers"], 2)
+                self.assertEqual(s["top_buyer"]["name"], "B1")
+                self.assertEqual(s["top_buyer"]["count"], 2)
+                self.assertEqual(len(full["months"]), 2)
+                self.assertEqual(full["servers"]["all"][0]["server"], "KAZAN")
+
+                nov_day = bot.get_stats_day("2026-11-10")
+                self.assertEqual(nov_day["day"], "2026-11-10")
+                self.assertEqual(nov_day["summary"]["sold"], 1)
+                self.assertEqual(nov_day["summary"]["refunded"], 1)
+                self.assertAlmostEqual(nov_day["summary"]["revenue"], 30.0)
+                self.assertEqual(len(nov_day["orders"]), 2)
+
+                # collect_stats использует архив без _get_sells_since и без early_stop
+                with patch.object(bot, "_get_sells_since") as m_gs:
+                    cs = bot.collect_stats()
+                    m_gs.assert_not_called()
+                    self.assertFalse(cs["early_stop"])
+
+                # HTTP API /api/stats/history и /api/stats/day в webapp_server
+                import webapp_server as ws_mod
+                srv = ws_mod.MiniAppServer({
+                    "WEBAPP_PROXY_SECRET": "sec",
+                    "BOT_TOKEN": "tok",
+                    "TG_USER_ID": 1,
+                    "get_acc": lambda: fake_acc,
+                    "collect_full_stats": bot.collect_full_stats,
+                    "get_stats_day": bot.get_stats_day,
+                    "_invalidate_stats_cache": bot._invalidate_stats_cache,
+                })
+                with (
+                    patch.object(ws_mod, "verify_proxy_secret", return_value=True),
+                    patch.object(ws_mod, "verify_telegram_init_data", return_value=(True, {"id": 1}, "")),
+                ):
+                    code_h, body_h = asyncio.run(srv.dispatch("GET", "/api/stats/history", {}, {}, b""))
+                    self.assertEqual(code_h, 200)
+                    self.assertTrue(body_h["ok"])
+                    self.assertEqual(body_h["data"]["total_orders"], 4)
+
+                    code_d, body_d = asyncio.run(srv.dispatch("GET", "/api/stats/day", {"date": "2026-11-10"}, {}, b""))
+                    self.assertEqual(code_d, 200)
+                    self.assertTrue(body_d["ok"])
+                    self.assertEqual(len(body_d["data"]["orders"]), 2)
+        finally:
+            bot._sales_hist = orig_hist
+            bot._sales_hist_loaded = orig_loaded
+            bot._full_stats_cache = orig_full_cache
+            bot._stats_cache = orig_stats_cache
+            bot._top_cache = orig_top_cache
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+
 if __name__ == "__main__":
     unittest.main()

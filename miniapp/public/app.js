@@ -68,6 +68,12 @@
     blruAdvOpen: false,
     tickets: [],
     profile: null,
+    statsHistory: null,
+    statsDay: "",
+    statsChartRange: "14d",
+    statsTopRange: "all",
+    statsDayCache: {},
+    statsDayLoading: "",
     finance: null,
     botStatus: null,
     moreSub: "overview",
@@ -4392,6 +4398,7 @@
       if (isForce && btn) btn.classList.add("spinning");
       try {
         if (s === "overview") await drawProfileOverview(isForce);
+        else if (s === "stats") await drawStatsHistory(isForce);
         else if (s === "finance") await drawFinance(isForce);
         else if (s === "reviews") await drawReviews(isForce);
         else if (s === "settings") drawSettings();
@@ -4407,6 +4414,7 @@
         <div class="sticky-tools">
           <div class="pills pills-wrap" style="padding-top:0">
             <button class="pill ${state.moreSub === "overview" ? "active" : ""}" data-ms="overview">📊 Профиль</button>
+            <button class="pill ${state.moreSub === "stats" ? "active" : ""}" data-ms="stats">📈 Статистика</button>
             <button class="pill ${state.moreSub === "finance" ? "active" : ""}" data-ms="finance">💳 Финансы</button>
             <button class="pill ${state.moreSub === "reviews" ? "active" : ""}" data-ms="reviews">⭐ Отзывы</button>
             <button class="pill ${state.moreSub === "bot" ? "active" : ""}" data-ms="bot">🤖 Бот и AI</button>
@@ -4426,6 +4434,7 @@
     const sub = state.moreSub;
     const here = () => onTab("more")() && state.moreSub === sub;
     if (sub === "overview") startLiveRefresh(() => drawProfileOverview(false, true), LIVE.stats, typingGuard, here);
+    else if (sub === "stats") startLiveRefresh(() => drawStatsHistory(false, true), LIVE.stats, typingGuard, here);
     else if (sub === "finance") startLiveRefresh(() => drawFinance(false, true), LIVE.stats, typingGuard, here);
     else if (sub === "reviews") startLiveRefresh(() => drawReviews(false, true), LIVE.stats, typingGuard, here);
     else if (sub === "bot") startLiveRefresh(() => drawBotControl(true), LIVE.bot, botControlGuard, here);
@@ -4493,8 +4502,22 @@
         ${(p.top_servers || []).length
           ? p.top_servers.map((s) => `<div class="card-row"><span>${esc(s.server)}</span><b>${s.count} шт • ${Math.round((s.revenue ?? s.sum) || 0)} ₽</b></div>`).join("")
           : `<div class="small muted">${hasStats ? "Нет данных" : "Загрузка статистики…"}</div>`}
+        <button type="button" class="stats-cta-btn" id="btn-open-full-stats">
+          <span>📈 Вся статистика с начала и выбор дня</span>
+          <span>→</span>
+        </button>
       </div>
     `);
+    const goStats = $("btn-open-full-stats");
+    if (goStats) {
+      goStats.onclick = () => {
+        haptic("light");
+        stopPolling();
+        state.moreSub = "stats";
+        if ($("more-body")) resetBoxHtml($("more-body"), `<div class="center-msg">Загружаю статистику...</div>`);
+        renderMoreTab(false);
+      };
+    }
   }
 
   async function drawProfileOverview(force, silent = false) {
@@ -4533,6 +4556,354 @@
     } catch (e) {
       if (cached && state.tab === "more" && state.moreSub === "overview" && !state.subView) {
         renderProfileBox($("more-body"), cached, false);
+      }
+      if (force) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
+      if (!silent && !cached && $("more-body")) redrawStable($("more-body"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    } finally {
+      if (!force && $("m-ref")) $("m-ref").classList.remove("spinning");
+    }
+  }
+
+  function shiftIsoDay(isoDay, deltaDays) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDay || ""));
+    if (!m) return String(isoDay || "");
+    const t = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) + deltaDays * 86400000;
+    const d = new Date(t);
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+  }
+
+  function fmtRuDay(isoDay, withWd = false) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDay || ""));
+    if (!m) return String(isoDay || "—");
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    const mos = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+    const wds = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
+    const base = `${Number(m[3])} ${mos[d.getUTCMonth()] || m[2]} ${m[1]}`;
+    return withWd ? `${base} (${wds[d.getUTCDay()]})` : base;
+  }
+
+  function orderStatusBadge(st) {
+    const s = String(st || "").toLowerCase();
+    if (s === "paid") return `<span class="badge-pill warn">⏳ Ожидает</span>`;
+    if (s === "refunded") return `<span class="badge-pill danger">↩️ Возврат</span>`;
+    return `<span class="badge-pill ok">✅ Закрыт</span>`;
+  }
+
+  async function loadStatsDayOrders(dayStr) {
+    if (!dayStr || state.statsDayLoading === dayStr) return;
+    state.statsDayLoading = dayStr;
+    try {
+      const res = await api(`/api/stats/day?date=${encodeURIComponent(dayStr)}`, { timeout: 12000 });
+      if (res && Array.isArray(res.orders)) {
+        state.statsDayCache[dayStr] = res;
+      }
+    } catch (_) {
+      state.statsDayCache[dayStr] = { day: dayStr, orders: [], error: true };
+    } finally {
+      if (state.statsDayLoading === dayStr) state.statsDayLoading = "";
+      if (state.tab === "more" && state.moreSub === "stats" && !state.subView && state.statsHistory) {
+        renderStatsHistoryBox($("more-body"), state.statsHistory, false);
+      }
+    }
+  }
+
+  function renderStatsHistoryBox(box, h, syncing = false) {
+    if (!box || !h) return;
+    const sum = h.summary || {};
+    const daysMap = h.days || {};
+    const todayDay = h.today_day || new Date(Date.now() + 4 * 3600000).toISOString().slice(0, 10);
+    const firstDay = sum.first_day || todayDay;
+    if (!state.statsDay || state.statsDay > todayDay) state.statsDay = todayDay;
+    const selDay = state.statsDay;
+
+    const recentOrders = (h.recent_orders_by_day || {})[selDay];
+    const cachedDay = state.statsDayCache[selDay];
+    const dayInfo = daysMap[selDay] || { revenue: 0, earned: 0, refund: 0, sold: 0, closed: 0, paid: 0, refunded: 0, avg_check: 0, servers: [] };
+    const dayHasOrders = (Number(dayInfo.sold || 0) + Number(dayInfo.refunded || 0)) > 0;
+    const dayOrders = Array.isArray(recentOrders) ? recentOrders : (cachedDay && Array.isArray(cachedDay.orders) ? cachedDay.orders : null);
+    if (dayHasOrders && dayOrders === null && state.statsDayLoading !== selDay) {
+      loadStatsDayOrders(selDay);
+    }
+
+    // Построение ряда дней для интерактивного графика
+    const cr = state.statsChartRange || "14d";
+    const chartDays = [];
+    if (cr === "month") {
+      const ym = selDay.slice(0, 7);
+      const [yy, mm] = ym.split("-").map(Number);
+      const daysInMo = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
+      for (let d = 1; d <= daysInMo; d++) {
+        const ds = `${ym}-${String(d).padStart(2, "0")}`;
+        if (ds > todayDay) break;
+        if (firstDay && ds < firstDay && ds < selDay) continue;
+        chartDays.push(ds);
+      }
+      if (!chartDays.length) chartDays.push(selDay);
+    } else {
+      const span = cr === "30d" ? 30 : 14;
+      for (let i = span - 1; i >= 0; i--) {
+        const ds = shiftIsoDay(todayDay, -i);
+        chartDays.push(ds);
+      }
+    }
+    let chartMax = 1;
+    let chartRevSum = 0;
+    let chartSoldSum = 0;
+    chartDays.forEach((ds) => {
+      const rec = daysMap[ds];
+      const r = rec ? Math.max(0, Number(rec.revenue || 0)) : 0;
+      if (r > chartMax) chartMax = r;
+      if (rec) {
+        chartRevSum += Number(rec.revenue || 0);
+        chartSoldSum += Number(rec.sold || 0);
+      }
+    });
+
+    const best = sum.best_day || null;
+    const yestDay = shiftIsoDay(todayDay, -1);
+    const prev2Day = shiftIsoDay(todayDay, -2);
+    const topRange = state.statsTopRange || "all";
+    const srvList = ((h.servers || {})[topRange]) || [];
+    const srvMax = srvList.length ? Math.max(1, Number(srvList[0].revenue || 0)) : 1;
+    const months = h.months || [];
+    const moMax = months.length ? Math.max(1, ...months.map((m) => Number(m.revenue || 0))) : 1;
+
+    const statusLine = h.complete
+      ? `✅ Полная история с ${fmtRuDay(firstDay)} • ${sum.total_sold || 0} продаж (${h.total_orders || 0} зак.)`
+      : `⏳ Докачиваю раннюю историю (сейчас ${h.total_orders || 0} зак.)…`;
+    const updTs = h.updated_at ? new Date(Number(h.updated_at) * 1000) : new Date();
+    const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}`;
+
+    const sig = JSON.stringify({
+      selDay,
+      cr,
+      topRange,
+      syncing,
+      upd: h.updated_at,
+      total: h.total_orders,
+      complete: h.complete,
+      dayOrdLen: dayOrders ? dayOrders.length : -1,
+      dayLoading: state.statsDayLoading === selDay,
+    });
+
+    const prevBars = box.querySelector(".stats-bars");
+    const prevBarsScroll = prevBars ? prevBars.scrollLeft : null;
+
+    redrawStable(box, sig, `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="small muted">${statusLine}${syncing ? " • обновляю…" : ""}</div>
+          <span class="small muted">${updStr}</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <div class="card-title">📅 Статистика за день</div>
+          <div style="font-size:20px;font-weight:800;letter-spacing:-0.02em">${Math.round(dayInfo.revenue || 0)} ₽</div>
+        </div>
+        <div class="small muted" style="margin-top:2px">${fmtRuDay(selDay, true)}${dayInfo.refund > 0 ? ` • возвраты −${Math.round(dayInfo.refund)} ₽` : ""}</div>
+
+        <div class="day-picker-row">
+          <button type="button" class="day-nav-btn" id="st-prev-day" ${selDay <= firstDay ? "disabled" : ""} title="Предыдущий день">◀</button>
+          <input type="date" id="st-day-pick" class="day-date-input" value="${esc(selDay)}" min="${esc(firstDay)}" max="${esc(todayDay)}" />
+          <button type="button" class="day-nav-btn" id="st-next-day" ${selDay >= todayDay ? "disabled" : ""} title="Следующий день">▶</button>
+        </div>
+
+        <div class="pills pills-wrap" style="padding:8px 0 2px;gap:6px">
+          <button type="button" class="pill ${selDay === todayDay ? "active" : ""}" data-stday="${esc(todayDay)}">Сегодня</button>
+          <button type="button" class="pill ${selDay === yestDay ? "active" : ""}" data-stday="${esc(yestDay)}">Вчера</button>
+          <button type="button" class="pill ${selDay === prev2Day ? "active" : ""}" data-stday="${esc(prev2Day)}">Позавчера</button>
+          ${best ? `<button type="button" class="pill ${selDay === best.day ? "active" : ""}" data-stday="${esc(best.day)}">🏆 Рекорд (${fmtRuDay(best.day).split(" ").slice(0, 2).join(" ")})</button>` : ""}
+        </div>
+
+        <div class="stat-grid-3">
+          <div class="stat-mini"><div class="lbl">Продажи</div><div class="val">${dayInfo.sold || 0} шт</div></div>
+          <div class="stat-mini"><div class="lbl">Ср. чек</div><div class="val">${Math.round(dayInfo.avg_check || 0)} ₽</div></div>
+          <div class="stat-mini"><div class="lbl">Ожид / Возвр</div><div class="val">${dayInfo.paid || 0} / ${dayInfo.refunded || 0}</div></div>
+        </div>
+
+        ${(dayInfo.servers || []).length ? `
+          <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:9px">
+            ${dayInfo.servers.map((s) => `<span class="badge-pill">${esc(s.server)}: ${s.count} шт • ${Math.round(s.revenue || 0)} ₽</span>`).join("")}
+          </div>` : ""}
+
+        <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+          <div class="small muted" style="font-weight:600">Заказы за ${fmtRuDay(selDay)}${dayOrders ? ` (${dayOrders.length})` : ""}</div>
+          ${!dayHasOrders
+            ? `<div class="small muted" style="margin-top:5px">За этот день продаж не было.</div>`
+            : dayOrders === null
+              ? `<div class="small muted" style="margin-top:5px">⏳ Загружаю заказы дня…</div>`
+              : `<div class="day-orders-list">
+                  ${dayOrders.map((o) => `
+                    <div class="day-order-item" data-stoid="${esc(o.id)}">
+                      <div style="min-width:0">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                          <b>#${esc(o.id)}</b>
+                          <span class="small muted">${esc(o.hm || "")}</span>
+                          ${orderStatusBadge(o.status)}
+                        </div>
+                        <div class="small muted" style="margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(o.server || "ПРОЧЕЕ")} • ${esc(o.buyer || "покупатель")}</div>
+                      </div>
+                      <b style="white-space:nowrap;font-size:14px">${Math.round(o.price || 0)} ₽</b>
+                    </div>
+                  `).join("")}
+                </div>`
+          }
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div>
+            <div class="card-title">📊 График по дням</div>
+            <div class="small muted">За период: ${Math.round(chartRevSum)} ₽ • ${chartSoldSum} продаж (тап по столбцу — выбрать день)</div>
+          </div>
+          <div class="pills" style="padding:0;gap:5px">
+            <button type="button" class="pill ${cr === "14d" ? "active" : ""}" data-stcr="14d">14д</button>
+            <button type="button" class="pill ${cr === "30d" ? "active" : ""}" data-stcr="30d">30д</button>
+            <button type="button" class="pill ${cr === "month" ? "active" : ""}" data-stcr="month">Месяц</button>
+          </div>
+        </div>
+        <div class="stats-bars">
+          ${chartDays.map((ds) => {
+            const r = daysMap[ds] ? Math.max(0, Number(daysMap[ds].revenue || 0)) : 0;
+            const hPct = r > 0 ? Math.max(8, Math.round((r / chartMax) * 100)) : 0;
+            const dNum = Number(ds.slice(8, 10));
+            const isSel = ds === selDay;
+            const isBest = best && ds === best.day;
+            const cls = [r <= 0 ? "zero" : "", isBest ? "best" : "", isSel ? "active" : ""].filter(Boolean).join(" ");
+            return `
+              <div class="stats-bar-col ${cls}" data-stbar="${esc(ds)}" title="${esc(ds)}: ${Math.round(r)} ₽">
+                <div class="stats-bar" style="height:${hPct}%"></div>
+                <div class="stats-bar-lbl">${dNum}</div>
+              </div>`;
+          }).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">💎 Вся статистика с самого начала</div>
+        <div class="cred-box" style="margin-top:8px">
+          <div class="cred-line"><span>Чистая выручка</span><b style="font-size:18px">${Math.round(sum.total_revenue || 0)} ₽</b></div>
+          ${sum.total_refund > 0 ? `<div class="cred-line"><span class="small muted">Оборот / Возвраты</span><span class="small muted">${Math.round(sum.total_earned || 0)} ₽ / −${Math.round(sum.total_refund || 0)} ₽ (${sum.refunded || 0} шт)</span></div>` : ""}
+          <div class="cred-line"><span class="small muted">Всего продаж</span><b>${sum.total_sold || 0} шт (${sum.closed || 0} закр., ${sum.paid || 0} ожид.)</b></div>
+          <div class="cred-line"><span class="small muted">Средний чек</span><b>${Math.round(sum.avg_check || 0)} ₽</b></div>
+          <div class="cred-line"><span class="small muted">В среднем в день</span><b>${Math.round(sum.avg_per_cal_day || 0)} ₽ <span class="small muted">(в активный: ${Math.round(sum.avg_per_active_day || 0)} ₽)</span></b></div>
+          <div class="cred-line"><span class="small muted">Старт продаж</span><b>${fmtRuDay(sum.first_day)} <span class="small muted">(${sum.days_total || 0} дн., активных ${sum.days_active || 0})</span></b></div>
+          ${best ? `<div class="cred-line clickable-row" id="st-best-row"><span class="small muted">🏆 Рекордный день</span><b>${fmtRuDay(best.day)} • ${Math.round(best.revenue || 0)} ₽ (${best.sold} шт)</b></div>` : ""}
+          <div class="cred-line"><span class="small muted">Покупателей</span><b>${sum.unique_buyers || 0} <span class="small muted">(повторных: ${sum.repeat_buyers || 0})</span></b></div>
+          ${sum.top_buyer ? `<div class="cred-line"><span class="small muted">Топ-покупатель</span><b>${esc(sum.top_buyer.name)} • ${sum.top_buyer.count} зак. (${Math.round(sum.top_buyer.revenue || 0)} ₽)</b></div>` : ""}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">🗓 По месяцам (с самого начала)</div>
+        ${months.length ? months.map((m) => {
+          const wPct = Math.max(4, Math.round((Number(m.revenue || 0) / moMax) * 100));
+          return `
+            <div class="srv-bar-row clickable-row" data-stmo="${esc(m.month)}">
+              <div class="srv-bar-top">
+                <b>${esc(m.label)}</b>
+                <b>${Math.round(m.revenue || 0)} ₽</b>
+              </div>
+              <div class="small muted" style="margin-top:2px">${m.sold || 0} продаж • ср. ${Math.round(m.avg_check || 0)} ₽ • актив. дн.: ${m.days_active || 0}${m.refunded ? ` • возвр.: ${m.refunded}` : ""}</div>
+              <div class="srv-bar-track"><div class="srv-bar-fill" style="width:${wPct}%"></div></div>
+            </div>`;
+        }).join("") : `<div class="small muted" style="margin-top:6px">Пока нет данных.</div>`}
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="card-title">🏆 Топ серверов</div>
+          <div class="pills" style="padding:0;gap:5px">
+            <button type="button" class="pill ${topRange === "all" ? "active" : ""}" data-sttr="all">Всё время</button>
+            <button type="button" class="pill ${topRange === "30d" ? "active" : ""}" data-sttr="30d">30д</button>
+            <button type="button" class="pill ${topRange === "7d" ? "active" : ""}" data-sttr="7d">7д</button>
+          </div>
+        </div>
+        ${srvList.length ? srvList.map((s) => {
+          const wPct = Math.max(4, Math.round((Number(s.revenue || 0) / srvMax) * 100));
+          return `
+            <div class="srv-bar-row">
+              <div class="srv-bar-top">
+                <span><b>${esc(s.server)}</b> <span class="small muted">(${s.share_pct}%)</span></span>
+                <b>${s.count} шт • ${Math.round(s.revenue || 0)} ₽</b>
+              </div>
+              <div class="small muted" style="margin-top:2px">ср. ${Math.round(s.avg_price || 0)} ₽${s.refunded ? ` • возвратов: ${s.refunded}` : ""}</div>
+              <div class="srv-bar-track"><div class="srv-bar-fill" style="width:${wPct}%"></div></div>
+            </div>`;
+        }).join("") : `<div class="small muted" style="margin-top:6px">Нет продаж за выбранный период.</div>`}
+      </div>
+    `);
+
+    const barsEl = box.querySelector(".stats-bars");
+    if (barsEl) {
+      if (prevBarsScroll !== null) barsEl.scrollLeft = prevBarsScroll;
+      else barsEl.scrollLeft = barsEl.scrollWidth;
+    }
+
+    const pickDay = (d) => {
+      if (!d) return;
+      let target = d;
+      if (firstDay && target < firstDay) target = firstDay;
+      if (target > todayDay) target = todayDay;
+      haptic("light");
+      state.statsDay = target;
+      renderStatsHistoryBox(box, h, syncing);
+    };
+
+    const inp = $("st-day-pick");
+    if (inp) inp.onchange = () => pickDay(inp.value);
+    if ($("st-prev-day")) $("st-prev-day").onclick = () => pickDay(shiftIsoDay(selDay, -1));
+    if ($("st-next-day")) $("st-next-day").onclick = () => pickDay(shiftIsoDay(selDay, 1));
+    if ($("st-best-row") && best) $("st-best-row").onclick = () => pickDay(best.day);
+
+    box.querySelectorAll("[data-stday]").forEach((b) => { b.onclick = () => pickDay(b.dataset.stday); });
+    box.querySelectorAll("[data-stbar]").forEach((b) => { b.onclick = () => pickDay(b.dataset.stbar); });
+    box.querySelectorAll("[data-stcr]").forEach((b) => {
+      b.onclick = () => { haptic("light"); state.statsChartRange = b.dataset.stcr; renderStatsHistoryBox(box, h, syncing); };
+    });
+    box.querySelectorAll("[data-sttr]").forEach((b) => {
+      b.onclick = () => { haptic("light"); state.statsTopRange = b.dataset.sttr; renderStatsHistoryBox(box, h, syncing); };
+    });
+    box.querySelectorAll("[data-stmo]").forEach((row) => {
+      row.onclick = () => {
+        const ym = row.dataset.stmo;
+        const firstInMo = Object.keys(daysMap).filter((k) => k.startsWith(ym)).sort().pop() || `${ym}-01`;
+        haptic("light");
+        state.statsChartRange = "month";
+        state.statsDay = firstInMo;
+        renderStatsHistoryBox(box, h, syncing);
+      };
+    });
+    box.querySelectorAll("[data-stoid]").forEach((row) => {
+      row.onclick = () => openOrderDetail(row.dataset.stoid);
+    });
+  }
+
+  async function drawStatsHistory(force, silent = false) {
+    const box = $("more-body");
+    if (!box) return;
+    const cached = state.statsHistory || getCached("stats:history");
+    const ageSec = cached?.updated_at ? (Date.now() / 1000 - Number(cached.updated_at)) : 1e9;
+    const showSync = Boolean(cached && !silent && (force || ageSec > 60 || !cached.complete));
+    if (cached && !silent) {
+      state.statsHistory = cached;
+      renderStatsHistoryBox(box, cached, showSync);
+    }
+    if (showSync && $("m-ref")) $("m-ref").classList.add("spinning");
+    try {
+      const h = await api(`/api/stats/history?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 45000 });
+      state.statsHistory = h;
+      setCached("stats:history", h);
+      if (state.tab === "more" && state.moreSub === "stats" && !state.subView) {
+        renderStatsHistoryBox($("more-body"), h, false);
+      }
+      if (force) toast("✅ Статистика обновлена", 1500);
+    } catch (e) {
+      if (cached && state.tab === "more" && state.moreSub === "stats" && !state.subView) {
+        renderStatsHistoryBox($("more-body"), cached, false);
       }
       if (force) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached && $("more-body")) redrawStable($("more-body"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
@@ -5037,6 +5408,18 @@
       updateBlruBadge(bs);
     }).catch(() => {});
 
+    setTimeout(() => {
+      const ch = getCached("stats:history");
+      if (!ch || !ch.complete || (Date.now() / 1000 - Number(ch.updated_at || 0)) > 60) {
+        api("/api/stats/history", { timeout: 25000 }).then((h) => {
+          if (h && h.summary) {
+            state.statsHistory = h;
+            setCached("stats:history", h);
+          }
+        }).catch(() => {});
+      }
+    }, 1200);
+
     applyDeepLink(true);
     window.addEventListener("hashchange", () => { applyDeepLink(false); });
 
@@ -5095,6 +5478,9 @@
         }
         if (p.rev.profile !== prev.profile && !(state.tab === "more" && state.moreSub === "overview" && !state.subView)) {
           api("/api/profile", { timeout: 15000 }).then(applyFreshProfileSnap).catch(() => {});
+        }
+        if (p.rev.profile !== prev.profile && state.tab === "more" && state.moreSub === "stats" && !state.subView) {
+          drawStatsHistory(false, true);
         }
         const topics = activeLiveTopics();
         if (topics.some((t) => p.rev[t] !== prev[t]) && state.liveRun) {
