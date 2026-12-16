@@ -4421,6 +4421,53 @@ def _code_to_status(code: str):
     return types.OrderStatuses.PAID
 
 
+_NON_BR_STATS_MARKERS = (
+    "гайд", "гайды и схемы", "схемы:", "funtime", "steamcommunity.com",
+    "сабля", "нашивка", "контрабандн", "blox fruits", "brainrot", "mm2",
+    "standoff", "counter-strike", "cs 2", "cs2", "fortnite", "free fire",
+    "the finals", "escape from tarkov", "dead by daylight", "brawl stars",
+    "afk arena", "twitch drops", "rust ⚡", "roblox",
+)
+
+
+def _is_black_russia_stats_order(item) -> bool:
+    """True для заказов Black Russia (исключает FunTime, CS2/Steam, Roblox, гайды др. игр)."""
+    if isinstance(item, dict):
+        sub_raw = str(item.get("sub") or "").strip().lower()
+        desc_raw = str(item.get("desc") or "").strip()
+        srv_raw = str(item.get("server") or "").strip().upper()
+        if isinstance(item.get("br"), bool) and sub_raw:
+            return item["br"]
+    else:
+        sub_id = getattr(getattr(item, "subcategory", None), "id", None)
+        if sub_id == 1442:
+            return True
+        sub_raw = str(getattr(item, "subcategory_name", None) or "").strip().lower()
+        desc_raw = str(getattr(item, "description", None) or "").strip()
+        srv_raw = _order_server(item).upper()
+
+    if sub_raw:
+        if "black russia" in sub_raw or "блек раш" in sub_raw:
+            return True
+        if any(k in sub_raw for k in _NON_BR_STATS_MARKERS):
+            return False
+
+    low = desc_raw.lower()
+    if "black russia" in low or "блек раш" in low:
+        return True
+    if any(k in low for k in _NON_BR_STATS_MARKERS):
+        return False
+
+    if re.search(r"(?:№|#)\s*\d{1,3}\s+[A-Za-zА-Яа-яёЁ\-]+", desc_raw):
+        if _extract_br_server(desc_raw):
+            return True
+        _, canon_disp = _br_server_maps()
+        if srv_raw and srv_raw in canon_disp:
+            return True
+
+    return False
+
+
 def _order_to_hist_record(o) -> dict | None:
     oid = str(getattr(o, "id", "") or "").strip().lstrip("#").upper()
     if not oid:
@@ -4429,7 +4476,8 @@ def _order_to_hist_record(o) -> dict | None:
     if ts is None or ts <= 0:
         return None
     dt = datetime.datetime.fromtimestamp(ts, SAMARA_TZ)
-    return {
+    sub_name = str(getattr(o, "subcategory_name", None) or "").strip()[:80]
+    rec = {
         "id": oid,
         "ts": round(float(ts), 1),
         "day": dt.strftime("%Y-%m-%d"),
@@ -4440,7 +4488,10 @@ def _order_to_hist_record(o) -> dict | None:
         "server": _order_server(o),
         "buyer": str(getattr(o, "buyer_username", None) or "").strip()[:64],
         "desc": " ".join(str(getattr(o, "description", None) or "").split())[:140],
+        "sub": sub_name,
     }
+    rec["br"] = _is_black_russia_stats_order(o)
+    return rec
 
 
 def _hist_rec_to_pseudo_order(rec: dict):
@@ -4685,9 +4736,9 @@ def _sync_sales_history(
 
 
 def _schedule_sales_backfill():
-    """Тихо докачивает раннюю историю продаж в фоновом потоке, пока complete не станет True."""
+    """Тихо докачивает и освежает историю продаж в фоновом потоке."""
     global _sales_backfill_thread
-    if _sales_hist.get("complete"):
+    if _sales_hist.get("complete") and (time.time() - float(_sales_hist.get("last_head_ts") or 0.0) < 45.0):
         return
     acc_obj = globals().get("acc")
     if acc_obj is None or not hasattr(acc_obj, "get_sells"):
@@ -4719,7 +4770,7 @@ def _schedule_sales_backfill():
 
 
 def _sales_hist_orders_since(since_ts: float) -> tuple[list, bool] | None:
-    """Если архив покрывает since_ts — возвращает ([pseudo_orders], complete_for_period), иначе None."""
+    """Если архив покрывает since_ts — возвращает ([pseudo_orders Black Russia], False), иначе None."""
     _sales_hist_load()
     with _sales_hist_lock:
         orders_map = _sales_hist.get("orders") or {}
@@ -4730,7 +4781,11 @@ def _sales_hist_orders_since(since_ts: float) -> tuple[list, bool] | None:
     oldest_ts = min(float(r.get("ts") or 0.0) for r in all_recs)
     if not complete and oldest_ts > since_ts:
         return None
-    picked = [_hist_rec_to_pseudo_order(r) for r in all_recs if float(r.get("ts") or 0.0) >= since_ts]
+    picked = [
+        _hist_rec_to_pseudo_order(r)
+        for r in all_recs
+        if float(r.get("ts") or 0.0) >= since_ts and _is_black_russia_stats_order(r)
+    ]
     picked.sort(key=lambda o: -(o.date.timestamp() if o.date else 0.0))
     return picked, False
 
@@ -4773,21 +4828,32 @@ def _aggregate_day_stats(recs: list[dict]) -> dict:
 
 
 def collect_full_stats(force: bool = False) -> dict:
-    """Полная статистика с самого начала аккаунта: по дням, месяцам, серверам и сводка за всё время."""
+    """Полная статистика с самого начала только по Black Russia: по дням, месяцам, серверам и сводка за всё время."""
     global _full_stats_cache
     now = time.time()
     if not force and _full_stats_cache is not None and (now - _full_stats_cache[0] < 55.0):
         return _full_stats_cache[1]
 
-    if force:
-        _sync_sales_history(force_head=True, backfill_pages=15, time_budget=16.0)
-    else:
-        _sync_sales_history(force_head=False, backfill_pages=6, time_budget=6.0)
-
     _sales_hist_load()
     with _sales_hist_lock:
+        has_orders = bool(_sales_hist.get("orders"))
+        is_complete = bool(_sales_hist.get("complete"))
+        last_head = float(_sales_hist.get("last_head_ts") or 0.0)
+
+    if force:
+        _sync_sales_history(force_head=True, backfill_pages=15 if not has_orders else 6, time_budget=12.0)
+    elif not has_orders:
+        _sync_sales_history(force_head=False, backfill_pages=0, time_budget=6.0)
+    elif not is_complete or (now - last_head >= 45.0):
+        # Не блокируем HTTP-ответ ожиданием сети: отдаём снимок из RAM, докачка/обновление идёт в фоне
+        _schedule_sales_backfill()
+
+    with _sales_hist_lock:
         complete = bool(_sales_hist.get("complete"))
-        recs = list((_sales_hist.get("orders") or {}).values())
+        recs = [
+            r for r in (_sales_hist.get("orders") or {}).values()
+            if _is_black_russia_stats_order(r)
+        ]
 
     now_sam = datetime.datetime.now(SAMARA_TZ)
     today_day = now_sam.strftime("%Y-%m-%d")
@@ -5005,7 +5071,10 @@ def get_stats_day(day_str: str) -> dict:
         raise ValueError("Некорректная дата (ожидается YYYY-MM-DD)")
     _sales_hist_load()
     with _sales_hist_lock:
-        recs = [dict(r) for r in (_sales_hist.get("orders") or {}).values() if r.get("day") == target]
+        recs = [
+            dict(r) for r in (_sales_hist.get("orders") or {}).values()
+            if r.get("day") == target and _is_black_russia_stats_order(r)
+        ]
         complete = bool(_sales_hist.get("complete"))
     recs.sort(key=lambda r: -float(r.get("ts") or 0.0))
     agg = _aggregate_day_stats(recs)
@@ -5077,7 +5146,7 @@ def collect_stats(progress=None) -> dict:
         raw_orders = None
         early_stop = False
         try:
-            _sync_sales_history(force_head=False, backfill_pages=8, time_budget=12.0, pending=pending)
+            _sync_sales_history(force_head=False, backfill_pages=0, time_budget=6.0, pending=pending)
             hist_res = _sales_hist_orders_since(fetch_since)
             if hist_res is not None:
                 raw_orders, early_stop = hist_res
@@ -5085,10 +5154,13 @@ def collect_stats(progress=None) -> dict:
             log.debug("collect_stats архив fallback: %s", e)
 
         if raw_orders is None:
-            raw_orders, early_stop = _get_sells_since(fetch_since, 30, 45.0, progress)
+            raw_orders, early_stop = _get_sells_since(fetch_since, 10, 10.0, progress)
+
+        raw_orders = [o for o in raw_orders if _is_black_russia_stats_order(o)]
+        br_pending = [o for o in pending if _is_black_russia_stats_order(o)]
 
         res = _finish_stats(balance, raw_orders, midnight, early_stop,
-                            cal_week=cal_week, cal_month=cal_month, pending=pending)
+                            cal_week=cal_week, cal_month=cal_month, pending=br_pending)
         _stats_cache = (time.time(), res)
         return res
 
@@ -5216,7 +5288,9 @@ def collect_top(days: int = 30, progress=None) -> list[dict]:
     except Exception:
         pass
     if orders is None:
-        orders, _ = _get_sells_since(since, max_pages=15, time_budget=18.0, progress=progress)
+        orders, _ = _get_sells_since(since, max_pages=10, time_budget=12.0, progress=progress)
+
+    orders = [o for o in orders if _is_black_russia_stats_order(o)]
 
     by_server: dict[str, list[float]] = {}
     for o in orders:

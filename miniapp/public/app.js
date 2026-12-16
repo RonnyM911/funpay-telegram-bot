@@ -4669,8 +4669,8 @@
     const moMax = months.length ? Math.max(1, ...months.map((m) => Number(m.revenue || 0))) : 1;
 
     const statusLine = h.complete
-      ? `✅ Полная история с ${fmtRuDay(firstDay)} • ${sum.total_sold || 0} продаж (${h.total_orders || 0} зак.)`
-      : `⏳ Докачиваю раннюю историю (сейчас ${h.total_orders || 0} зак.)…`;
+      ? `✅ Black Russia с ${fmtRuDay(firstDay)} • ${sum.total_sold || 0} продаж (${h.total_orders || 0} зак.)`
+      : `⏳ Докачиваю историю Black Russia (сейчас ${h.total_orders || 0} зак.)…`;
     const updTs = h.updated_at ? new Date(Number(h.updated_at) * 1000) : new Date();
     const updStr = `${String(updTs.getHours()).padStart(2, "0")}:${String(updTs.getMinutes()).padStart(2, "0")}`;
 
@@ -4783,7 +4783,7 @@
       </div>
 
       <div class="card">
-        <div class="card-title">💎 Вся статистика с самого начала</div>
+        <div class="card-title">💎 Вся статистика Black Russia</div>
         <div class="cred-box" style="margin-top:8px">
           <div class="cred-line"><span>Чистая выручка</span><b style="font-size:18px">${Math.round(sum.total_revenue || 0)} ₽</b></div>
           ${sum.total_refund > 0 ? `<div class="cred-line"><span class="small muted">Оборот / Возвраты</span><span class="small muted">${Math.round(sum.total_earned || 0)} ₽ / −${Math.round(sum.total_refund || 0)} ₽ (${sum.refunded || 0} шт)</span></div>` : ""}

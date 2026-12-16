@@ -3270,6 +3270,14 @@ class SalesHistoryAndFullStatsTests(unittest.TestCase):
         o4_ref = SimpleNamespace(id="ORD004", price=20.0, status=bot.types.OrderStatuses.REFUNDED,
                                  description="№24 SPB, Возврат", buyer_username="B3",
                                  date=datetime.datetime.fromtimestamp(t_old_nov + 600, bot.SAMARA_TZ), html="")
+        o5_nonbr = SimpleNamespace(id="ORD005", price=850.0, status=bot.types.OrderStatuses.CLOSED,
+                                   description="Резан Красный | Сабля CS2 https://steamcommunity.com/trade",
+                                   buyer_username="SteamBuyer", subcategory_name="Counter-Strike 2",
+                                   date=datetime.datetime.fromtimestamp(t_old_nov - 86400, bot.SAMARA_TZ), html="")
+        o6_guide = SimpleNamespace(id="ORD006", price=1.0, status=bot.types.OrderStatuses.CLOSED,
+                                   description="💎 ГАЙД И НАСТРОЙКИ: Standoff 2 ⚡ АВТОВЫДАЧА 24/7",
+                                   buyer_username="GuideBuyer", subcategory_name="Standoff 2, Гайды",
+                                   date=datetime.datetime.fromtimestamp(t_today - 600, bot.SAMARA_TZ), html="")
 
         calls = []
 
@@ -3278,9 +3286,9 @@ class SalesHistoryAndFullStatsTests(unittest.TestCase):
             if state == "paid":
                 return None, [o1]
             if start_from is None:
-                return "page2", [o1, o2]
+                return "page2", [o1, o2, o6_guide]
             if start_from == "page2":
-                return None, [o3, o4_ref]
+                return None, [o3, o4_ref, o5_nonbr]
             return None, []
 
         fake_acc = SimpleNamespace(id=1, username="Salomen3000", get_sells=fake_get_sells, get_order=lambda oid: o1)
@@ -3327,12 +3335,16 @@ class SalesHistoryAndFullStatsTests(unittest.TestCase):
                 self.assertEqual(nov_day["summary"]["refunded"], 1)
                 self.assertAlmostEqual(nov_day["summary"]["revenue"], 30.0)
                 self.assertEqual(len(nov_day["orders"]), 2)
+                self.assertEqual(len(bot.get_stats_day("2026-11-09")["orders"]), 0)
+                self.assertEqual(len(bot._sales_hist["orders"]), 6)
 
-                # collect_stats использует архив без _get_sells_since и без early_stop
+                # collect_stats использует архив без _get_sells_since и без early_stop и фильтрует только Black Russia
                 with patch.object(bot, "_get_sells_since") as m_gs:
                     cs = bot.collect_stats()
                     m_gs.assert_not_called()
                     self.assertFalse(cs["early_stop"])
+                    self.assertEqual(cs["today"]["sold"], 1)
+                    self.assertAlmostEqual(cs["today"]["revenue"], 25.0)
 
                 # HTTP API /api/stats/history и /api/stats/day в webapp_server
                 import webapp_server as ws_mod
