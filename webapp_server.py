@@ -795,23 +795,37 @@ class MiniAppServer:
     def schedule_profile_refresh(self, include_finance: bool = False, delay: float = 0.2) -> None:
         try:
             loop = asyncio.get_running_loop()
+            in_loop_thread = True
         except RuntimeError:
+            loop = getattr(self, "_loop", None)
+            in_loop_thread = False
+        if loop is None or loop.is_closed():
             return
-        cur = getattr(self, "_profile_bg_task", None)
-        if cur is not None and not cur.done():
-            if include_finance:
-                self._profile_bg_want_fin = True
-            return
-        self._profile_bg_want_fin = bool(include_finance)
 
-        async def _runner():
-            if delay > 0:
-                await asyncio.sleep(delay)
-            want_fin = bool(getattr(self, "_profile_bg_want_fin", False))
-            self._profile_bg_want_fin = False
-            await self.refresh_profile_in_place(include_finance=want_fin)
+        def _launch():
+            cur = getattr(self, "_profile_bg_task", None)
+            if cur is not None and not cur.done():
+                if include_finance:
+                    self._profile_bg_want_fin = True
+                return
+            self._profile_bg_want_fin = bool(include_finance)
 
-        self._profile_bg_task = loop.create_task(_runner())
+            async def _runner():
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                want_fin = bool(getattr(self, "_profile_bg_want_fin", False))
+                self._profile_bg_want_fin = False
+                await self.refresh_profile_in_place(include_finance=want_fin)
+
+            self._profile_bg_task = loop.create_task(_runner())
+
+        if in_loop_thread:
+            _launch()
+        else:
+            try:
+                loop.call_soon_threadsafe(_launch)
+            except Exception:
+                pass
 
     def _invalidate(self, *prefixes: str):
         swr_keep_keys = ("profile", "finance", "balance", "stats_history")
@@ -862,6 +876,10 @@ class MiniAppServer:
             self._handle_conn, host=host, port=port, ssl=ssl_ctx, limit=65536,
             reuse_address=True, backlog=64,
         )
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
         proto = "HTTPS (TLS)" if ssl_ctx else "HTTP"
         log.info("MiniApp API запущен: %s на %s:%s", proto, host, port)
         try:
@@ -884,7 +902,9 @@ class MiniAppServer:
             await self._load_balance_cached(force=False)
             await asyncio.sleep(3.0)
             await self._api_profile(False)
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(1.5)
+            await self._api_stats_history(False)
+            await asyncio.sleep(2.5)
             await self._cached("sells:None:", 20.0, lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, None, None))
             await asyncio.sleep(2.5)
             await self._api_finance(False)

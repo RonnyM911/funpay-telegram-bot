@@ -4387,7 +4387,8 @@ _sales_hist: dict = {
     "orders": {},
 }
 _full_stats_cache: tuple[float, dict] | None = None
-_sales_backfill_task: asyncio.Task | None = None
+_sales_backfill_thread: threading.Thread | None = None
+_sales_backfill_launch_lock = threading.Lock()
 
 _RU_MONTH_NAMES = {
     1: "Январь", 2: "Февраль", 3: "Март", 4: "Апрель",
@@ -4542,6 +4543,7 @@ def _sync_sales_history(
                 for k, v in (_sales_hist.get("orders") or {}).items()
             }
         next_from = None
+        head_last_nf = None
         head_done_complete = False
         head_updates: dict[str, dict] = {}
         try:
@@ -4549,6 +4551,7 @@ def _sync_sales_history(
                 if p_idx > 0 and (time.monotonic() - t0 >= max(3.0, time_budget * 0.6)):
                     break
                 nf, batch = acc_obj.get_sells(start_from=next_from)
+                head_last_nf = nf
                 if not batch:
                     head_done_complete = True
                     break
@@ -4582,6 +4585,13 @@ def _sync_sales_history(
                 if head_done_complete:
                     _sales_hist["complete"] = True
                     _sales_hist["backfill_cursor"] = None
+                    dirty = True
+                elif (
+                    not _sales_hist.get("complete")
+                    and _sales_hist.get("backfill_cursor") is None
+                    and head_last_nf is not None
+                ):
+                    _sales_hist["backfill_cursor"] = head_last_nf
                     dirty = True
         except Exception as e:
             log.warning("Head-синк истории продаж прерван: %s", e)
@@ -4675,35 +4685,37 @@ def _sync_sales_history(
 
 
 def _schedule_sales_backfill():
-    """Тихо докачивает раннюю историю продаж в фоне, пока complete не станет True."""
-    global _sales_backfill_task
+    """Тихо докачивает раннюю историю продаж в фоновом потоке, пока complete не станет True."""
+    global _sales_backfill_thread
     if _sales_hist.get("complete"):
         return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
+    acc_obj = globals().get("acc")
+    if acc_obj is None or not hasattr(acc_obj, "get_sells"):
         return
-    if _sales_backfill_task is not None and not _sales_backfill_task.done():
-        return
+    with _sales_backfill_launch_lock:
+        if _sales_backfill_thread is not None and _sales_backfill_thread.is_alive():
+            return
 
-    async def _run():
-        global _stats_cache, _top_cache, _full_stats_cache
-        try:
-            for _ in range(30):
-                await asyncio.sleep(1.5)
-                res = await asyncio.to_thread(_sync_sales_history, False, 10, 15.0, None)
-                _stats_cache = None
-                _top_cache = None
-                _full_stats_cache = None
-                if _webapp_server is not None:
-                    _webapp_server._invalidate("profile", "stats_history")
-                    _webapp_server._bump_live("profile")
-                if res.get("complete"):
-                    break
-        except Exception as e:
-            log.debug("Фоновая докачка истории продаж: %s", e)
+        def _worker():
+            global _stats_cache, _top_cache, _full_stats_cache
+            try:
+                for _ in range(25):
+                    time.sleep(0.8)
+                    res = _sync_sales_history(force_head=False, backfill_pages=10, time_budget=18.0, pending=None)
+                    _stats_cache = None
+                    _top_cache = None
+                    _full_stats_cache = None
+                    if _webapp_server is not None:
+                        _webapp_server._invalidate("profile", "stats_history")
+                        _webapp_server._bump_live("profile")
+                    if res.get("complete"):
+                        log.info("Архив продаж полностью синхронизирован: %s заказов", res.get("total"))
+                        break
+            except Exception as e:
+                log.debug("Фоновая докачка истории продаж: %s", e)
 
-    _sales_backfill_task = loop.create_task(_run())
+        _sales_backfill_thread = threading.Thread(target=_worker, name="sales-backfill", daemon=True)
+        _sales_backfill_thread.start()
 
 
 def _sales_hist_orders_since(since_ts: float) -> tuple[list, bool] | None:
