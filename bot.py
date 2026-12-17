@@ -3756,10 +3756,11 @@ def _resolve_order_chat_context_sync(oid: str, rec: dict | None = None, run_visi
 
     rev = getattr(order, "review", None)
     cur_stars = getattr(rev, "stars", None) if rev is not None else None
-    rev_txt = " ".join(str((getattr(rev, "text", None) if rev is not None else "") or rec_obj.get("review_text") or "").split())[:600]
+    live_rev_txt = " ".join(str((getattr(rev, "text", None) if rev is not None else "") or "").split())[:600]
+    rev_txt = live_rev_txt or " ".join(str(rec_obj.get("review_text") or "").split())[:600]
     rev_reply = " ".join(str((getattr(rev, "reply", None) if rev is not None else "") or "").split())[:400]
-    if rev_txt:
-        rec_obj["review_text"] = rev_txt
+    if live_rev_txt:
+        rec_obj["review_text"] = live_rev_txt
     if cur_stars is not None:
         rec_obj["stars"] = int(cur_stars)
 
@@ -3802,6 +3803,7 @@ def _resolve_order_chat_context_sync(oid: str, rec: dict | None = None, run_visi
         "rev": rev,
         "stars": cur_stars,
         "rev_txt": rev_txt,
+        "live_rev_txt": live_rev_txt,
         "rev_reply": rev_reply,
         "order_status": order_status,
         "lot_desc": lot_desc,
@@ -3832,12 +3834,15 @@ def _evaluate_review_dispute_sync(oid: str, rec: dict) -> tuple[str, str, list |
     chat_id = ctx["chat_id"]
     buyer = ctx["buyer"]
     rev = ctx["rev"]
-    if rev is None:
+    cur_stars = ctx["stars"]
+    live_rev_txt = ctx.get("live_rev_txt", "")
+    # FunPay при скрытии/удалении отзыва поддержкой часто возвращает Review(stars=None, text=None)
+    if rev is None or (cur_stars is None and not live_rev_txt):
         rec["status"] = "resolved"
-        rec["last_reason"] = "отзыв удалён покупателем"
+        rec["last_reason"] = "отзыв удалён или скрыт на FunPay"
+        rec["updated_at"] = now
         _save_reminders()
         return "resolved", "", None
-    cur_stars = ctx["stars"]
     if cur_stars is not None and int(cur_stars) >= 2:
         rec["status"] = "resolved"
         rec["last_reason"] = f"отзыв изменён на {cur_stars}★"

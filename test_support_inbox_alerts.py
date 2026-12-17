@@ -3779,6 +3779,35 @@ class ManualReviewAiTicketTests(unittest.TestCase):
         self.assertEqual(bad_oids, ["LIVE1111"])
         self.assertEqual(prof["bad_reviews"][0]["ticket_history"], [9001])
 
+    def test_evaluate_review_dispute_resolves_when_live_review_hidden_stars_and_text_none(self):
+        import time
+
+        rec = {
+            "order_id": "ALPC9PAB",
+            "buyer": "Darkgg2903",
+            "stars": 1,
+            "review_text": "не работает акк",
+            "chat_id": 12345,
+            "created_at": time.time() - 3600,
+            "status": "watching",
+        }
+        fake_order = SimpleNamespace(
+            review=SimpleNamespace(stars=None, text=None, reply=None),
+            chat_id=12345,
+            buyer_username="Darkgg2903",
+            buyer_id=777,
+        )
+        fake_acc = SimpleNamespace(get_order=lambda oid: fake_order)
+        create_calls = []
+        with patch.object(bot, "acc", fake_acc), \
+             patch.object(bot, "_support_session", return_value=(SimpleNamespace(), False)), \
+             patch.object(bot, "_find_order_tickets", return_value=[]), \
+             patch.object(bot, "_create_review_complaint_ticket", lambda *a, **kw: create_calls.append((a, kw)) or (True, 999999, "ok")):
+            res = bot._evaluate_review_dispute_sync("ALPC9PAB", rec)
+        self.assertEqual(rec["status"], "resolved")
+        self.assertEqual(create_calls, [])
+        self.assertEqual(res[0], "resolved")
+
 
 class LiveAiReplyGuardsTests(unittest.TestCase):
     def test_blocks_review_thanks_and_unrelated_samara_and_repeat_loot(self):

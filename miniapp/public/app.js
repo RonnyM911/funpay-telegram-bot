@@ -843,6 +843,14 @@
       openAnalysis(false);
       return;
     }
+    if (ret && ret.type === "chat" && ret.chatId) {
+      openChat(Number(ret.chatId), ret.chatName || "", ret.chatAvatar || "", ret.prevReturnTo || null);
+      return;
+    }
+    if (ret && ret.type === "ticket" && ret.ticketId) {
+      openTicketDetail(Number(ret.ticketId));
+      return;
+    }
     state.restoreScroll = state.listScroll; // список ждёт там, где его оставили
     renderTab(state.tab, false);
   }
@@ -1950,11 +1958,11 @@
     if (state.chatInitInFlight === chatOpenToken) state.chatInitInFlight = 0;
     if (state.activeChatId !== chatId || state.chatOpenSeq !== chatOpenToken) return;
     if (firstRes && firstRes.stale) {
-      refreshActiveChat(true, true, { swr: false, fast: true, token: chatOpenToken });
+      refreshActiveChat(false, true, { swr: false, fast: true, token: chatOpenToken });
     } else if (!firstRes && !state.activeChatLoaded) {
       setTimeout(() => {
         if (state.activeChatId === chatId && state.chatOpenSeq === chatOpenToken && !state.activeChatLoaded && !state.chatFetchInFlight) {
-          refreshActiveChat(true, false, { swr: false, fast: true, token: chatOpenToken, timeoutMs: 16000 });
+          refreshActiveChat(false, false, { swr: false, fast: true, token: chatOpenToken, timeoutMs: 16000 });
         }
       }, 700);
     }
@@ -2121,7 +2129,7 @@
 
   async function refreshActiveChat(scrollBottom = false, silent = false, opts = {}) {
     const cid = state.activeChatId;
-    if (!cid) return null;
+    if (!cid || !state.subView || state.subView.type !== "chat" || Number(state.subView.chatId) !== Number(cid)) return null;
     const swr = Boolean(opts && opts.swr);
     const fast = opts && opts.fast !== undefined ? Boolean(opts.fast) : true;
     const openTok = opts && opts.token;
@@ -2133,7 +2141,7 @@
     if (!swr) state.chatFetchInFlight = (state.chatFetchInFlight || 0) + 1;
     try {
       const data = await api(`/api/chats/${cid}/messages${qStr}`, { timeout: reqTimeout });
-      if (state.activeChatId !== cid) return null;
+      if (state.activeChatId !== cid || !state.subView || state.subView.type !== "chat" || Number(state.subView.chatId) !== Number(cid) || !$("msg-list")) return null;
       if (openTok && state.chatOpenSeq && openTok !== state.chatOpenSeq) return null;
       state.activeChatLoaded = true;
       state.activeChatLoadError = "";
@@ -2190,7 +2198,7 @@
       });
       state.activeChatMsgs = srvMsgs;
       setCached(`chat:${cid}`, { ...data, stale: false, messages: srvMsgs });
-      const hasNewMsg = lastChatMsgId() > prevLastId || state.activeChatMsgs.length > prevCount;
+      const hasNewMsg = !prevCount && state.activeChatMsgs.length > 0;
       renderActive(scrollBottom || hasNewMsg);
       return data;
     } catch (e) {
@@ -2251,7 +2259,17 @@
       if ($("ord-refresh")) $("ord-refresh").onclick = () => openChatOrdersDrawer(chatId, resolvedBuyer);
       body.querySelectorAll("[data-copy]").forEach((b) => { b.onclick = () => copyText(b.dataset.copy, b.dataset.lbl); });
       body.querySelectorAll("[data-open-ord]").forEach((b) => {
-        b.onclick = () => { closeModal(); openOrderDetail(b.dataset.openOrd); };
+        b.onclick = () => {
+          const retChat = {
+            type: "chat",
+            chatId: Number(chatId),
+            chatName: resolvedBuyer,
+            chatAvatar: state.activeChatAvatar || "",
+            prevReturnTo: state.subView && state.subView.returnTo ? state.subView.returnTo : null,
+          };
+          closeModal();
+          openOrderDetail(b.dataset.openOrd, false, false, retChat);
+        };
       });
     } catch (e) {
       if ($("modal-body")) $("modal-body").innerHTML = `<div class="center-msg">⚠️ ${esc(e.message)}</div>`;
@@ -2477,26 +2495,31 @@
     return Boolean(ta && ta.value !== (ta.dataset.orig || ""));
   }
 
-  async function openOrderDetail(orderId, silent = false, manualForce = false) {
+  async function openOrderDetail(orderId, silent = false, manualForce = false, returnTo = null) {
+    const savedReturnTo = returnTo || (state.subView && state.subView.type === "order" ? state.subView.returnTo : null);
     if (!silent) {
       haptic("light");
       stopPolling();
+      state.activeChatId = null;
+      state.chatOpenSeq = (state.chatOpenSeq || 0) + 1;
       state.listScroll = view.scrollTop;
-      state.subView = { type: "order", orderId };
+      state.subView = { type: "order", orderId, returnTo: savedReturnTo };
       view.classList.remove("chat-mode");
       setHeader(`Заказ #${orderId}`, "Загружаю детали...", `<button class="icon-btn" id="od-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
       resetBoxHtml(view, `<div class="center-msg">Загружаю заказ #${esc(orderId)}...</div>`);
     }
     if (manualForce && $("od-ref")) $("od-ref").classList.add("spinning");
+    const wasDescOpen = Boolean(silent && view.querySelector(".ord-desc-details") && view.querySelector(".ord-desc-details").open);
     try {
       const o = await api(`/api/orders/${encodeURIComponent(orderId)}`, { timeout: silent ? 25000 : 60000 });
+      if (!state.subView || state.subView.type !== "order" || state.subView.orderId !== orderId) return;
       const oSig = JSON.stringify(o);
       if (manualForce) toast("✅ Заказ обновлён", 1400);
       // Фоновый опрос ничего не поменял — карточку (и её прокрутку) не трогаем
       if (silent && state.orderSig === oSig && $("btn-ord-ticket")) return;
       state.orderSig = oSig;
       setHeader(`Заказ #${o.id}`, `${o.status} • ${o.sum} ${o.currency}`, `<button class="icon-btn" id="od-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
-      if ($("od-ref")) $("od-ref").onclick = () => openOrderDetail(o.id, true, true);
+      if ($("od-ref")) $("od-ref").onclick = () => openOrderDetail(o.id, true, true, savedReturnTo);
       const credsHtml = (o.credentials || []).map((c) => `
         <div class="cred-box">
           ${c.nick ? `<div class="cred-line"><div><div class="small muted">Ник</div><div class="cred-val">${esc(c.nick)}</div></div><button class="copy-btn" data-copy="${esc(c.nick)}" data-lbl="Ник скопирован">Копировать</button></div>` : ""}
@@ -2586,6 +2609,9 @@
         </div>
         ${revHtml}
       `);
+      if (wasDescOpen && view.querySelector(".ord-desc-details")) {
+        view.querySelector(".ord-desc-details").open = true;
+      }
       view.querySelectorAll("[data-copy]").forEach((b) => { b.onclick = () => copyText(b.dataset.copy, b.dataset.lbl); });
       const goChat = () => openChat(Number(o.chat_id), o.buyer, "", { type: "order", orderId: o.id });
       if ($("btn-ord-chat")) $("btn-ord-chat").onclick = goChat;
@@ -4329,6 +4355,8 @@
     if (!silent) {
       haptic("light");
       stopPolling();
+      state.activeChatId = null;
+      state.chatOpenSeq = (state.chatOpenSeq || 0) + 1;
       state.listScroll = view.scrollTop;
       state.subView = { type: "ticket", ticketId };
       setHeader(`Заявка #${ticketId}`, "support.funpay.com", `<button class="icon-btn" id="td-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
@@ -4384,7 +4412,7 @@
         redrawStable(headBox, JSON.stringify([t.status, t.title, t.orders]), headHtml);
         redrawStable(msgsBox, JSON.stringify(t.comments || []), msgsHtml);
         view.querySelectorAll("[data-att]").forEach((b) => { b.onclick = () => viewTicketAttachment(b.dataset.att); });
-        view.querySelectorAll("[data-toid]").forEach((b) => { b.onclick = () => openOrderDetail(b.dataset.toid); });
+        view.querySelectorAll("[data-toid]").forEach((b) => { b.onclick = () => openOrderDetail(b.dataset.toid, false, false, { type: "ticket", ticketId }); });
         return;
       }
 
@@ -4418,7 +4446,7 @@
         b.onclick = () => viewTicketAttachment(b.dataset.att);
       });
       view.querySelectorAll("[data-toid]").forEach((b) => {
-        b.onclick = () => openOrderDetail(b.dataset.toid);
+        b.onclick = () => openOrderDetail(b.dataset.toid, false, false, { type: "ticket", ticketId });
       });
       view.querySelectorAll("[data-tq]").forEach((b) => {
         b.onclick = () => {
