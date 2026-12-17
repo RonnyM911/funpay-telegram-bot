@@ -3808,6 +3808,78 @@ class ManualReviewAiTicketTests(unittest.TestCase):
         self.assertEqual(create_calls, [])
         self.assertEqual(res[0], "resolved")
 
+    def test_evaluate_review_dispute_resolves_when_prior_ticket_already_hid_review(self):
+        import time
+
+        rec = {
+            "order_id": "ALPC9PAB",
+            "buyer": "Darkgg2903",
+            "stars": 1,
+            "review_text": "не работает акк",
+            "chat_id": 12345,
+            "created_at": time.time() - 3600,
+            "status": "watching",
+        }
+        fake_order = SimpleNamespace(
+            review=SimpleNamespace(stars=1, text="не работает акк", reply=None),
+            html="",
+            chat_id=12345,
+            buyer_username="Darkgg2903",
+            buyer_id=777,
+        )
+        fake_acc = SimpleNamespace(get_order=lambda oid: fake_order)
+        prior_tickets = [{
+            "id": 16885199,
+            "status": "Решена",
+            "subject": "Пожаловаться на отзыв покупателя",
+            "is_review_ticket": True,
+            "last_support_text": "Здравствуйте. Отзыв скрыт, виден только вам и покупателю. Он не оказывает влияния на ваш рейтинг.",
+            "comments": [],
+        }]
+        create_calls = []
+        llm_calls = []
+        with patch.object(bot, "acc", fake_acc), \
+             patch.object(bot, "_support_session", return_value=(SimpleNamespace(get=lambda *a, **kw: None), False)), \
+             patch.object(bot, "_find_order_tickets", return_value=prior_tickets), \
+             patch.object(bot, "_llm_post_review_analyst", lambda *a, **kw: llm_calls.append(a) or ""), \
+             patch.object(bot, "_create_review_complaint_ticket", lambda *a, **kw: create_calls.append(a) or (True, 999999, "ok")):
+            res = bot._evaluate_review_dispute_sync("ALPC9PAB", rec)
+        self.assertEqual(res[0], "resolved")
+        self.assertEqual(rec["status"], "resolved")
+        self.assertIn("16885199", rec["last_reason"])
+        self.assertEqual(llm_calls, [])
+        self.assertEqual(create_calls, [])
+
+    def test_evaluate_review_dispute_resolves_when_order_html_marks_review_hidden(self):
+        import time
+
+        rec = {
+            "order_id": "ALPC9PAB",
+            "buyer": "Darkgg2903",
+            "stars": 1,
+            "review_text": "не работает акк",
+            "chat_id": 12345,
+            "created_at": time.time() - 3600,
+            "status": "watching",
+        }
+        fake_order = SimpleNamespace(
+            review=SimpleNamespace(stars=1, text="старый текст", reply=None),
+            html='<div class="order-review"><h5><span>Отзыв</span><span class="ml-3 text-warning">скрыт</span></h5></div>',
+            chat_id=12345,
+            buyer_username="Darkgg2903",
+            buyer_id=777,
+        )
+        fake_acc = SimpleNamespace(get_order=lambda oid: fake_order)
+        create_calls = []
+        with patch.object(bot, "acc", fake_acc), \
+             patch.object(bot, "_support_session", return_value=(SimpleNamespace(), False)), \
+             patch.object(bot, "_find_order_tickets", return_value=[]), \
+             patch.object(bot, "_create_review_complaint_ticket", lambda *a, **kw: create_calls.append(a) or (True, 999999, "ok")):
+            res = bot._evaluate_review_dispute_sync("ALPC9PAB", rec)
+        self.assertEqual(res[0], "resolved")
+        self.assertEqual(rec["status"], "resolved")
+        self.assertEqual(create_calls, [])
+
 
 class LiveAiReplyGuardsTests(unittest.TestCase):
     def test_blocks_review_thanks_and_unrelated_samara_and_repeat_loot(self):

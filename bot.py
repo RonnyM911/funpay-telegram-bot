@@ -3108,8 +3108,9 @@ _REVIEW_ANALYST_SYSTEM_PROMPT = (
     "   - proof_already_requested = true, если продавец/ИИ УЖЕ внятно просили скриншот или видео проблемы.\n"
     "   - Если proof_already_requested = false — напиши вежливый запрос proof_request_msg (2-4 предложения: попроси "
     "скриншот или видео экрана входа/ошибки с видимым ником и сервером, чтобы проверить и сделать замену или возврат).\n"
-    "3) action = 'skip_seller_fault' — если продавец проигнорировал явный подтверждённый брак/хамил без причины, ИЛИ "
-    "если отзыв — чисто субъективное мнение без единого нарушения правил (по такому авто-тикет почти наверняка отклонят).\n"
+    "3) action = 'skip_seller_fault' — если продавец проигнорировал явный подтверждённый брак/хамил без причины, "
+    "если отзыв — чисто субъективное мнение без единого нарушения правил (по такому авто-тикет почти наверняка отклонят), "
+    "ИЛИ если в ПРЕДЫДУЩИХ ТИКЕТАХ поддержка УЖЕ скрыла/удалила этот отзыв («отзыв скрыт», «отзыв удалён», «не оказывает влияния на рейтинг») — в этом случае ПОВТОРНЫЙ тикет создавать НЕЛЬЗЯ!\n"
     "4) action = 'wait_more' — если диалог ещё свежий/незавершённый.\n\n"
     "ИНСТРУКЦИЯ ПО ОФОРМЛЕНИЮ ТЕКСТА ТИКЕТА (ticket_body, когда он формируется):\n"
     "- Начинай с «Здравствуйте!».\n"
@@ -3379,6 +3380,31 @@ def _has_open_pending_review_ticket(tickets: list[dict]) -> dict | None:
         if "напишите нам повторно" in last_sup or "48 час" in last_sup:
             continue
         if not last_sup and ("открыт" in st_low or not st_low):
+            return t
+    return None
+
+
+def _has_already_satisfied_review_ticket(tickets: list[dict]) -> dict | None:
+    """Возвращает тикет по отзыву, если поддержка уже скрыла/удалила отзыв и повторная жалоба не требуется."""
+    for t in tickets:
+        if not t.get("is_review_ticket"):
+            continue
+        last_sup = str(t.get("last_support_text") or "").lower()
+        if not last_sup:
+            continue
+        if "напишите нам повторно" in last_sup or "48 час" in last_sup:
+            continue
+        if any(
+            kw in last_sup
+            for kw in (
+                "отзыв скрыт",
+                "отзыв удал",
+                "удалили отзыв",
+                "скрыли отзыв",
+                "не оказывает влияния на ваш рейтинг",
+                "не влияет на ваш рейтинг",
+            )
+        ):
             return t
     return None
 
@@ -3757,6 +3783,14 @@ def _resolve_order_chat_context_sync(oid: str, rec: dict | None = None, run_visi
     rev = getattr(order, "review", None)
     cur_stars = getattr(rev, "stars", None) if rev is not None else None
     live_rev_txt = " ".join(str((getattr(rev, "text", None) if rev is not None else "") or "").split())[:600]
+    review_hidden = bool(
+        html_raw
+        and re.search(
+            r'class="[^"]*order-review[^"]*"[^>]*>.*?Отзыв\s*</span>\s*<span[^>]*>\s*(?:скрыт|удален|удалён)\s*</span>',
+            html_raw,
+            re.I | re.S,
+        )
+    )
     rev_txt = live_rev_txt or " ".join(str(rec_obj.get("review_text") or "").split())[:600]
     rev_reply = " ".join(str((getattr(rev, "reply", None) if rev is not None else "") or "").split())[:400]
     if live_rev_txt:
@@ -3804,6 +3838,7 @@ def _resolve_order_chat_context_sync(oid: str, rec: dict | None = None, run_visi
         "stars": cur_stars,
         "rev_txt": rev_txt,
         "live_rev_txt": live_rev_txt,
+        "review_hidden": review_hidden,
         "rev_reply": rev_reply,
         "order_status": order_status,
         "lot_desc": lot_desc,
@@ -3836,8 +3871,8 @@ def _evaluate_review_dispute_sync(oid: str, rec: dict) -> tuple[str, str, list |
     rev = ctx["rev"]
     cur_stars = ctx["stars"]
     live_rev_txt = ctx.get("live_rev_txt", "")
-    # FunPay при скрытии/удалении отзыва поддержкой часто возвращает Review(stars=None, text=None)
-    if rev is None or (cur_stars is None and not live_rev_txt):
+    # FunPay при скрытии/удалении отзыва поддержкой часто возвращает Review(stars=None, text=None) и бейдж «скрыт» в HTML
+    if rev is None or ctx.get("review_hidden") or (cur_stars is None and not live_rev_txt):
         rec["status"] = "resolved"
         rec["last_reason"] = "отзыв удалён или скрыт на FunPay"
         rec["updated_at"] = now
@@ -3858,6 +3893,14 @@ def _evaluate_review_dispute_sync(oid: str, rec: dict) -> tuple[str, str, list |
         rec["last_reason"] = f"открытый тикет #{blocking_t['id']} уже на рассмотрении"
         _save_reminders()
         return "ticket_created", "", None
+    handled_t = _has_already_satisfied_review_ticket(order_tickets)
+    if handled_t:
+        rec["status"] = "resolved"
+        rec["ticket_id"] = rec.get("ticket_id") or handled_t["id"]
+        rec["last_reason"] = f"отзыв уже скрыт/удалён по тикету #{handled_t['id']}"
+        rec["updated_at"] = now
+        _save_reminders()
+        return "resolved", "", None
 
     sig = ctx["sig"]
     latest_ts = ctx["latest_ts"]
