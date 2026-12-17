@@ -3168,12 +3168,13 @@ def _llm_post_review_analyst(messages: list, fast: bool = False) -> str | None:
             "Authorization": f"Bearer {GEMINI_API_KEY}",
         }
         candidates = [model]
-        for fb in (_GEMINI_DEFAULT_VISION_MODEL, "gemini-3.5-flash-lite", "gemini-2.5-flash"):
+        for fb in ("gemini-3-flash-preview", "gemini-3.5-flash-lite", _GEMINI_DEFAULT_VISION_MODEL):
             if fb and fb not in candidates:
                 candidates.append(fb)
         last_err = None
-        req_timeout = (6, 20) if fast else (8, 45)
+        req_timeout = (5, 13) if fast else (8, 45)
         effort = "low" if fast else "medium"
+        max_attempts = 1 if fast else 2
         for cur_m in candidates:
             payload = {
                 "model": cur_m,
@@ -3181,15 +3182,19 @@ def _llm_post_review_analyst(messages: list, fast: bool = False) -> str | None:
                 "reasoning_effort": effort,
                 "temperature": 0.1,
             }
-            for attempt in range(2):
+            for attempt in range(max_attempts):
                 try:
                     r = _requests.post(_GEMINI_OPENAI_CHAT_URL, json=payload, headers=headers, timeout=req_timeout)
                     if r.status_code == 404:
-                        last_err = RuntimeError(f"Gemini review model 404: {cur_m}")
+                        if last_err is None:
+                            last_err = RuntimeError(f"Gemini review model 404: {cur_m}")
                         break
-                    if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                        time.sleep(0.7 if fast else 1.2)
-                        continue
+                    if r.status_code in (429, 500, 502, 503, 504):
+                        last_err = RuntimeError(f"Gemini HTTP {r.status_code} ({cur_m})")
+                        if attempt + 1 < max_attempts:
+                            time.sleep(1.0)
+                            continue
+                        break
                     r.raise_for_status()
                     j = r.json()
                     content = ((j.get("choices") or [{}])[0].get("message") or {}).get("content")
@@ -3199,8 +3204,8 @@ def _llm_post_review_analyst(messages: list, fast: bool = False) -> str | None:
                     break
                 except Exception as e:
                     last_err = e
-                    if attempt == 0 and any(k in str(e).lower() for k in ("503", "502", "504", "429", "timed out", "timeout")):
-                        time.sleep(0.7 if fast else 1.2)
+                    if attempt + 1 < max_attempts and any(k in str(e).lower() for k in ("503", "502", "504", "429", "timed out", "timeout")):
+                        time.sleep(1.0)
                         continue
                     break
         if LLM_API_KEY:
