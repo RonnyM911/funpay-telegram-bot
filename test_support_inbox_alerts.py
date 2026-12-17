@@ -3742,6 +3742,43 @@ class ManualReviewAiTicketTests(unittest.TestCase):
             flat_5 = [b.data for row in btns_5 for b in row if hasattr(b, "data")]
             self.assertNotIn(b"revd:send:GOOD1234", flat_5)
 
+    def test_profile_bad_reviews_does_not_resurrect_hidden_reviews_when_live_fetch_ok(self):
+        import asyncio
+        import webapp_server as ws
+
+        class _AccStub:
+            id = 11552367
+            username = "Tester"
+
+            def method(self, m, url, headers=None, data=None, raise_not_200=False, is_fp=True):
+                if "users/reviews" in url:
+                    flt = (data or {}).get("filter")
+                    if flt == "1":
+                        html = (
+                            '<div class="review-item"><div class="rating1"></div>'
+                            '<div class="review-item-order"><a href="/orders/LIVE1111/">#LIVE1111</a></div>'
+                            '<div class="review-item-text">остался</div></div>'
+                        )
+                    else:
+                        html = "<div></div>"
+                    return SimpleNamespace(status_code=200, content=html.encode("utf-8"))
+                return SimpleNamespace(status_code=200, content=b'<div class="big">4.9</div>')
+
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: _AccStub(),
+            "collect_stats": lambda: {"today": {"sold": 0, "revenue": 0}},
+            "collect_top": lambda days=30: [],
+            "_get_balance_safe": lambda: SimpleNamespace(total_rub=100.0, total_usd=0.0, total_eur=0.0, available_rub=100.0),
+            "get_review_disputes_store": lambda: {
+                "HIDDEN99": {"stars": 1, "buyer": "Ghost", "review_text": "скрытый", "status": "watching", "updated_at": 1000.0},
+                "LIVE1111": {"stars": 1, "buyer": "Active", "review_text": "остался", "status": "watching", "ticket_history": [9001]},
+            },
+        })
+        prof = asyncio.run(srv._api_profile(force=True))
+        bad_oids = [r.get("order_id") for r in prof.get("bad_reviews") or []]
+        self.assertEqual(bad_oids, ["LIVE1111"])
+        self.assertEqual(prof["bad_reviews"][0]["ticket_history"], [9001])
+
 
 class LiveAiReplyGuardsTests(unittest.TestCase):
     def test_blocks_review_thanks_and_unrelated_samara_and_repeat_loot(self):

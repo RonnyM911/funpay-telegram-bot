@@ -405,6 +405,7 @@
           method,
           headers,
           body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+          cache: "no-store",
           signal: ctrl ? ctrl.signal : undefined,
         });
         const text = await res.text();
@@ -929,7 +930,15 @@
     const anCnt = state.analysis && Array.isArray(state.analysis.items) && state.analysis.items.length ? ` (${state.analysis.items.length})` : "";
     setHeader("Чаты", state.bootstrap ? `${state.bootstrap.username} • ${Math.round(state.bootstrap.balance?.rub || 0)} ₽` : "", `<button class="chip-btn" id="act-analysis" title="Найти нерешённые споры">🔎 Анализ${anCnt}</button><button class="icon-btn" id="act-settings" title="Настройки">${SVG_ICONS.settings}</button><button class="icon-btn" id="act-refresh" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
     $("act-settings").onclick = openSettingsPage;
-    $("act-refresh").onclick = () => renderChatsTab(true);
+    $("act-refresh").onclick = async () => {
+      const btn = $("act-refresh");
+      if (btn) btn.classList.add("spinning");
+      try {
+        await loadChats(true, Boolean(state.chats && state.chats.length), true);
+      } finally {
+        if ($("act-refresh")) $("act-refresh").classList.remove("spinning");
+      }
+    };
     $("act-analysis").onclick = () => openAnalysis(false);
 
     const f = state.chatFilter;
@@ -1054,7 +1063,7 @@
     drawChatsList();
   }
 
-  async function loadChats(force = false, silent = false) {
+  async function loadChats(force = false, silent = false, manualToast = false) {
     const reqFilter = state.chatFilter;
     const qTrim = state.chatQuery.trim();
     const cKey = `chats:${reqFilter}`;
@@ -1088,7 +1097,9 @@
       if (state.tab === "chats" && !state.subView && state.chatFilter === reqFilter) {
         applyChatsPayload(data);
       }
+      if (manualToast) toast("✅ Чаты обновлены", 1400);
     } catch (e) {
+      if (manualToast) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached && state.chatFilter === reqFilter && $("chats-list")) {
         redrawStable($("chats-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
@@ -2364,7 +2375,15 @@
   // ==================== TAB 2: ORDERS ====================
   async function renderOrdersTab(force = false) {
     setHeader("Заказы", "Продажи и покупки", `<button class="icon-btn" id="ord-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
-    $("ord-ref").onclick = () => renderOrdersTab(true);
+    $("ord-ref").onclick = async () => {
+      const btn = $("ord-ref");
+      if (btn) btn.classList.add("spinning");
+      try {
+        await loadOrders(true, Boolean(state.ordersList && state.ordersList.length), true);
+      } finally {
+        if ($("ord-ref")) $("ord-ref").classList.remove("spinning");
+      }
+    };
 
     setViewHtml(`
       <div class="sticky-tools">
@@ -2425,7 +2444,7 @@
     });
   }
 
-  async function loadOrders(force = false, silent = false) {
+  async function loadOrders(force = false, silent = false, manualToast = false) {
     const box = $("orders-list");
     if (!box) return;
     const qTrim = state.ordersQuery.trim();
@@ -2442,7 +2461,9 @@
         state.ordersList = d.orders || [];
         drawOrdersList($("orders-list"));
       }
+      if (manualToast) toast("✅ Заказы обновлены", 1400);
     } catch (e) {
+      if (manualToast) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached && $("orders-list")) {
         redrawStable($("orders-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
@@ -2456,23 +2477,26 @@
     return Boolean(ta && ta.value !== (ta.dataset.orig || ""));
   }
 
-  async function openOrderDetail(orderId, silent = false) {
+  async function openOrderDetail(orderId, silent = false, manualForce = false) {
     if (!silent) {
       haptic("light");
       stopPolling();
       state.listScroll = view.scrollTop;
       state.subView = { type: "order", orderId };
       view.classList.remove("chat-mode");
-      setHeader(`Заказ #${orderId}`, "Загружаю детали...", "", true);
+      setHeader(`Заказ #${orderId}`, "Загружаю детали...", `<button class="icon-btn" id="od-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
       resetBoxHtml(view, `<div class="center-msg">Загружаю заказ #${esc(orderId)}...</div>`);
     }
+    if (manualForce && $("od-ref")) $("od-ref").classList.add("spinning");
     try {
       const o = await api(`/api/orders/${encodeURIComponent(orderId)}`, { timeout: silent ? 25000 : 60000 });
       const oSig = JSON.stringify(o);
+      if (manualForce) toast("✅ Заказ обновлён", 1400);
       // Фоновый опрос ничего не поменял — карточку (и её прокрутку) не трогаем
       if (silent && state.orderSig === oSig && $("btn-ord-ticket")) return;
       state.orderSig = oSig;
-      setHeader(`Заказ #${o.id}`, `${o.status} • ${o.sum} ${o.currency}`, "", true);
+      setHeader(`Заказ #${o.id}`, `${o.status} • ${o.sum} ${o.currency}`, `<button class="icon-btn" id="od-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
+      if ($("od-ref")) $("od-ref").onclick = () => openOrderDetail(o.id, true, true);
       const credsHtml = (o.credentials || []).map((c) => `
         <div class="cred-box">
           ${c.nick ? `<div class="cred-line"><div><div class="small muted">Ник</div><div class="cred-val">${esc(c.nick)}</div></div><button class="copy-btn" data-copy="${esc(c.nick)}" data-lbl="Ник скопирован">Копировать</button></div>` : ""}
@@ -2620,15 +2644,26 @@
         () => Boolean(state.subView) && state.subView.type === "order" && state.subView.orderId === orderId,
       );
     } catch (e) {
+      if (manualForce) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (silent) return;
       resetBoxHtml(view, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    } finally {
+      if (manualForce && $("od-ref")) $("od-ref").classList.remove("spinning");
     }
   }
 
   // ==================== TAB 3: LOTS ====================
   async function renderLotsTab(force = false) {
     setHeader("Лоты • Black Russia", "Все слоты по Black Russia", `<button class="chip-btn primary" id="lot-new">${SVG_ICONS.plus}<span>Новый</span></button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
-    $("lot-ref").onclick = () => renderLotsTab(true);
+    $("lot-ref").onclick = async () => {
+      const btn = $("lot-ref");
+      if (btn) btn.classList.add("spinning");
+      try {
+        await loadLots(true, Boolean(state.lotsData && state.lotsData.lots && state.lotsData.lots.length), true);
+      } finally {
+        if ($("lot-ref")) $("lot-ref").classList.remove("spinning");
+      }
+    };
     $("lot-new").onclick = openNewLotPicker;
 
     setViewHtml(`
@@ -2665,7 +2700,7 @@
     startLiveRefresh(() => loadLots(false, true), LIVE.lots, typingGuard, onTab("lots"));
   }
 
-  async function loadLots(force = false, silent = false) {
+  async function loadLots(force = false, silent = false, manualToast = false) {
     if (!$("lots-list")) return;
     const cKey = `lots:br:${state.lotsState}`;
     const cached = !force ? getCached(cKey) : null;
@@ -2682,7 +2717,9 @@
         topSub.textContent = `Black Russia • ${fresh.total} шт.`;
         drawLots();
       }
+      if (manualToast) toast("✅ Лоты обновлены", 1400);
     } catch (e) {
+      if (manualToast) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached && $("lots-list")) {
         redrawStable($("lots-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
@@ -2780,10 +2817,18 @@
 
   const onBlruTab = () => (state.tab === "blru" || (state.tab === "lots" && state.lotsMode === "blru")) && !state.subView;
 
-  async function renderBlruQueueView(force = false, silent = false) {
+  async function renderBlruQueueView(force = false, silent = false, manualToast = false) {
     if (!silent) {
       setHeader("Автовыставление • BlRu", "Очередь и настройки 24/7", `<button class="chip-btn" id="blru-sync-info">🔗 ПК</button><button class="icon-btn" id="lot-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
-      $("lot-ref").onclick = () => renderBlruQueueView(true);
+      $("lot-ref").onclick = async () => {
+        const btn = $("lot-ref");
+        if (btn) btn.classList.add("spinning");
+        try {
+          await renderBlruQueueView(true, Boolean(state.blruState), true);
+        } finally {
+          if ($("lot-ref")) $("lot-ref").classList.remove("spinning");
+        }
+      };
       $("blru-sync-info").onclick = openBlruSyncModal;
 
       const cached = !force ? (state.blruState || getCached("blru:state")) : null;
@@ -2796,14 +2841,19 @@
       }
     }
     try {
-      const fresh = await api("/api/blru/state", { timeout: silent ? 15000 : 45000 });
+      const fresh = await api(`/api/blru/state?refresh=${force ? 1 : 0}`, { timeout: silent ? 15000 : 45000 });
       state.blruState = fresh;
       setCached("blru:state", fresh);
       updateBlruBadge(fresh);
       if (onBlruTab()) {
         drawBlruQueueShell(fresh);
       }
+      if (manualToast) toast("✅ Очередь обновлена", 1400);
     } catch (e) {
+      if (manualToast) {
+        toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
+        return;
+      }
       if (silent) return;
       if (!state.blruState && !$("blru-list")) {
         resetBoxHtml(view, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
@@ -2812,7 +2862,7 @@
       }
     }
     // Очередь живёт сама: новые аккаунты с ПК, выставленные лоты и ошибки видны сразу
-    startLiveRefresh(() => renderBlruQueueView(false, true), LIVE.blru, blruLiveGuard, onBlruTab);
+    if (!silent || force) startLiveRefresh(() => renderBlruQueueView(false, true), LIVE.blru, blruLiveGuard, onBlruTab);
   }
 
   function drawBlruQueueShell(data) {
@@ -4195,7 +4245,15 @@
 
   async function renderTicketsTab(force = false) {
     setHeader("Запросы", "support.funpay.com", `<button class="chip-btn primary" id="t-new">${SVG_ICONS.plus}<span>Заявка</span></button><button class="icon-btn" id="t-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, false);
-    $("t-ref").onclick = () => renderTicketsTab(true);
+    $("t-ref").onclick = async () => {
+      const btn = $("t-ref");
+      if (btn) btn.classList.add("spinning");
+      try {
+        await loadTickets(true, Boolean(state.tickets && state.tickets.length), true);
+      } finally {
+        if ($("t-ref")) $("t-ref").classList.remove("spinning");
+      }
+    };
     $("t-new").onclick = () => openNewTicketModal("", "");
     if (!state.ticketsFilter) state.ticketsFilter = "all";
     if (typeof state.ticketsQuery !== "string") state.ticketsQuery = "";
@@ -4230,7 +4288,7 @@
     startLiveRefresh(() => loadTickets(false, true), LIVE.tickets, typingGuard, onTab("tickets"));
   }
 
-  async function loadTickets(force = false, silent = false) {
+  async function loadTickets(force = false, silent = false, manualToast = false) {
     if (!$("tickets-list")) return;
     const cached = !force ? getCached("tickets") : null;
     if (cached && !silent) {
@@ -4244,7 +4302,9 @@
         state.tickets = d.tickets || [];
         drawTicketsList($("tickets-list"));
       }
+      if (manualToast) toast("✅ Заявки обновлены", 1400);
     } catch (e) {
+      if (manualToast) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached && $("tickets-list")) {
         redrawStable($("tickets-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
@@ -4265,23 +4325,29 @@
     }
   }
 
-  async function openTicketDetail(ticketId, silent = false) {
+  async function openTicketDetail(ticketId, silent = false, manualForce = false) {
     if (!silent) {
       haptic("light");
       stopPolling();
       state.listScroll = view.scrollTop;
       state.subView = { type: "ticket", ticketId };
       setHeader(`Заявка #${ticketId}`, "support.funpay.com", `<button class="icon-btn" id="td-ref" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
-      $("td-ref").onclick = () => openTicketDetail(ticketId, false);
+      $("td-ref").onclick = () => openTicketDetail(ticketId, false, true);
       resetBoxHtml(view, `<div class="center-msg">Загружаю переписку тикета #${ticketId}...</div>`);
     }
+    if (manualForce && ($("td-ref2") || $("td-ref"))) ($("td-ref2") || $("td-ref")).classList.add("spinning");
     try {
-      const t = await api(`/api/tickets/${ticketId}`, { timeout: silent ? 15000 : 45000 });
+      const t = await api(`/api/tickets/${ticketId}?refresh=${manualForce ? 1 : 0}`, { timeout: silent ? 15000 : 45000 });
       if (!state.subView || state.subView.type !== "ticket" || Number(state.subView.ticketId) !== Number(ticketId)) return;
       const stBkt = ticketStatusBucket(t.status);
       const stCls = stBkt === "done" ? "ok" : stBkt === "wait" ? "pause" : "esc";
-      setHeader(`Заявка #${t.id}`, `${t.status || "Поддержка"} • в реальном времени`, `<button class="icon-btn" id="td-ref2" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
-      if ($("td-ref2")) $("td-ref2").onclick = () => openTicketDetail(ticketId, false);
+      if (!silent) {
+        setHeader(`Заявка #${t.id}`, `${t.status || "Поддержка"} • в реальном времени`, `<button class="icon-btn" id="td-ref2" title="Обновить">${SVG_ICONS.refresh}</button>`, true);
+        if ($("td-ref2")) $("td-ref2").onclick = () => openTicketDetail(ticketId, true, true);
+      } else {
+        topSub.textContent = `${t.status || "Поддержка"} • в реальном времени`;
+      }
+      if (manualForce) toast("✅ Заявка обновлена", 1400);
       const myName = (state.bootstrap?.username || "").toLowerCase();
       const msgsHtml = (t.comments || []).map((c) => {
         const aLow = String(c.author || "").toLowerCase();
@@ -4318,7 +4384,7 @@
         redrawStable(headBox, JSON.stringify([t.status, t.title, t.orders]), headHtml);
         redrawStable(msgsBox, JSON.stringify(t.comments || []), msgsHtml);
         view.querySelectorAll("[data-att]").forEach((b) => { b.onclick = () => viewTicketAttachment(b.dataset.att); });
-        view.querySelectorAll("[data-toid]").forEach((b) => { b.onclick = () => openOrderDetail(b.dataset.toid, { type: "ticket", ticketId }); });
+        view.querySelectorAll("[data-toid]").forEach((b) => { b.onclick = () => openOrderDetail(b.dataset.toid); });
         return;
       }
 
@@ -4352,7 +4418,7 @@
         b.onclick = () => viewTicketAttachment(b.dataset.att);
       });
       view.querySelectorAll("[data-toid]").forEach((b) => {
-        b.onclick = () => openOrderDetail(b.dataset.toid, { type: "ticket", ticketId });
+        b.onclick = () => openOrderDetail(b.dataset.toid);
       });
       view.querySelectorAll("[data-tq]").forEach((b) => {
         b.onclick = () => {
@@ -4389,8 +4455,14 @@
         () => Boolean(state.subView) && state.subView.type === "ticket" && Number(state.subView.ticketId) === Number(ticketId),
       );
     } catch (e) {
+      if (manualForce) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (silent) return;
       resetBoxHtml(view, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    } finally {
+      if (manualForce) {
+        if ($("td-ref2")) $("td-ref2").classList.remove("spinning");
+        if ($("td-ref")) $("td-ref").classList.remove("spinning");
+      }
     }
   }
 
@@ -4588,7 +4660,7 @@
         else if (s === "finance") await drawFinance(isForce);
         else if (s === "reviews") await drawReviews(isForce);
         else if (s === "settings") drawSettings();
-        else await drawBotControl();
+        else await drawBotControl(false, isForce);
       } finally {
         if ($("m-ref")) $("m-ref").classList.remove("spinning");
       }
@@ -5134,7 +5206,9 @@
       if (state.tab === "more" && state.moreSub === "finance" && !state.subView) {
         renderFinanceBox($("more-body"), f);
       }
+      if (force) toast("✅ Финансы обновлены", 1400);
     } catch (e) {
+      if (force) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached && $("more-body")) redrawStable($("more-body"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
     }
   }
@@ -5205,20 +5279,31 @@
     const box = $("more-body");
     if (!box) return;
     const cached = state.profile || getCached("profile");
+    const prevStatsOk = Boolean(cached && cached.stats && Object.keys(cached.stats).length > 0);
     if (cached && !silent) {
       state.profile = cached;
       renderReviewsBox(box, cached);
     }
+    if (force && $("m-ref")) $("m-ref").classList.add("spinning");
     try {
       const p = await api(`/api/profile?refresh=${force ? 1 : 0}`, { timeout: silent ? 25000 : 45000 });
+      const newStatsOk = Boolean(p && p.stats && Object.keys(p.stats).length > 0);
+      if (!newStatsOk && prevStatsOk) {
+        p.stats = cached.stats;
+        if (!(p.top_servers || []).length && (cached.top_servers || []).length) p.top_servers = cached.top_servers;
+      }
       p.balance = preserveBalance(p.balance, cached?.balance);
       state.profile = p;
       setCached("profile", p);
       if (state.tab === "more" && state.moreSub === "reviews" && !state.subView) {
         renderReviewsBox($("more-body"), p);
       }
+      if (force) toast("✅ Отзывы обновлены", 1400);
     } catch (e) {
+      if (force) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached) redrawStable(box, `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
+    } finally {
+      if (force && $("m-ref")) $("m-ref").classList.remove("spinning");
     }
   }
 
@@ -5314,18 +5399,18 @@
         toast("✅ Разбанен"); drawBotControl();
       };
     });
-    $("btn-log-ref").onclick = () => drawBotControl();
+    $("btn-log-ref").onclick = () => drawBotControl(false, true);
   }
 
-  async function drawBotControl(silent = false) {
+  async function drawBotControl(silent = false, force = false) {
     const box = $("more-body");
     if (!box) return;
     // Читает логи, прокрутив вверх, — возвращаем на то же место после обновления
     const prevLog = $("log-box");
-    const keepLogTop = silent && prevLog && prevLog.scrollTop + prevLog.clientHeight < prevLog.scrollHeight - 40
+    const keepLogTop = (silent || force) && prevLog && prevLog.scrollTop + prevLog.clientHeight < prevLog.scrollHeight - 40
       ? prevLog.scrollTop
       : null;
-    const cached = !silent ? getCached("bot_ctrl") : null;
+    const cached = (!silent && !force) ? getCached("bot_ctrl") : null;
     if (cached && cached.st && !silent) {
       renderBotCtrlBox(box, cached.st, cached.logs || { lines: [] }, keepLogTop);
     }
@@ -5338,7 +5423,9 @@
       if (state.tab === "more" && state.moreSub === "bot" && !state.subView) {
         renderBotCtrlBox($("more-body"), st, logs, keepLogTop);
       }
+      if (force) toast("✅ Статус и логи обновлены", 1400);
     } catch (e) {
+      if (force) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
       if (!silent && !cached) redrawStable(box, `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
     }
   }
@@ -5613,6 +5700,8 @@
       }
       if (state.tab === "more" && state.moreSub === "overview" && !state.subView && $("more-body")) {
         renderProfileBox($("more-body"), prof, false);
+      } else if (state.tab === "more" && state.moreSub === "reviews" && !state.subView && $("more-body")) {
+        renderReviewsBox($("more-body"), prof);
       }
     };
 
@@ -5708,7 +5797,7 @@
             updateBlruBadge(bs);
           }).catch(() => {});
         }
-        if (p.rev.profile !== prev.profile && !(state.tab === "more" && state.moreSub === "overview" && !state.subView)) {
+        if (p.rev.profile !== prev.profile && !(state.tab === "more" && (state.moreSub === "overview" || state.moreSub === "reviews") && !state.subView)) {
           api("/api/profile", { timeout: 15000 }).then(applyFreshProfileSnap).catch(() => {});
         }
         if (p.rev.profile !== prev.profile && state.tab === "more" && state.moreSub === "stats" && !state.subView) {

@@ -3967,7 +3967,7 @@ class MiniAppServer:
                 except Exception:
                     rev_store = {}
 
-            def _fetch_filtered(star_flt: str) -> list[dict]:
+            def _fetch_filtered(star_flt: str) -> tuple[bool, list[dict]]:
                 try:
                     rf = acc.method(
                         "post",
@@ -3975,19 +3975,23 @@ class MiniAppServer:
                         {"x-requested-with": "XMLHttpRequest"},
                         {"user_id": str(acc.id), "continue": "", "filter": star_flt},
                     )
-                    if rf.status_code == 200 and rf.content:
-                        return parse_profile_reviews_html(rf.content.decode("utf-8", "replace")).get("reviews") or []
+                    if rf.status_code == 200 and rf.content is not None:
+                        return True, parse_profile_reviews_html(rf.content.decode("utf-8", "replace")).get("reviews") or []
                 except Exception:
                     pass
-                return []
+                return False, []
 
+            all_live_ok = False
             try:
-                batches = await asyncio.gather(
+                res1, res2, res3 = await asyncio.gather(
                     asyncio.to_thread(_fetch_filtered, "1"),
                     asyncio.to_thread(_fetch_filtered, "2"),
                     asyncio.to_thread(_fetch_filtered, "3"),
                 )
-                for batch in batches:
+                all_live_ok = bool(res1[0] and res2[0] and res3[0])
+                for ok_f, batch in (res1, res2, res3):
+                    if not ok_f:
+                        continue
                     for rv in batch:
                         oid_u = str(rv.get("order_id") or "").upper()
                         if oid_u and oid_u in seen:
@@ -4002,29 +4006,31 @@ class MiniAppServer:
             except Exception as e:
                 log.debug("profile bad_reviews load failed: %s", e)
 
-            for oid_k, rec in sorted(
-                (rev_store or {}).items(),
-                key=lambda kv: float((kv[1] or {}).get("updated_at") or 0),
-                reverse=True,
-            ):
-                if not isinstance(rec, dict) or oid_k in seen:
-                    continue
-                st_v = int(rec.get("stars") or 1)
-                if st_v <= 3 and rec.get("status") != "resolved":
-                    seen.add(oid_k)
-                    t_hist = list(rec.get("ticket_history") or [])
-                    if rec.get("ticket_id") and rec["ticket_id"] not in t_hist:
-                        t_hist.append(rec["ticket_id"])
-                    items.append({
-                        "order_id": oid_k,
-                        "author": str(rec.get("buyer") or "Покупатель"),
-                        "date": "",
-                        "detail": "",
-                        "stars": st_v,
-                        "text": str(rec.get("review_text") or ""),
-                        "reply": "",
-                        "ticket_history": [int(x) for x in t_hist if x],
-                    })
+            # Если живой запрос к FunPay прошёл успешно — скрытые/удалённые отзывы НЕ воскрешаем из кэша
+            if not all_live_ok:
+                for oid_k, rec in sorted(
+                    (rev_store or {}).items(),
+                    key=lambda kv: float((kv[1] or {}).get("updated_at") or 0),
+                    reverse=True,
+                ):
+                    if not isinstance(rec, dict) or oid_k in seen:
+                        continue
+                    st_v = int(rec.get("stars") or 1)
+                    if st_v <= 3 and rec.get("status") != "resolved":
+                        seen.add(oid_k)
+                        t_hist = list(rec.get("ticket_history") or [])
+                        if rec.get("ticket_id") and rec["ticket_id"] not in t_hist:
+                            t_hist.append(rec["ticket_id"])
+                        items.append({
+                            "order_id": oid_k,
+                            "author": str(rec.get("buyer") or "Покупатель"),
+                            "date": "",
+                            "detail": "",
+                            "stars": st_v,
+                            "text": str(rec.get("review_text") or ""),
+                            "reply": "",
+                            "ticket_history": [int(x) for x in t_hist if x],
+                        })
             return items
 
         bal, stats, r_prof, bad_reviews = await asyncio.gather(

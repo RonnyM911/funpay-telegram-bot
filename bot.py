@@ -3064,6 +3064,8 @@ async def support_loop():
                     btns = await asyncio.to_thread(_support_item_buttons, item)
                     await notify(item, buttons=btns)
             inbox_alerts = await asyncio.to_thread(_check_support_inbox_alerts)
+            if inbox_alerts and _webapp_server is not None:
+                _webapp_server._invalidate("tickets_list", "profile")
             for tid, alert_txt in inbox_alerts:
                 wb = _webapp_btn("📱 Открыть тикет", f"tab=ticket&ticket_id={tid}")
                 fp_btn = Button.url("🎫 FunPay", f"https://support.funpay.com/tickets/{tid}")
@@ -4241,6 +4243,8 @@ async def review_disputes_loop():
                     _review_disputes_busy.add(oid)
                     try:
                         _, note_html, btns = await asyncio.to_thread(_evaluate_review_dispute_sync, oid, rec)
+                        if _webapp_server is not None:
+                            _webapp_server._invalidate("profile", "tickets_list")
                         if note_html:
                             await notify(fit_text(note_html, 4000), buttons=btns)
                     except Exception as e:
@@ -13898,6 +13902,12 @@ async def handle_event(event):
             pcache = getattr(_webapp_server, "_chat_problem_cache", None)
             if isinstance(pcache, dict):
                 pcache.pop(m.chat_id, None)
+            if mtype in REVIEW_EVENT_TYPES or mtype in CONFIRM_EVENT_TYPES:
+                _webapp_server._invalidate("profile", "orders")
+                oid_ev = re.search(r"#([A-Za-z0-9]{5,})", m.text or "")
+                rcache = getattr(_webapp_server, "_order_review_cache", None)
+                if oid_ev and isinstance(rcache, dict):
+                    rcache.pop(oid_ev.group(1).upper(), None)
 
         # Запоминаем текст, чтобы страховочный обходчик не прислал дубль
         sweep_seen[m.chat_id] = _norm(m.text)
