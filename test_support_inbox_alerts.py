@@ -3622,6 +3622,28 @@ class ManualReviewAiTicketTests(unittest.TestCase):
             with patch.object(bot, "_ticket_list_ids", side_effect=_fake_ids):
                 new_tid = bot._create_review_complaint_ticket("RQ6A6T7D", "Здравствуйте! Повторное обращение по #16834013.", s=sess, isolate=lambda _h: None, allow_recreate=True)
             self.assertEqual(new_tid, 16900001)
+
+            # Прямой редирект r2.url -> /tickets/<id> и читаемая HTML-ошибка (.alert-danger)
+            class _RedirectSess(_Sess):
+                def post(self, url, data=None, timeout=15):
+                    resp = _Resp("<html>ok</html>", 200)
+                    resp.url = "https://support.funpay.com/tickets/16900099"
+                    return resp
+
+            with patch.object(bot, "_ticket_list_ids", return_value={16834013}):
+                tid_redir = bot._create_review_complaint_ticket("RQ6A6T7D", "Текст " * 15, s=_RedirectSess(), isolate=lambda _h: None, allow_recreate=True)
+            self.assertEqual(tid_redir, 16900099)
+
+            class _HtmlErrSess(_Sess):
+                def post(self, url, data=None, timeout=15):
+                    resp = _Resp('<div class="alert alert-danger">Подождите 10 минут перед новой заявкой</div>', 200)
+                    resp.url = "https://support.funpay.com/tickets/create/1"
+                    return resp
+
+            with patch.object(bot, "_ticket_list_ids", return_value={16834013}):
+                with self.assertRaises(RuntimeError) as cm:
+                    bot._create_review_complaint_ticket("RQ6A6T7D", "Текст " * 15, s=_HtmlErrSess(), isolate=lambda _h: None, allow_recreate=True)
+                self.assertIn("Подождите 10 минут", str(cm.exception))
         finally:
             bot.acc = orig_acc
 
@@ -3760,6 +3782,120 @@ class LiveAiReplyGuardsTests(unittest.TestCase):
         # Автоответчик другого продавца с U+2063 должен тихо игнорироваться
         third_party = "🐦\nЗдравствуйте, S\u2063a\u2063l\u2063o\u2063m\u2063e\u2063n\u20633\u20630\u20630\u20630! 🖐️\nВам ответит продавец в течении 1-20 минут."
         self.assertIsNotNone(bot._ai_should_skip_silent(third_party, recent_msgs=hist_order, has_order=True))
+
+
+class ForceAiButtonTests(unittest.IsolatedAsyncioTestCase):
+    def test_build_chat_buttons_includes_force_ai_button_and_keeps_three_rows(self):
+        with patch.object(bot, "_webapp_btn", return_value=None):
+            rows_ban = bot._build_chat_buttons(310201290, "ну скажи как ее включить", include_ban=True)
+            rows_no_ban = bot._build_chat_buttons(310201290, "ну скажи как ее включить", include_ban=False)
+        self.assertEqual(len(rows_ban), 3)
+        self.assertEqual(len(rows_no_ban), 2)
+        flat_data = [getattr(btn, "data", b"") for row in rows_ban for btn in row]
+        self.assertIn(b"ai_force:310201290", flat_data)
+        self.assertIn(b"ban:310201290", flat_data)
+
+    async def test_force_ai_reply_bypasses_locks_and_uses_notes_and_mod_context(self):
+        import asyncio, time
+        cid = 44556677
+        orig_acc = bot.acc
+        orig_llm = bot.LLM_ENABLED
+        orig_llm_req = bot._llm_request
+        orig_send = bot.send_funpay_message
+        orig_notes = dict(bot.chat_notes)
+        orig_names = dict(bot.chat_names)
+        orig_manual = dict(bot._ai_manual_pause_until)
+        orig_muted = dict(bot._ai_muted_until)
+        orig_meta = dict(bot._ai_mute_meta)
+        orig_last_reply = dict(bot._ai_last_reply)
+        orig_reply_times = {k: list(v) for k, v in bot._ai_reply_times.items()}
+        orig_last_sent = dict(bot._ai_last_sent)
+        orig_lock = bot._ai_lock
+
+        captured = {}
+        sent_calls = []
+
+        class _Msg:
+            def __init__(self, mid, author_id, author, text, html="", by_bot=False, image_link=None, badge=None):
+                self.id = mid
+                self.author_id = author_id
+                self.author = author
+                self.text = text
+                self.html = html
+                self.by_bot = by_bot
+                self.image_link = image_link
+                self.badge = badge
+                self.type = bot.enums.MessageTypes.NON_SYSTEM
+
+        class _FakeAcc:
+            id = 999
+            username = "Salomen3000"
+
+            def get_chat_history_full(self, chat_id, cname=None):
+                return [
+                    _Msg(1, 777, "Darkgg2903", "ну скажи как ее включить"),
+                    _Msg(2, 999, "Salomen3000", "проверь настройки в игре"),
+                    _Msg(3, 555, "Joshua", "Ожидаем комментарий продавца", badge="арбитраж"),
+                ]
+
+        def _fake_llm_request(messages, *args, **kwargs):
+            captured["messages"] = messages
+            return f"{bot.AI_TAG_RU} Открой настройки в самой игре и включи нужный пункт в меню."
+
+        def _fake_send(chat_id, text, mark_ai=False):
+            sent_calls.append((chat_id, text, mark_ai))
+
+        try:
+            bot.acc = _FakeAcc()
+            bot.LLM_ENABLED = True
+            bot._ai_lock = asyncio.Lock()
+            bot._llm_request = _fake_llm_request
+            bot.send_funpay_message = _fake_send
+            bot.chat_names[cid] = "Darkgg2903"
+            bot.chat_notes[f"chat:{cid}"] = {
+                "name": "Darkgg2903",
+                "note": "У клиента проблема с настройкой",
+                "tag": "",
+                "ts": 2_000_000_000.0,
+            }
+            bot._ai_manual_pause_until[cid] = time.time() + 3600
+            bot._ai_muted_until[cid] = time.time() + 3600
+
+            ok, reply = await bot._ai_force_reply_from_tg(cid)
+
+            self.assertTrue(ok)
+            self.assertIn("Открой настройки", reply)
+            self.assertEqual(len(sent_calls), 1)
+            self.assertEqual(sent_calls[0][0], cid)
+            self.assertTrue(sent_calls[0][2])
+            self.assertNotIn(cid, bot._ai_manual_pause_until)
+            self.assertNotIn(cid, bot._ai_muted_until)
+            joined_msgs = "\n".join(str(m.get("content", "")) for m in captured.get("messages", []))
+            self.assertIn("У клиента проблема с настройкой", joined_msgs)
+            self.assertIn("В ЧАТЕ ИДЁТ АРБИТРАЖ/ПОДДЕРЖКА FUNPAY", joined_msgs)
+            self.assertEqual(captured["messages"][-1]["role"], "user")
+        finally:
+            bot.acc = orig_acc
+            bot.LLM_ENABLED = orig_llm
+            bot._llm_request = orig_llm_req
+            bot.send_funpay_message = orig_send
+            bot.chat_notes.clear()
+            bot.chat_notes.update(orig_notes)
+            bot.chat_names.clear()
+            bot.chat_names.update(orig_names)
+            bot._ai_manual_pause_until.clear()
+            bot._ai_manual_pause_until.update(orig_manual)
+            bot._ai_muted_until.clear()
+            bot._ai_muted_until.update(orig_muted)
+            bot._ai_mute_meta.clear()
+            bot._ai_mute_meta.update(orig_meta)
+            bot._ai_last_reply.clear()
+            bot._ai_last_reply.update(orig_last_reply)
+            bot._ai_reply_times.clear()
+            bot._ai_reply_times.update(orig_reply_times)
+            bot._ai_last_sent.clear()
+            bot._ai_last_sent.update(orig_last_sent)
+            bot._ai_lock = orig_lock
 
 
 if __name__ == "__main__":

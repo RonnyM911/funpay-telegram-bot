@@ -3828,36 +3828,59 @@ class MiniAppServer:
             raise RuntimeError("Не найден CSRF-токен формы создания заявки")
         att_ids = await self._upload_support_attachments(s, isolate, th, attachments)
 
+        form_user = getattr(acc, "username", "") or ""
+        if not form_user:
+            m_u = re.search(r'name="ticket\[fields\]\[1\]"[^>]*value="([^"]*)"', th)
+            if m_u:
+                form_user = m_u.group(1).strip()
+
         role = str(body.get("role") or "2")  # 2 = продавец, 1 = покупатель
         data = {
-            "ticket[fields][1]": getattr(acc, "username", ""),
+            "ticket[fields][1]": form_user,
             "ticket[fields][2]": order_ids,
             "ticket[fields][3]": role,
             "ticket[comment][body_html]": esc_basic(message).replace("\n", "<br>"),
+            "ticket[comment][attachments]": json.dumps(att_ids) if att_ids else "",
             "ticket[_token]": m_tok.group(1),
         }
         if role == "1":
             data["ticket[fields][4]"] = topic if topic in ("101", "102") else "102"
         else:
             data["ticket[fields][5]"] = topic if topic in ("201", "202", "203") else "202"
-        if att_ids:
-            data["ticket[comment][attachments]"] = json.dumps(att_ids)
 
         s.headers["referer"] = "https://support.funpay.com/tickets/new/1"
+        s.headers["origin"] = "https://support.funpay.com"
         isolate("support.funpay.com")
-        r2 = await asyncio.to_thread(s.post, "https://support.funpay.com/tickets/create/1", data=data, timeout=15)
-        if r2.status_code != 200:
+        r2 = await asyncio.to_thread(
+            s.post,
+            "https://support.funpay.com/tickets/create/1",
+            data=data,
+            timeout=15,
+        )
+        r2_txt = r2.content.decode("utf-8", "replace")
+        if r2.status_code not in (200, 201, 302, 303):
             raise RuntimeError(f"Заявка не создана (HTTP {r2.status_code})")
         try:
-            err = json.loads(r2.content.decode("utf-8", "replace")).get("error")
+            j_err = json.loads(r2_txt).get("error") or json.loads(r2_txt).get("errors")
         except ValueError:
-            err = None
-        if err:
-            raise RuntimeError(f"Поддержка отклонила заявку: {err}")
+            j_err = None
+        if j_err:
+            raise RuntimeError(f"Поддержка отклонила заявку: {j_err}")
+        soup_err = BeautifulSoup(r2_txt, "html.parser")
+        html_errs = [
+            " ".join(el.get_text(" ", strip=True).split())
+            for sel in (".alert-danger", ".invalid-feedback", ".form-error-message", ".alert-warning")
+            for el in soup_err.select(sel)
+            if el.get_text(strip=True)
+        ]
+        if html_errs:
+            raise RuntimeError(f"Поддержка отклонила заявку: {'; '.join(html_errs)[:300]}")
+        m_tid_url = re.search(r"/tickets/(\d+)(?:[/?#]|$)", str(getattr(r2, "url", "") or ""))
         new_ids = await asyncio.to_thread(old_ids_fn, s, isolate) if callable(old_ids_fn) else set()
         created = new_ids - old_ids
         self._invalidate("tickets_list")
-        return {"created": True, "ticket_id": max(created) if created else None}
+        tid = int(m_tid_url.group(1)) if m_tid_url else (max(created) if created else None)
+        return {"created": True, "ticket_id": tid}
 
     async def _api_review_ai_ticket_draft(self, order_id: str, body: dict) -> dict:
         fn = self.ctx.get("generate_review_ticket_draft")

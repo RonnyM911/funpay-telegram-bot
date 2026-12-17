@@ -3395,6 +3395,41 @@ def _format_order_tickets_for_prompt(tickets: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_support_form_error(raw_text: str) -> str:
+    """Извлекает сообщение об ошибке из JSON или HTML ответа support.funpay.com."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return ""
+    try:
+        j = json.loads(txt)
+        if isinstance(j, dict):
+            err = j.get("error") or j.get("message")
+            if isinstance(err, str) and err.strip():
+                return err.strip()
+            errs = j.get("errors")
+            if isinstance(errs, dict):
+                parts = [str(v) for v in errs.values() if v]
+                if parts:
+                    return "; ".join(parts)[:300]
+            elif isinstance(errs, list) and errs:
+                return "; ".join(str(x) for x in errs if x)[:300]
+    except ValueError:
+        pass
+    try:
+        soup = BeautifulSoup(txt, "html.parser")
+        for sel in (".alert-danger", ".invalid-feedback", ".form-error-message", ".alert-warning"):
+            found = [
+                " ".join(el.get_text(" ", strip=True).split())
+                for el in soup.select(sel)
+                if el.get_text(strip=True)
+            ]
+            if found:
+                return "; ".join(found)[:300]
+    except Exception:
+        pass
+    return ""
+
+
 def _create_review_complaint_ticket(
     oid: str,
     body_text: str,
@@ -3414,44 +3449,93 @@ def _create_review_complaint_ticket(
             raise RuntimeError(f"тикет по #{clean_oid} уже существует (#{existing_tid})")
 
     old_ids = _ticket_list_ids(s, isolate)
-    isolate("support.funpay.com")
-    r = s.get("https://support.funpay.com/tickets/new/1", timeout=15)
-    html = r.content.decode("utf-8", "replace")
-    token = re.search(r'name="ticket\[_token\]"[^>]*value="([^"]+)"', html)
-    if not token:
-        s, isolate = _support_session()
+    last_err = ""
+    for attempt in range(2):
         isolate("support.funpay.com")
         r = s.get("https://support.funpay.com/tickets/new/1", timeout=15)
         html = r.content.decode("utf-8", "replace")
         token = re.search(r'name="ticket\[_token\]"[^>]*value="([^"]+)"', html)
-    if not token:
-        raise RuntimeError("не удалось получить CSRF-токен формы тикета")
+        if not token:
+            s, isolate = _support_session()
+            isolate("support.funpay.com")
+            r = s.get("https://support.funpay.com/tickets/new/1", timeout=15)
+            html = r.content.decode("utf-8", "replace")
+            token = re.search(r'name="ticket\[_token\]"[^>]*value="([^"]+)"', html)
+        if not token:
+            raise RuntimeError("не удалось получить CSRF-токен формы тикета")
 
-    data = {
-        "ticket[fields][1]": getattr(acc, "username", ""),
-        "ticket[fields][2]": clean_oid,
-        "ticket[fields][3]": "2",    # Продавец
-        "ticket[fields][5]": "203",  # Пожаловаться на отзыв покупателя
-        "ticket[comment][body_html]": html_escape_basic(body_text.strip()).replace("\n", "<br>"),
-        "ticket[_token]": token.group(1),
-    }
-    s.headers["referer"] = "https://support.funpay.com/tickets/new/1"
-    isolate("support.funpay.com")
-    r2 = s.post("https://support.funpay.com/tickets/create/1", data=data, timeout=15)
-    if r2.status_code != 200:
-        raise RuntimeError(f"тикет не создан (HTTP {r2.status_code})")
-    try:
-        err = json.loads(r2.content.decode("utf-8", "replace")).get("error")
-    except ValueError:
-        err = None
-    if err:
-        raise RuntimeError(f"поддержка отклонила заявку: {err}")
+        # Если acc.username пустой — забираем ник прямо из prefilled input[name="ticket[fields][1]"] на странице
+        form_user = getattr(acc, "username", "") or ""
+        if not form_user:
+            m_user = re.search(r'name="ticket\[fields\]\[1\]"[^>]*value="([^"]*)"', html)
+            if m_user:
+                form_user = m_user.group(1).strip()
 
-    new_ids = _ticket_list_ids(s, isolate)
-    created = new_ids - old_ids
-    if not created:
-        raise RuntimeError("тикет не появился в списке заявок")
-    return max(created)
+        data = {
+            "ticket[fields][1]": form_user,
+            "ticket[fields][2]": clean_oid,
+            "ticket[fields][3]": "2",    # Продавец
+            "ticket[fields][5]": "203",  # Пожаловаться на отзыв покупателя
+            "ticket[comment][body_html]": html_escape_basic(body_text.strip()).replace("\n", "<br>"),
+            "ticket[comment][attachments]": "",
+            "ticket[_token]": token.group(1),
+        }
+        s.headers["referer"] = "https://support.funpay.com/tickets/new/1"
+        s.headers["origin"] = "https://support.funpay.com"
+        isolate("support.funpay.com")
+        r2 = s.post("https://support.funpay.com/tickets/create/1", data=data, timeout=15)
+        r2_txt = r2.content.decode("utf-8", "replace")
+        if r2.status_code not in (200, 201, 302, 303):
+            err_msg = _extract_support_form_error(r2_txt)
+            raise RuntimeError(f"поддержка отклонила заявку: {err_msg}" if err_msg else f"тикет не создан (HTTP {r2.status_code})")
+
+        err = _extract_support_form_error(r2_txt)
+        if err:
+            if attempt == 0 and any(k in err.lower() for k in ("csrf", "токен", "token", "сесси")):
+                s, isolate = _support_session()
+                last_err = err
+                continue
+            raise RuntimeError(f"поддержка отклонила заявку: {err}")
+
+        # Надёжный прямой путь: редирект на созданный тикет /tickets/<id>
+        m_url_tid = re.search(r"/tickets/(\d+)(?:[/?#]|$)", str(getattr(r2, "url", "") or ""))
+        if m_url_tid:
+            return int(m_url_tid.group(1))
+
+        # Дополнительно проверяем JSON {"id": ...} или {"redirect": "/tickets/..."}
+        try:
+            j_ok = json.loads(r2_txt)
+            if isinstance(j_ok, dict):
+                j_tid = j_ok.get("id") or j_ok.get("ticket_id")
+                if str(j_tid or "").isdigit():
+                    return int(j_tid)
+                j_redir = str(j_ok.get("redirect") or j_ok.get("url") or "")
+                m_j = re.search(r"/tickets/(\d+)", j_redir)
+                if m_j:
+                    return int(m_j.group(1))
+        except ValueError:
+            pass
+
+        new_ids = _ticket_list_ids(s, isolate)
+        created = new_ids - old_ids
+        if created:
+            return max(created)
+
+        # Короткая пауза на случай задержки появления в индексе /tickets
+        time.sleep(0.7)
+        new_ids2 = _ticket_list_ids(s, isolate)
+        created2 = new_ids2 - old_ids
+        if created2:
+            return max(created2)
+
+        log.warning(
+            "Tickets create/1 returned no ID (attempt=%d, oid=%s): status=%s url=%s snippet=%.350s",
+            attempt + 1, clean_oid, r2.status_code, getattr(r2, "url", ""), " ".join(r2_txt.split()),
+        )
+        last_err = "тикет не появился в списке заявок"
+        if attempt == 0:
+            s, isolate = _support_session()
+    raise RuntimeError(last_err or "тикет не появился в списке заявок")
 
 
 def _schedule_review_dispute_watch(
@@ -6180,7 +6264,10 @@ def _build_chat_buttons(chat_id: int, raw_text: str = "", include_ban: bool = Fa
     if oid_m and stars is not None and int(stars) <= 3:
         rows.append([Button.inline("🤖 Написать тикет ИИ", f"revd:send:{oid_m.group(1).upper()}".encode())])
     if include_ban:
-        rows.append([Button.inline("🚫 Забанить", f"ban:{chat_id}".encode())])
+        rows.append([
+            Button.inline("🤖 Ответ ИИ", f"ai_force:{chat_id}".encode()),
+            Button.inline("🚫 Забанить", f"ban:{chat_id}".encode()),
+        ])
     return rows
 
 
@@ -9918,12 +10005,42 @@ def create_client(proxy: tuple | None) -> TelegramClient:
 
 
 async def on_ban_button(event):
-    """Кнопки бана/разбана, AI вкл/выкл и пропущенных сообщений."""
+    """Кнопки бана/разбана, AI вкл/выкл, принудительного ответа ИИ и пропущенных сообщений."""
     data = event.data or b""
-    if not (data in (b"ai:0", b"ai:1", b"offline:msgs") or data.startswith((b"ban:", b"unban:"))):
+    if not (data in (b"ai:0", b"ai:1", b"offline:msgs") or data.startswith((b"ban:", b"unban:", b"ai_force:"))):
         return
     if not is_allowed(event.sender_id):
         await event.answer("⛔ Нет доступа", alert=True)
+        return
+
+    if data.startswith(b"ai_force:"):
+        if _is_duplicate_cb(event.id, event.message_id, data):
+            await event.answer()
+            return
+        raw_cid = data.split(b":", 1)[1].decode(errors="ignore").strip()
+        if not raw_cid.isdigit():
+            await event.answer("Некорректный ID чата", alert=True)
+            return
+        chat_id = int(raw_cid)
+        if not LLM_ENABLED:
+            await event.answer("AI выключен (/ai on)", alert=True)
+            return
+        await event.answer("🤖 Генерирую ответ ИИ…")
+        ok, detail = await _ai_force_reply_from_tg(chat_id)
+        cname = esc(chat_names.get(chat_id, chat_id))
+        wb_chat = _webapp_btn("📱 В Mini App", f"tab=chat&chat_id={chat_id}") if callable(globals().get("_webapp_btn")) else None
+        if ok:
+            await event.respond(
+                f"🤖 <b>AI ответил в чат</b> <i>{cname}</i>:\n{esc(short(detail, 500))}",
+                buttons=[[wb_chat]] if wb_chat else None,
+                parse_mode="html",
+            )
+        else:
+            await event.respond(
+                f"⚠️ <b>AI не смог ответить в чат</b> <i>{cname}</i>:\n{esc(detail)}",
+                buttons=[[wb_chat]] if wb_chat else None,
+                parse_mode="html",
+            )
         return
 
     if data in (b"ai:0", b"ai:1"):
@@ -13016,29 +13133,36 @@ def _ai_latest_buyer_image_link(msgs: list, my_id: int | None, order_mtypes: tup
     return None
 
 
-async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge_attempt: int = 0):
-    """Отложенный AI-ответ в чат: собирает серию реплик, спрашивает LLM/правила, шлёт."""
+async def ai_reply_task(
+    chat_id: int,
+    delay_override: float | None = None,
+    merge_attempt: int = 0,
+    force: bool = False,
+) -> tuple[bool, str]:
+    """Отложенный или принудительный AI-ответ в чат: собирает серию реплик, спрашивает LLM/правила, шлёт."""
     global tg, _ai_lock
     rearm_merge = False
     sent_now = False
     try:
-        wait_s = LLM_REPLY_DELAY if delay_override is None else max(0.5, float(delay_override))
-        await asyncio.sleep(wait_s)
+        if not force:
+            wait_s = LLM_REPLY_DELAY if delay_override is None else max(0.5, float(delay_override))
+            await asyncio.sleep(wait_s)
         if not LLM_ENABLED:
             log.info("AI: чат %s пропущен — AI выключен", chat_id)
-            return
-        # Если продавец только что ответил вручную — не теряем сообщение
-        # покупателя: дожидаемся конца паузы и отвечаем после неё.
-        while LLM_ENABLED:
-            pause_left = _ai_manual_pause_until.get(chat_id, 0) - time.time()
-            if pause_left <= 0:
-                _ai_manual_pause_until.pop(chat_id, None)
-                break
-            log.info("AI: чат %s ждёт конца ручной паузы (ещё %.0f с)", chat_id, pause_left)
-            await asyncio.sleep(min(pause_left, 60))
-        if not LLM_ENABLED:
-            log.info("AI: чат %s пропущен — AI выключен", chat_id)
-            return
+            return False, "AI выключен (/ai on)"
+        if not force:
+            # Если продавец только что ответил вручную — не теряем сообщение
+            # покупателя: дожидаемся конца паузы и отвечаем после неё.
+            while LLM_ENABLED:
+                pause_left = _ai_manual_pause_until.get(chat_id, 0) - time.time()
+                if pause_left <= 0:
+                    _ai_manual_pause_until.pop(chat_id, None)
+                    break
+                log.info("AI: чат %s ждёт конца ручной паузы (ещё %.0f с)", chat_id, pause_left)
+                await asyncio.sleep(min(pause_left, 60))
+            if not LLM_ENABLED:
+                log.info("AI: чат %s пропущен — AI выключен", chat_id)
+                return False, "AI выключен (/ai on)"
         if _ai_lock is None:
             _ai_lock = asyncio.Lock()
         _ai_in_flight.add(chat_id)
@@ -13046,18 +13170,25 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
             _ai_in_flight_extra.pop(chat_id, None)
             if not LLM_ENABLED:
                 log.info("AI: чат %s пропущен — AI выключен", chat_id)
-                return
+                return False, "AI выключен (/ai on)"
+            if acc is None:
+                return False, "FunPay аккаунт не подключён"
             now_chk = time.time()
-            manual_until = _ai_manual_pause_until.get(chat_id, 0)
-            if now_chk < manual_until:
-                log.info("AI: чат %s на паузе после ручного ответа продавца (осталось %.0f с) — пропускаю",
-                         chat_id, manual_until - now_chk)
-                return
-            elif chat_id in _ai_manual_pause_until:
+            if force:
                 _ai_manual_pause_until.pop(chat_id, None)
-            if now_chk < _ai_muted_until.get(chat_id, 0):
-                log.info("AI: чат %s на тихой паузе — пропускаю", chat_id)
-                return
+                _ai_muted_until.pop(chat_id, None)
+                _ai_mute_meta.pop(chat_id, None)
+            else:
+                manual_until = _ai_manual_pause_until.get(chat_id, 0)
+                if now_chk < manual_until:
+                    log.info("AI: чат %s на паузе после ручного ответа продавца (осталось %.0f с) — пропускаю",
+                             chat_id, manual_until - now_chk)
+                    return False, "чат на паузе после ручного ответа"
+                elif chat_id in _ai_manual_pause_until:
+                    _ai_manual_pause_until.pop(chat_id, None)
+                if now_chk < _ai_muted_until.get(chat_id, 0):
+                    log.info("AI: чат %s на тихой паузе — пропускаю", chat_id)
+                    return False, "чат на тихой паузе"
             escalated_active = (now_chk - _ai_escalated.get(chat_id, 0) < AI_ESCALATION_PAUSE)
             if hasattr(acc, "get_chat_history_full"):
                 msgs = await asyncio.to_thread(
@@ -13073,17 +13204,17 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                  and ((m.text or "").strip() or getattr(m, "image_link", None))),
                 None,
             )
-            if last_non_sys is not None and last_non_sys.author_id == acc.id:
+            if not force and last_non_sys is not None and last_non_sys.author_id == acc.id:
                 log.info("AI: чат %s пропущен — последним уже ответил продавец", chat_id)
-                return
-            if await asyncio.to_thread(_is_our_purchase_sync, chat_id, "", msgs):
+                return False, "последним уже ответил продавец"
+            if not force and await asyncio.to_thread(_is_our_purchase_sync, chat_id, "", msgs):
                 log.info("AI: чат %s пропущен — это наша покупка (мы покупатель или написали первыми)", chat_id)
-                return
+                return False, "это наша покупка"
 
             skip_for_manual, has_manual_after_order, last_manual_ts = _check_manual_seller_handoff(
                 msgs, acc.id, now_chk, bot_char=bot_char
             )
-            if skip_for_manual:
+            if not force and skip_for_manual:
                 ago_min = int(max(0, (now_chk - last_manual_ts) // 60)) if last_manual_ts is not None else -1
                 log.info(
                     "AI: чат %s пропущен — диалог уже ведёт живой продавец (отвечал %s, handoff=%.1fч)",
@@ -13091,7 +13222,7 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     f"{ago_min} мин назад" if ago_min >= 0 else "недавно",
                     AI_MANUAL_HANDOFF_HOURS,
                 )
-                return
+                return False, "диалог уже ведёт продавец"
 
             # Защита от зацикленного спора: нормальный диалог идёт дальше, а при хождении по кругу
             # (или достижении аварийного потолка AI_MAX_TURNS) AI вежливо передаёт чат продавцу
@@ -13100,7 +13231,7 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
             buyer_last_txt = (last_non_sys.text or "").strip() if last_non_sys else ""
             looping_buyer = (len(recent_turns) >= 2) and _is_buyer_looping(chat_id, buyer_last_txt)
             hit_hard_cap = (AI_MAX_TURNS > 0) and (len(recent_turns) >= AI_MAX_TURNS - 1)
-            if looping_buyer or hit_hard_cap:
+            if not force and (looping_buyer or hit_hard_cap):
                 is_en_loop = _detect_buyer_en(buyer_last_txt)
                 warn_reply = (
                     f"{AI_TAG_EN} To avoid going in circles, I've handed this over to the seller — they'll reply personally soon."
@@ -13130,7 +13261,7 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     + "AI передал чат тебе (вернётся к нормальному диалогу сам через пару минут, если спам прекратится, или после твоего ответа).",
                     warn_btns,
                 )
-                return
+                return False, stop_why
 
             hist, latest_orders, seller_notes = _build_ai_history_and_context(
                 msgs, acc.id, chat_names.get(chat_id, ""), bot_char=bot_char, max_items=60
@@ -13138,9 +13269,9 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
             neg_rev = _recent_negative_review_ctx(msgs)
             if not any(item["role"] == "user" for item in hist):
                 log.info("AI: чат %s пропущен — в истории нет сообщений покупателя (msgs=%d)", chat_id, len(msgs))
-                return
+                return False, "в истории чата нет сообщений покупателя"
 
-            if any(
+            has_arb_or_mod = any(
                 _is_funpay_moderation_or_arb(
                     getattr(m, "text", "") or "",
                     author_name(m) + (f" [{getattr(m, 'badge', '')}]" if getattr(m, "badge", None) else ""),
@@ -13148,9 +13279,10 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                 )
                 for m in msgs[-6:]
                 if getattr(m, "author_id", None) != acc.id
-            ):
+            )
+            if has_arb_or_mod and not force:
                 log.info("AI: чат %s пропущен — обнаружено сообщение модерации/арбитража FunPay", chat_id)
-                return
+                return False, "в чате обнаружен арбитраж/модерация FunPay"
 
             _order_mtypes = tuple(
                 t for t in (
@@ -13161,8 +13293,21 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     getattr(enums.MessageTypes, "PARTIAL_REFUND", None),
                 ) if t is not None
             )
+            msgs_for_burst = msgs
+            if force:
+                last_buyer_idx = next(
+                    (
+                        idx for idx in range(len(msgs) - 1, -1, -1)
+                        if getattr(msgs[idx], "type", enums.MessageTypes.NON_SYSTEM) is enums.MessageTypes.NON_SYSTEM
+                        and getattr(msgs[idx], "author_id", None) != acc.id
+                        and ((getattr(msgs[idx], "text", None) or "").strip() or getattr(msgs[idx], "image_link", None))
+                    ),
+                    None,
+                )
+                if last_buyer_idx is not None:
+                    msgs_for_burst = msgs[:last_buyer_idx + 1]
             buyer_last, buyer_has_image, only_image, substantive_cnt = _ai_collect_buyer_burst(
-                msgs, acc.id, _order_mtypes
+                msgs_for_burst, acc.id, _order_mtypes
             )
             if not buyer_last and last_non_sys is not None and last_non_sys.author_id != acc.id:
                 buyer_has_image = bool(getattr(last_non_sys, "image_link", None))
@@ -13185,9 +13330,16 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
             _, _, media_order_ctx = _recent_media_ctx(hist)
             has_order_ctx = has_real_order or media_order_ctx or bool(_ai_video_state.get(chat_id))
             silent_why = _ai_should_skip_silent(buyer_last, hist, has_order=has_order_ctx)
-            if silent_why and not only_image and not buyer_has_image:
+            if not force and silent_why and not only_image and not buyer_has_image:
                 log.info("AI: чат %s пропущен — %s", chat_id, silent_why)
-                return
+                return False, silent_why
+            note_lines = await asyncio.to_thread(_note_context_lines, chat_id)
+            note_rules: list[str] = []
+            for key in (f"chat:{chat_id}", *[f"order:{o}" for o in _chat_order_ids(chat_id)]):
+                nrec = get_note(key)
+                if nrec and nrec.get("tag") and _NOTE_TAG_RULES[nrec["tag"]] not in note_rules:
+                    note_rules.append(_NOTE_TAG_RULES[nrec["tag"]])
+            has_manual_ctx = bool(has_manual_after_order or (force and (note_lines or note_rules or has_arb_or_mod)))
             asked_srv = _extract_br_server(buyer_last)
             cur_live = _get_shop_live_lots()
             snap_age = (time.time() - _ai_lots_snapshot_ts) if _ai_lots_snapshot_ts > 0.0 else 1e9
@@ -13218,10 +13370,10 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     log.debug("AI: таймаут фонового снимка лотов (6 с) — продолжаю без ожидания")
             vision_info = None
             vision_summary = ""
-            buyer_img_url = _ai_latest_buyer_image_link(msgs, acc.id, _order_mtypes) if buyer_has_image else None
+            buyer_img_url = _ai_latest_buyer_image_link(msgs_for_burst, acc.id, _order_mtypes) if buyer_has_image else None
             if (
                 buyer_img_url
-                and not has_manual_after_order
+                and (force or not has_manual_after_order)
                 and not _RE_BUYER_CONTACTS_OR_OFFSITE.search(buyer_last)
                 and not _RE_BUYER_STOP_AI.search(buyer_last)
                 and _resolve_vision_endpoint() is not None
@@ -13242,9 +13394,9 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                 has_image=only_image or (escalated_active and buyer_has_image),
                 recent_msgs=hist,
                 has_order=has_order_ctx,
-                has_manual_seller=has_manual_after_order,
+                has_manual_seller=has_manual_ctx,
             )
-            if vision_info is not None and (
+            if vision_info is not None and not (force and (note_lines or note_rules or has_arb_or_mod)) and (
                 routed is None
                 or str(routed[2] or "").startswith("покупатель прислал ")
                 or routed[2] in ("критическая жалоба/спор", "инструкция входа / Новая авторизация", "вопрос по балансу/уровню/имуществу", "помощь по отправленному скриншоту")
@@ -13255,7 +13407,7 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     recent_msgs=hist,
                     has_order=has_order_ctx,
                     latest_orders=latest_orders,
-                    has_manual_seller=has_manual_after_order,
+                    has_manual_seller=has_manual_after_order and not force,
                 )
                 if vis_routed is not None:
                     routed = vis_routed
@@ -13311,17 +13463,18 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                         + "\n- ".join(seller_notes)
                         + "]"
                     )
-                # Заметки и метки, которые продавец оставил по чату/заказу в боте
-                note_lines = await asyncio.to_thread(_note_context_lines, chat_id)
-                note_rules: list[str] = []
-                for key in (f"chat:{chat_id}", *[f"order:{o}" for o in _chat_order_ids(chat_id)]):
-                    nrec = get_note(key)
-                    if nrec and nrec.get("tag") and _NOTE_TAG_RULES[nrec["tag"]] not in note_rules:
-                        note_rules.append(_NOTE_TAG_RULES[nrec["tag"]])
                 if note_lines or note_rules:
                     sys_prompt += (
                         "\n[ЗАМЕТКИ ПРОДАВЦА ПО ЭТОМУ ЧАТУ (продавец написал их специально для тебя — "
                         "опирайся на них и не противоречь):\n- " + "\n- ".join([*note_lines, *note_rules]) + "]"
+                    )
+                if vision_summary:
+                    sys_prompt += f"\n[ПОСЛЕДНИЙ СКРИНШОТ ПОКУПАТЕЛЯ: {vision_summary}]"
+                if has_arb_or_mod:
+                    sys_prompt += (
+                        "\n[В ЧАТЕ ИДЁТ АРБИТРАЖ/ПОДДЕРЖКА FUNPAY: продавец сам попросил тебя помочь покупателю. "
+                        "Отвечай максимально спокойно, по делу и без грубости; если покупатель спрашивает, как войти / "
+                        "включить старую авторизацию («Новую авторизацию» выключить), дай пошаговую инструкцию входа.]"
                     )
                 if not has_order_ctx:
                     sys_prompt += (
@@ -13365,6 +13518,15 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                         "вежливо передай чат продавцу и добавь тег [STOP_AI].]"
                     )
                 clean_hist = [{"role": h["role"], "content": h["content"]} for h in hist[-LLM_HISTORY:]]
+                if force and clean_hist and clean_hist[-1]["role"] != "user":
+                    clean_hist.append({
+                        "role": "user",
+                        "content": (
+                            "[Задача от продавца: проанализируй всю переписку, заметки продавца и последний вопрос покупателя"
+                            + (f" («{buyer_last[:300]}»)" if buyer_last else "")
+                            + " и сформируй точный, спокойный и полезный ответ покупателю в чат.]"
+                        ),
+                    })
                 messages = [{"role": "system", "content": sys_prompt}] + clean_hist
                 raw_reply = None
                 try:
@@ -13419,27 +13581,27 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                             log.info("AI: чат %s — использован безопасный резерв (%s)", chat_id, rule_reason)
                         else:
                             log.warning("AI: чат %s пропущен — ответ пустой/отфильтрован: %.120s", chat_id, raw_reply or "")
-                            return
+                            return False, "LLM не вернула подходящий ответ"
             last_ours = next((m for m in reversed(msgs) if m.author_id == acc.id), None)
-            if last_ours is not None:
+            if not force and last_ours is not None:
                 if _norm((last_ours.text or "").replace(bot_char, "", 1)) == _norm(reply):
                     log.info("AI: ответ в чат %s совпадает с последним — пропускаю", chat_id)
-                    return
-            if time.time() < _ai_manual_pause_until.get(chat_id, 0):
+                    return False, "ответ совпадает с предыдущим"
+            if not force and time.time() < _ai_manual_pause_until.get(chat_id, 0):
                 log.info("AI: чат %s отменён перед отправкой — продавец уже ответил вручную", chat_id)
-                return
-            if _ai_in_flight_extra.get(chat_id, 0) > 0 and merge_attempt < 2:
+                return False, "продавец уже ответил вручную"
+            if not force and _ai_in_flight_extra.get(chat_id, 0) > 0 and merge_attempt < 2:
                 _ai_in_flight_extra.pop(chat_id, None)
                 rearm_merge = True
                 log.info("AI: покупатель дописал в чат %s во время генерации — склеиваю и переотвечу сразу на всё", chat_id)
-                return
+                return False, "объединение сообщений"
             _ai_last_sent[chat_id] = _norm(reply)
             await asyncio.to_thread(send_funpay_message, chat_id, reply, True)
             sent_now = True
             now_ts = time.time()
             _ai_last_reply[chat_id] = now_ts
             _ai_reply_times.setdefault(chat_id, []).append(now_ts)
-            if rule_reason == "отключение AI по просьбе покупателя" or llm_wants_stop:
+            if not force and (rule_reason == "отключение AI по просьбе покупателя" or llm_wants_stop):
                 _ai_muted_until[chat_id] = now_ts + AI_TURNS_WINDOW
                 _ai_mute_meta[chat_id] = (now_ts, "stop_ai" if rule_reason == "отключение AI по просьбе покупателя" else "loop")
                 log.info("AI: чат %s поставлен на паузу (%s)", chat_id, rule_reason or "решение LLM [STOP_AI]")
@@ -13465,6 +13627,9 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     log.info("AI: %s отказа по оффтопу подряд в чате %s — пауза 30 мин", AI_OFFTOPIC_LIMIT, chat_id)
             else:
                 _ai_offtopic_streak[chat_id] = 0
+            if force:
+                log.info("AI принудительно ответил в чат %s (%s): %.80s", chat_id, rule_reason or "LLM", reply)
+                return True, reply
             wb_chat = _webapp_btn("📱 В Mini App", f"tab=chat&chat_id={chat_id}") if callable(globals().get("_webapp_btn")) else None
             if escalated or escalated_active:
                 is_media = str(rule_reason or "").startswith("покупатель прислал ")
@@ -13481,8 +13646,8 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                         Button.inline("✉️ Ответить", f"reply:{chat_id}".encode()),
                         wb_chat or Button.url("🔗 Открыть на FunPay", chat_url(chat_id)),
                     ], [
+                        Button.inline("🤖 Ответ ИИ", f"ai_force:{chat_id}".encode()),
                         Button.inline("📝 Заметка", f"note:{chat_id}".encode()),
-                        Button.url("🔗 FunPay", chat_url(chat_id)),
                     ]]
                     await notify(
                         f"{title}\n"
@@ -13507,15 +13672,17 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                     f"{esc(short(reply, 300))}",
                     buttons=[[wb_chat]] if wb_chat else None,
                 )
+            return True, reply
     except asyncio.CancelledError:
         log.info("AI: задача ответа в чат %s отменена", chat_id)
         raise
-    except Exception:
+    except Exception as e:
         log.exception("Ошибка AI-ответа в чат %s", chat_id)
+        return False, f"Ошибка AI: {short(str(e), 120)}"
     finally:
         _ai_in_flight.discard(chat_id)
         had_extra = _ai_in_flight_extra.pop(chat_id, 0) > 0
-        if (rearm_merge or (sent_now and had_extra)) and LLM_ENABLED and time.time() >= _ai_muted_until.get(chat_id, 0):
+        if not force and (rearm_merge or (sent_now and had_extra)) and LLM_ENABLED and time.time() >= _ai_muted_until.get(chat_id, 0):
             cur_t = _ai_pending.get(chat_id)
             if cur_t is None or cur_t.done() or cur_t is asyncio.current_task():
                 next_delay = 1.2 if rearm_merge else max(2.0, LLM_COOLDOWN)
@@ -13523,6 +13690,17 @@ async def ai_reply_task(chat_id: int, delay_override: float | None = None, merge
                 _ai_pending[chat_id] = asyncio.create_task(
                     ai_reply_task(chat_id, delay_override=next_delay, merge_attempt=next_attempt)
                 )
+
+
+async def _ai_force_reply_from_tg(chat_id: int) -> tuple[bool, str]:
+    """Принудительно запускает анализ чата и отправку AI-ответа по кнопке из Telegram."""
+    prev = _ai_pending.pop(chat_id, None)
+    if prev is not None and not prev.done():
+        prev.cancel()
+    try:
+        return await ai_reply_task(chat_id, delay_override=0, merge_attempt=0, force=True)
+    except asyncio.CancelledError:
+        return False, "Задача отменена"
 
 
 async def _notify_spam_mute(chat_id: int, reason: str):
