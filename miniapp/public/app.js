@@ -2466,16 +2466,23 @@
           ${c.server ? `<div class="cred-line"><div><div class="small muted">Сервер</div><div class="cred-val">${esc(c.server)}</div></div><button class="copy-btn" data-copy="${esc(c.server)}" data-lbl="Сервер скопирован">Копировать</button></div>` : ""}
         </div>`).join("");
 
+      const revTickets = Array.isArray(o.review_ticket_history) ? o.review_ticket_history : [];
+      const revTicketsHtml = revTickets.length ? `
+        <div class="row-actions" style="margin-top:8px">
+          ${revTickets.map((tid) => `<button class="chip-btn" data-rev-tid="${Number(tid)}">🎫 Тикет #${Number(tid)}</button>`).join("")}
+        </div>` : "";
       const revHtml = o.review ? `
         <div class="card">
           <div class="card-title">⭐ Отзыв (${"★".repeat(o.review.stars || 5)} ${o.review.stars || 5}/5)</div>
           <div style="margin:6px 0">${esc(o.review.text || "(без текста)")}</div>
           ${o.review.reply ? `<div class="cred-box"><div class="small muted">Твой ответ:</div><div>${esc(o.review.reply)}</div></div>` : ""}
+          ${revTicketsHtml}
           <div class="field" style="margin-top:10px">
             <textarea id="rev-reply-txt" placeholder="Написать или изменить ответ на отзыв...">${esc(o.review.reply || "")}</textarea>
           </div>
           <div class="row-actions">
             <button class="chip-btn primary" id="btn-rev-save">💾 Сохранить ответ</button>
+            ${Number(o.review.stars || 5) <= 4 ? `<button class="chip-btn warn" id="btn-rev-ai-ticket">🤖 Написать тикет ИИ</button>` : ""}
             ${o.review.reply ? `<button class="chip-btn danger" id="btn-rev-del">🗑 Удалить ответ</button>` : ""}
           </div>
         </div>` : "";
@@ -2584,6 +2591,12 @@
           } catch (e) { toast(`⚠️ ${e.message}`); }
         };
       }
+      if ($("btn-rev-ai-ticket")) {
+        $("btn-rev-ai-ticket").onclick = () => openReviewAiTicketModal(o.id, o.buyer, o.review, () => openOrderDetail(o.id));
+      }
+      view.querySelectorAll("[data-rev-tid]").forEach((b) => {
+        b.onclick = () => openTicketDetail(Number(b.dataset.revTid));
+      });
       if ($("rev-reply-txt")) $("rev-reply-txt").dataset.orig = $("rev-reply-txt").value;
       // Статус заказа и отзыв появляются сами, пока карточка открыта
       startLiveRefresh(
@@ -4411,6 +4424,105 @@
     });
   }
 
+  function openReviewAiTicketModal(orderId, buyer = "", reviewObj = null, onSubmitted = null) {
+    const oid = String(orderId || "").trim().replace(/^#/, "").toUpperCase();
+    const st = Number((reviewObj && reviewObj.stars) || 1);
+    const revTxt = (reviewObj && reviewObj.text) || "";
+    const verdictMap = {
+      strong: ["ok", "🟢 Высокие шансы"],
+      medium: ["warn", "🟡 Средние шансы"],
+      appeal: ["warn", "🟠 Повторный тикет / апелляция"],
+      weak: ["danger", "🔴 Сложный случай"],
+    };
+
+    openModal(`🤖 ИИ-тикет на отзыв #${oid}`, `
+      <div class="small muted" style="margin-bottom:8px">
+        ${buyer ? `<b>${esc(buyer)}</b> • ` : ""}<span style="color:#f5c542">${"★".repeat(st)}${"☆".repeat(Math.max(0, 5 - st))}</span>
+        ${revTxt ? `<div style="margin-top:4px;color:var(--text)">«${esc(revTxt)}»</div>` : ""}
+      </div>
+      <div id="rait-meta" class="cred-box small">⏳ ИИ изучает переписку, скриншоты и предыдущие тикеты…</div>
+      <div id="rait-prev" class="small muted" style="margin:6px 0"></div>
+      <div class="field" style="margin-top:8px">
+        <label>Пожелание / акцент для ИИ (необязательно)</label>
+        <input id="rait-hint" type="text" placeholder="Например: прошло 48ч без доказательств / мат в отзыве" />
+      </div>
+      <div class="field">
+        <label>Текст тикета в поддержку (можно отредактировать перед отправкой)</label>
+        <textarea id="rait-body" style="min-height:175px" placeholder="Формирую текст обращения..."></textarea>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn secondary" id="rait-regen" style="flex:1;min-width:130px" disabled>🔄 Переписать ИИ</button>
+        <button class="btn" id="rait-send" style="flex:1;min-width:150px" disabled>🚀 Отправить тикет</button>
+      </div>
+    `, () => {
+      const loadDraft = async () => {
+        $("rait-regen").disabled = true;
+        $("rait-send").disabled = true;
+        $("rait-meta").innerHTML = "⏳ ИИ изучает переписку, скриншоты и прошлые тикеты…";
+        try {
+          const hint = ($("rait-hint")?.value || "").trim();
+          const d = await api(`/api/reviews/${encodeURIComponent(oid)}/ai-ticket/draft`, {
+            method: "POST",
+            body: { hint },
+            timeout: 70000,
+          });
+          if (!$("rait-body")) return;
+          $("rait-body").value = d.ticket_body || "";
+          const [cls, vLbl] = verdictMap[d.verdict] || ["warn", "🟡 Оценка ИИ"];
+          $("rait-meta").innerHTML = `<span class="tag ${cls}">${vLbl}</span> <span style="margin-left:6px">${esc(d.summary || "")}</span>`;
+          const prev = Array.isArray(d.previous_tickets) ? d.previous_tickets : [];
+          if (prev.length) {
+            $("rait-prev").innerHTML = "📚 Прошлые тикеты: " + prev.map((t) => {
+              const sup = t.last_support_text ? ` — ${esc(t.last_support_author || "Саппорт")}: «${esc(String(t.last_support_text).slice(0, 110))}…»` : "";
+              return `<div style="margin-top:3px">• <b>#${t.id}</b> (${esc(t.status || "?")})${sup}</div>`;
+            }).join("");
+          } else {
+            $("rait-prev").innerHTML = "📚 Ранее тикетов по этому заказу не найдено.";
+          }
+          $("rait-regen").disabled = false;
+          $("rait-send").disabled = false;
+        } catch (e) {
+          if ($("rait-meta")) $("rait-meta").innerHTML = `⚠️ Ошибка генерации: ${esc(e.message)}`;
+          if ($("rait-regen")) $("rait-regen").disabled = false;
+          if ($("rait-send")) $("rait-send").disabled = false;
+        }
+      };
+
+      $("rait-regen").onclick = loadDraft;
+      $("rait-send").onclick = async () => {
+        const bodyTxt = ($("rait-body")?.value || "").trim();
+        if (bodyTxt.length < 20) { toast("⚠️ Сначала дождитесь текста или введите его"); return; }
+        $("rait-send").disabled = true;
+        $("rait-regen").disabled = true;
+        $("rait-send").textContent = "Отправляю...";
+        try {
+          const hint = ($("rait-hint")?.value || "").trim();
+          const res = await api(`/api/reviews/${encodeURIComponent(oid)}/ai-ticket/submit`, {
+            method: "POST",
+            body: { ticket_body: bodyTxt, hint },
+            timeout: 60000,
+          });
+          haptic("ok");
+          const tid = res.ticket_id;
+          toast(`✅ Тикет #${tid || ""} отправлен в поддержку!`);
+          closeModal();
+          if (typeof onSubmitted === "function") onSubmitted(res);
+          if (state.tab === "tickets") renderTicketsTab(true);
+        } catch (e) {
+          haptic("err");
+          toast(`⚠️ ${e.message}`);
+          if ($("rait-send")) {
+            $("rait-send").disabled = false;
+            $("rait-regen").disabled = false;
+            $("rait-send").textContent = "🚀 Отправить тикет";
+          }
+        }
+      };
+
+      loadDraft();
+    });
+  }
+
   function balHasValue(b) {
     if (!b || typeof b !== "object") return false;
     return Number(b.rub || 0) > 0 || Number(b.usd || 0) > 0 || Number(b.eur || 0) > 0 || Number(b.avail_rub || 0) > 0;
@@ -5015,18 +5127,64 @@
 
   function renderReviewsBox(box, p) {
     if (!box || !p) return;
-    const revs = p.reviews || [];
-    const changed = redrawStable(box, JSON.stringify(revs), revs.map((r) => `
-      <div class="card" ${r.order_id ? `data-roid="${esc(r.order_id)}" style="cursor:pointer"` : ""}>
-        <div style="display:flex;justify-content:space-between">
-          <b>${esc(r.author || "Покупатель")}</b>
-          <span style="color:#f5c542">${"★".repeat(r.stars)}${"☆".repeat(5 - r.stars)}</span>
-        </div>
-        <div class="small muted">${r.order_id ? `#${esc(r.order_id)} • ` : ""}${esc(r.date)} • ${esc(r.detail)}</div>
-        <div style="margin-top:6px">${esc(r.text || "(без текста)")}</div>
-        ${r.reply ? `<div class="cred-box small"><b>Твой ответ:</b> ${esc(r.reply)}</div>` : ""}
-      </div>`).join("") || `<div class="center-msg">Отзывов нет</div>`);
-    if (changed) box.querySelectorAll("[data-roid]").forEach((el) => { el.onclick = () => openOrderDetail(el.dataset.roid); });
+    if (!state.reviewsFilter) state.reviewsFilter = "bad";
+    const allRevs = p.reviews || [];
+    const badRevs = p.bad_reviews || allRevs.filter((r) => Number(r.stars || 5) <= 3);
+    const flt = state.reviewsFilter === "all" ? "all" : "bad";
+    const list = flt === "bad" ? badRevs : allRevs;
+    const sig = JSON.stringify([flt, allRevs.length, badRevs.length, list]);
+    const barHtml = `
+      <div class="pills" style="margin-bottom:10px;padding-top:0">
+        <button class="pill ${flt === "bad" ? "active" : ""}" data-rv-flt="bad">⚠️ Плохие ≤3★ (${badRevs.length})</button>
+        <button class="pill ${flt === "all" ? "active" : ""}" data-rv-flt="all">Все последние (${allRevs.length})</button>
+      </div>`;
+    const cardsHtml = list.map((r, idx) => {
+      const oid = String(r.order_id || "").toUpperCase();
+      const stars = Number(r.stars || 5);
+      const tHist = Array.isArray(r.ticket_history) ? r.ticket_history : [];
+      const ticketsRow = tHist.length ? `<div class="row-actions" style="margin-top:6px">${tHist.map((tid) => `<button class="chip-btn" data-rev-open-tid="${Number(tid)}">🎫 Тикет #${Number(tid)}</button>`).join("")}</div>` : "";
+      const actionsRow = (oid && stars <= 4) ? `
+        <div class="row-actions" style="margin-top:8px">
+          <button class="chip-btn warn" data-rev-ai-idx="${idx}">🤖 Написать тикет ИИ</button>
+          <button class="chip-btn" data-roid="${esc(oid)}">📦 Заказ #${esc(oid)}</button>
+        </div>` : "";
+      return `
+        <div class="card" ${oid && stars > 4 ? `data-roid="${esc(oid)}" style="cursor:pointer"` : ""}>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <b>${esc(r.author || "Покупатель")}</b>
+            <span style="color:#f5c542">${"★".repeat(stars)}${"☆".repeat(Math.max(0, 5 - stars))}</span>
+          </div>
+          <div class="small muted">${oid ? `#${esc(oid)} • ` : ""}${esc(r.date || "")}${r.detail ? ` • ${esc(r.detail)}` : ""}</div>
+          <div style="margin-top:6px">${esc(r.text || "(без текста)")}</div>
+          ${r.reply ? `<div class="cred-box small" style="margin-top:6px"><b>Твой ответ:</b> ${esc(r.reply)}</div>` : ""}
+          ${ticketsRow}
+          ${actionsRow}
+        </div>`;
+    }).join("") || `<div class="center-msg">${flt === "bad" ? "✅ Плохих отзывов (≤3★) нет" : "Отзывов нет"}</div>`;
+
+    const changed = redrawStable(box, sig, barHtml + cardsHtml);
+    if (changed) {
+      box.querySelectorAll("[data-rv-flt]").forEach((btn) => {
+        btn.onclick = () => {
+          state.reviewsFilter = btn.dataset.rvFlt;
+          renderReviewsBox(box, p);
+        };
+      });
+      box.querySelectorAll("[data-roid]").forEach((el) => {
+        el.onclick = () => openOrderDetail(el.dataset.roid);
+      });
+      box.querySelectorAll("[data-rev-open-tid]").forEach((el) => {
+        el.onclick = (e) => { e.stopPropagation(); openTicketDetail(Number(el.dataset.revOpenTid)); };
+      });
+      box.querySelectorAll("[data-rev-ai-idx]").forEach((el) => {
+        el.onclick = (e) => {
+          e.stopPropagation();
+          const rv = list[Number(el.dataset.revAiIdx)];
+          if (!rv || !rv.order_id) return;
+          openReviewAiTicketModal(rv.order_id, rv.author || "", rv, () => drawReviews(true, false));
+        };
+      });
+    }
   }
 
   async function drawReviews(force, silent = false) {

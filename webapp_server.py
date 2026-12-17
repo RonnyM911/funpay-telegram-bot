@@ -1343,6 +1343,13 @@ class MiniAppServer:
         if m and method == "POST":
             return 200, {"ok": True, "data": await self._api_ticket_reply(int(m.group(1)), body)}
 
+        m = re.match(r"^/api/reviews/([A-Za-z0-9]+)/ai-ticket/(draft|submit)$", path)
+        if m and method == "POST":
+            oid_rv = m.group(1).upper()
+            if m.group(2) == "draft":
+                return 200, {"ok": True, "data": await self._api_review_ai_ticket_draft(oid_rv, body)}
+            return 200, {"ok": True, "data": await self._api_review_ai_ticket_submit(oid_rv, body)}
+
         # 6. Profile, Finance & Bot Controls
         if method == "GET" and path == "/api/profile":
             return 200, {"ok": True, "data": await self._api_profile(force)}
@@ -3241,6 +3248,17 @@ class MiniAppServer:
                 sliced = all_items
             chat_preview = sliced[-12:]
 
+        rev_store_fn = self.ctx.get("get_review_disputes_store")
+        rev_rec = {}
+        if callable(rev_store_fn):
+            try:
+                rev_rec = dict((rev_store_fn() or {}).get(order_id.upper()) or {})
+            except Exception:
+                rev_rec = {}
+        ticket_hist = [int(x) for x in (rev_rec.get("ticket_history") or []) if x]
+        if rev_rec.get("ticket_id") and int(rev_rec["ticket_id"]) not in ticket_hist:
+            ticket_hist.append(int(rev_rec["ticket_id"]))
+
         return {
             "id": order_id,
             "status": getattr(getattr(o, "status", None), "name", ""),
@@ -3256,6 +3274,8 @@ class MiniAppServer:
             "credentials": creds,
             "raw_delivery": raw_delivery,
             "review": review_data,
+            "review_ticket_history": ticket_hist,
+            "review_dispute_summary": str(rev_rec.get("last_reason") or ""),
             **self._note_payload(f"order:{order_id}"),
         }
 
@@ -3839,6 +3859,29 @@ class MiniAppServer:
         self._invalidate("tickets_list")
         return {"created": True, "ticket_id": max(created) if created else None}
 
+    async def _api_review_ai_ticket_draft(self, order_id: str, body: dict) -> dict:
+        fn = self.ctx.get("generate_review_ticket_draft")
+        if not callable(fn):
+            raise RuntimeError("ИИ-анализатор отзывов не подключён")
+        hint = str((body or {}).get("hint") or "").strip()
+        return await asyncio.to_thread(fn, order_id.strip().lstrip("#").upper(), hint)
+
+    async def _api_review_ai_ticket_submit(self, order_id: str, body: dict) -> dict:
+        fn = self.ctx.get("submit_review_ticket")
+        if not callable(fn):
+            raise RuntimeError("ИИ-отправка тикета на отзыв не подключена")
+        ticket_body = str((body or {}).get("ticket_body") or "").strip()
+        hint = str((body or {}).get("hint") or "").strip()
+        res = await asyncio.to_thread(
+            fn,
+            order_id.strip().lstrip("#").upper(),
+            ticket_body,
+            hint,
+            True,
+        )
+        self._invalidate("tickets_list", "profile")
+        return res
+
     # ---- Profile, Finance & Bot Controls ----
 
     def _balance_unhealthy(self, bal: dict[str, Any] | None) -> bool:
@@ -3890,16 +3933,97 @@ class MiniAppServer:
                 log.debug("profile collect_top failed: %s", e)
                 return []
 
-        bal, stats, r_prof = await asyncio.gather(
+        async def _safe_bad_reviews() -> list[dict]:
+            items: list[dict] = []
+            seen: set[str] = set()
+            rev_store = {}
+            rev_fn = self.ctx.get("get_review_disputes_store")
+            if callable(rev_fn):
+                try:
+                    rev_store = rev_fn() or {}
+                except Exception:
+                    rev_store = {}
+
+            def _fetch_filtered(star_flt: str) -> list[dict]:
+                try:
+                    rf = acc.method(
+                        "post",
+                        "https://funpay.com/users/reviews",
+                        {"x-requested-with": "XMLHttpRequest"},
+                        {"user_id": str(acc.id), "continue": "", "filter": star_flt},
+                    )
+                    if rf.status_code == 200 and rf.content:
+                        return parse_profile_reviews_html(rf.content.decode("utf-8", "replace")).get("reviews") or []
+                except Exception:
+                    pass
+                return []
+
+            try:
+                batches = await asyncio.gather(
+                    asyncio.to_thread(_fetch_filtered, "1"),
+                    asyncio.to_thread(_fetch_filtered, "2"),
+                    asyncio.to_thread(_fetch_filtered, "3"),
+                )
+                for batch in batches:
+                    for rv in batch:
+                        oid_u = str(rv.get("order_id") or "").upper()
+                        if oid_u and oid_u in seen:
+                            continue
+                        if oid_u:
+                            seen.add(oid_u)
+                        rec = rev_store.get(oid_u) if oid_u else None
+                        t_hist = list((rec or {}).get("ticket_history") or []) if isinstance(rec, dict) else []
+                        if isinstance(rec, dict) and rec.get("ticket_id") and rec["ticket_id"] not in t_hist:
+                            t_hist.append(rec["ticket_id"])
+                        items.append({**rv, "ticket_history": [int(x) for x in t_hist if x]})
+            except Exception as e:
+                log.debug("profile bad_reviews load failed: %s", e)
+
+            for oid_k, rec in sorted(
+                (rev_store or {}).items(),
+                key=lambda kv: float((kv[1] or {}).get("updated_at") or 0),
+                reverse=True,
+            ):
+                if not isinstance(rec, dict) or oid_k in seen:
+                    continue
+                st_v = int(rec.get("stars") or 1)
+                if st_v <= 3 and rec.get("status") != "resolved":
+                    seen.add(oid_k)
+                    t_hist = list(rec.get("ticket_history") or [])
+                    if rec.get("ticket_id") and rec["ticket_id"] not in t_hist:
+                        t_hist.append(rec["ticket_id"])
+                    items.append({
+                        "order_id": oid_k,
+                        "author": str(rec.get("buyer") or "Покупатель"),
+                        "date": "",
+                        "detail": "",
+                        "stars": st_v,
+                        "text": str(rec.get("review_text") or ""),
+                        "reply": "",
+                        "ticket_history": [int(x) for x in t_hist if x],
+                    })
+            return items
+
+        bal, stats, r_prof, bad_reviews = await asyncio.gather(
             self._load_balance_cached(10.0, 300.0, force=force),
             _safe_stats(),
             asyncio.to_thread(acc.method, "get", f"users/{acc.id}/", {}, {}, False, True),
+            _safe_bad_reviews(),
         )
         # Топ серверов сразу берёт свежий _raw_sells_cache за 0.001 с, только если _safe_stats не упал по таймауту
         top = await _safe_top() if stats else []
         prof_html = r_prof.content.decode("utf-8", "replace")
         bal = self._resolve_html_balance_fallback(bal, prof_html)
         rev_info = parse_profile_reviews_html(prof_html)
+        bad_by_oid = {str(x.get("order_id") or "").upper(): x for x in bad_reviews if x.get("order_id")}
+        enriched_reviews = []
+        for rv in rev_info["reviews"]:
+            oid_u = str(rv.get("order_id") or "").upper()
+            extra = bad_by_oid.get(oid_u)
+            if extra and extra.get("ticket_history"):
+                enriched_reviews.append({**rv, "ticket_history": extra["ticket_history"]})
+            else:
+                enriched_reviews.append(rv)
         return {
             "username": getattr(acc, "username", ""),
             "user_id": getattr(acc, "id", 0),
@@ -3907,7 +4031,8 @@ class MiniAppServer:
             "balance": bal,
             "rating": rev_info["rating"],
             "reviews_count": rev_info["reviews_count"],
-            "reviews": rev_info["reviews"],
+            "reviews": enriched_reviews,
+            "bad_reviews": bad_reviews,
             "stats": stats,
             "top_servers": (top or [])[:15],
             "updated_at": int(time.time()),

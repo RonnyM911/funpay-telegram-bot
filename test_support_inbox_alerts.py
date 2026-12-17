@@ -3562,5 +3562,151 @@ class SweepPhotoNotificationTests(unittest.TestCase):
             self.assertIn("https://sfunpay.com/s/chat/fail.jpg", sent_text)
 
 
+class ManualReviewAiTicketTests(unittest.TestCase):
+    def test_find_order_tickets_and_recreate_behavior(self):
+        pages = {
+            "https://support.funpay.com/tickets": '<a href="/tickets/16834013">16834013</a>',
+            "https://support.funpay.com/tickets/16834013": """
+              <html><body>
+                <div>Тема заявки Пожаловаться на отзыв покупателя Статус Решена</div>
+                <div>Номер заказа RQ6A6T7D Вы покупатель или продавец Продавец</div>
+                <div class="ticket-comment">
+                  <div class="comment-author">Salomen3000</div>
+                  <div class="comment-body">Прошу удалить отзыв к #RQ6A6T7D.</div>
+                </div>
+                <div class="ticket-comment">
+                  <div class="comment-author">Riza</div>
+                  <div class="comment-body">Здравствуйте. В случае если покупатель не предоставит вам необходимые доказательства в течение 48 часов, напишите нам повторно.</div>
+                </div>
+              </body></html>
+            """,
+            "https://support.funpay.com/tickets/new/1": '<input name="ticket[_token]" value="tok123">',
+        }
+
+        class _Resp:
+            def __init__(self, txt, code=200):
+                self.content = txt.encode("utf-8")
+                self.status_code = code
+
+        class _Sess:
+            def __init__(self):
+                self.headers = {}
+
+            def get(self, url, timeout=15):
+                return _Resp(pages[url])
+
+            def post(self, url, data=None, timeout=15):
+                return _Resp('{"error": null}', 200)
+
+        orig_acc = bot.acc
+        try:
+            bot.acc = SimpleNamespace(username="Salomen3000")
+            sess = _Sess()
+            found = bot._find_order_tickets(sess, lambda _h: None, "RQ6A6T7D")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["id"], 16834013)
+            self.assertEqual(found[0]["last_support_author"], "Riza")
+            self.assertIsNone(bot._has_open_pending_review_ticket(found))
+
+            # При allow_recreate=False старый тикет блокирует
+            with self.assertRaises(RuntimeError):
+                bot._create_review_complaint_ticket("RQ6A6T7D", "Текст " * 20, s=sess, isolate=lambda _h: None, allow_recreate=False)
+
+            # При allow_recreate=True создаётся повторный тикет
+            id_calls = {"n": 0}
+
+            def _fake_ids(_s, _iso):
+                id_calls["n"] += 1
+                return {16834013} if id_calls["n"] == 1 else {16834013, 16900001}
+
+            with patch.object(bot, "_ticket_list_ids", side_effect=_fake_ids):
+                new_tid = bot._create_review_complaint_ticket("RQ6A6T7D", "Здравствуйте! Повторное обращение по #16834013.", s=sess, isolate=lambda _h: None, allow_recreate=True)
+            self.assertEqual(new_tid, 16900001)
+        finally:
+            bot.acc = orig_acc
+
+    def test_manual_review_ticket_draft_and_repeatable_submit(self):
+        import asyncio, json
+        fake_order = SimpleNamespace(
+            id="T6X7T2YC",
+            status=SimpleNamespace(name="CLOSED"),
+            buyer_username="dizcodex",
+            short_description="YAKUTSK | 3 УРОВЕНЬ | БАЛАНС 553К",
+            full_description="YAKUTSK | 3 УРОВЕНЬ | БЕЗ ПРИВЯЗОК | БАЛАНС 553К",
+            html='<a href="https://funpay.com/chat/?node=309802835">chat</a>',
+            review=SimpleNamespace(stars=3, text="написано 553к на деле 53", reply=""),
+        )
+        fake_acc = SimpleNamespace(
+            id=11552367,
+            username="Salomen3000",
+            get_order=lambda oid: fake_order,
+            get_chat_history_full=lambda cid, name: [
+                SimpleNamespace(author="dizcodex", author_id=99, text="только мотоциклы и 2 машины", image_link=None, html="", type=bot.enums.MessageTypes.NON_SYSTEM),
+            ],
+        )
+        llm_prompts = []
+
+        def _fake_llm(msgs):
+            llm_prompts.append(msgs[-1]["content"])
+            return json.dumps({
+                "action": "submit_ticket",
+                "verdict": "appeal",
+                "summary": "Покупатель не прислал видео инвентаря после запроса.",
+                "reason": "Нет доказательств >48ч",
+                "ticket_body": "Здравствуйте! Прошу проверить отзыв к заказу #T6X7T2YC (покупатель dizcodex). Продавец запросил видео входа и инвентаря, однако доказательств так и нет. Прошу рассмотреть переписку и удалить отзыв. Спасибо!",
+            }, ensure_ascii=False)
+
+        orig_acc = bot.acc
+        orig_store = dict(bot._review_disputes_store())
+        created_seq = iter([200001, 200002, 200003])
+        try:
+            bot.acc = fake_acc
+            bot._review_disputes_store().pop("T6X7T2YC", None)
+            with (
+                patch.object(bot, "_support_session", return_value=(object(), lambda _h: None)),
+                patch.object(bot, "_find_order_tickets", return_value=[{"id": 199001, "status": "Решена", "subject": "Отзыв", "is_review_ticket": True, "last_support_author": "Juno", "last_support_text": "Напишите повторно через 48 часов.", "comments": []}]),
+                patch.object(bot, "_llm_post_review_analyst", side_effect=_fake_llm),
+                patch.object(bot, "_create_review_complaint_ticket", side_effect=lambda *a, **kw: next(created_seq)),
+                patch.object(bot, "_save_reminders", lambda: None),
+            ):
+                draft = bot.generate_review_ticket_draft_sync("T6X7T2YC", hint="уже прошло 48ч")
+                self.assertEqual(draft["verdict"], "appeal")
+                self.assertIn("199001", llm_prompts[0])
+                self.assertIn("уже прошло 48ч", llm_prompts[0])
+
+                r1 = bot.submit_review_ticket_sync("T6X7T2YC", allow_recreate=True)
+                r2 = bot.submit_review_ticket_sync("T6X7T2YC", ticket_body="Здравствуйте! Повторная апелляция по #T6X7T2YC с учётом #200001.", allow_recreate=True)
+                self.assertEqual(r1["ticket_id"], 200001)
+                self.assertEqual(r2["ticket_id"], 200002)
+                self.assertEqual(r2["ticket_count"], 2)
+
+                # Mini App endpoints
+                srv = ws.MiniAppServer({
+                    "generate_review_ticket_draft": bot.generate_review_ticket_draft_sync,
+                    "submit_review_ticket": bot.submit_review_ticket_sync,
+                })
+                c1, b1 = asyncio.run(srv._route("POST", "/api/reviews/T6X7T2YC/ai-ticket/draft", {}, {"hint": "проверь"}))
+                self.assertEqual(c1, 200)
+                self.assertTrue(b1["ok"])
+                c2, b2 = asyncio.run(srv._route("POST", "/api/reviews/T6X7T2YC/ai-ticket/submit", {}, {"ticket_body": "Здравствуйте! Финальная подача по #T6X7T2YC."}))
+                self.assertEqual(c2, 200)
+                self.assertTrue(b2["ok"])
+        finally:
+            bot.acc = orig_acc
+            st = bot._review_disputes_store()
+            st.clear()
+            st.update(orig_store)
+
+    def test_build_chat_buttons_shows_ai_ticket_button_on_bad_reviews(self):
+        with patch.object(bot, "_webapp_btn", None):
+            btns_1 = bot._build_chat_buttons(123, "Покупатель оставил отзыв к заказу #RQ6A6T7D", include_ban=False, stars=1)
+            flat_1 = [b.data for row in btns_1 for b in row if hasattr(b, "data")]
+            self.assertIn(b"revd:send:RQ6A6T7D", flat_1)
+
+            btns_5 = bot._build_chat_buttons(123, "Покупатель оставил отзыв к заказу #GOOD1234", include_ban=False, stars=5)
+            flat_5 = [b.data for row in btns_5 for b in row if hasattr(b, "data")]
+            self.assertNotIn(b"revd:send:GOOD1234", flat_5)
+
+
 if __name__ == "__main__":
     unittest.main()
