@@ -3158,7 +3158,7 @@ def _review_disputes_store() -> dict[str, dict]:
         return store
 
 
-def _llm_post_review_analyst(messages: list) -> str | None:
+def _llm_post_review_analyst(messages: list, fast: bool = False) -> str | None:
     """Запрос к более умной модели Gemini для полного анализа спора по отзыву и оформления тикета."""
     if GEMINI_API_KEY:
         model = GEMINI_REVIEW_MODEL or _GEMINI_DEFAULT_VISION_MODEL or "gemini-3.5-flash"
@@ -3172,21 +3172,23 @@ def _llm_post_review_analyst(messages: list) -> str | None:
             if fb and fb not in candidates:
                 candidates.append(fb)
         last_err = None
+        req_timeout = (6, 20) if fast else (8, 45)
+        effort = "low" if fast else "medium"
         for cur_m in candidates:
             payload = {
                 "model": cur_m,
                 "messages": messages,
-                "reasoning_effort": "medium",
+                "reasoning_effort": effort,
                 "temperature": 0.1,
             }
             for attempt in range(2):
                 try:
-                    r = _requests.post(_GEMINI_OPENAI_CHAT_URL, json=payload, headers=headers, timeout=(8, 45))
+                    r = _requests.post(_GEMINI_OPENAI_CHAT_URL, json=payload, headers=headers, timeout=req_timeout)
                     if r.status_code == 404:
                         last_err = RuntimeError(f"Gemini review model 404: {cur_m}")
                         break
                     if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                        time.sleep(1.2)
+                        time.sleep(0.7 if fast else 1.2)
                         continue
                     r.raise_for_status()
                     j = r.json()
@@ -3198,7 +3200,7 @@ def _llm_post_review_analyst(messages: list) -> str | None:
                 except Exception as e:
                     last_err = e
                     if attempt == 0 and any(k in str(e).lower() for k in ("503", "502", "504", "429", "timed out", "timeout")):
-                        time.sleep(1.2)
+                        time.sleep(0.7 if fast else 1.2)
                         continue
                     break
         if LLM_API_KEY:
@@ -3260,8 +3262,11 @@ def _parse_review_analyst_json(raw: str) -> dict | None:
     }
 
 
-def _find_order_tickets(s: _requests.Session, isolate, oid: str, scan_limit: int = 30) -> list[dict]:
-    """Ищет ВСЕ тикеты по заказу oid на support.funpay.com, включая ответы поддержки и статусы."""
+_support_ticket_detail_cache: dict[int, tuple[str, set[str], dict]] = {}
+
+
+def _find_order_tickets(s: _requests.Session, isolate, oid: str, scan_limit: int = 18) -> list[dict]:
+    """Ищет ВСЕ тикеты по заказу oid на support.funpay.com (с кэшированием неизменённых страниц тикетов)."""
     target = str(oid or "").strip().lstrip("#").upper()
     if not target:
         return []
@@ -3269,17 +3274,29 @@ def _find_order_tickets(s: _requests.Session, isolate, oid: str, scan_limit: int
     r = s.get("https://support.funpay.com/tickets", timeout=15)
     html = r.content.decode("utf-8", "replace")
     soup = BeautifulSoup(html, "html.parser")
-    seen_hrefs: list[str] = []
+    seen_entries: list[tuple[str, int, str]] = []
+    seen_set: set[str] = set()
     for a in soup.select('a[href^="/tickets/"]'):
         href = a.get("href", "")
-        if re.match(r"^/tickets/\d+$", href) and href not in seen_hrefs:
-            seen_hrefs.append(href)
+        if re.match(r"^/tickets/\d+$", href) and href not in seen_set:
+            seen_set.add(href)
+            tid = int(href.rsplit("/", 1)[-1])
+            card = a.find_parent(class_="list-group-item") or a.find_parent("tr")
+            card_sig = " ".join(card.get_text(" ", strip=True).split())[:220] if card else ""
+            seen_entries.append((href, tid, card_sig))
     my_name = (getattr(acc, "username", None) or "").strip().lower()
     found: list[dict] = []
-    for href in seen_hrefs[:scan_limit]:
+    for href, tid, card_sig in seen_entries[:scan_limit]:
         try:
+            if card_sig and tid in _support_ticket_detail_cache:
+                c_sig, c_oids, c_obj = _support_ticket_detail_cache[tid]
+                if c_sig == card_sig:
+                    if target in c_oids:
+                        found.append(dict(c_obj))
+                    continue
+
             isolate("support.funpay.com")
-            rt = s.get(f"https://support.funpay.com{href}", timeout=15)
+            rt = s.get(f"https://support.funpay.com{href}", timeout=12)
             th = rt.content.decode("utf-8", "replace")
             st = BeautifulSoup(th, "html.parser")
             body_txt = " ".join(st.body.get_text(" ", strip=True).split()) if st.body else ""
@@ -3287,9 +3304,6 @@ def _find_order_tickets(s: _requests.Session, isolate, oid: str, scan_limit: int
             m_field = re.search(r"Номер заказа\s+([A-Z0-9,\s]+?)\s+(?:Вы покупатель|Тема заявки)", body_txt, re.I)
             if m_field:
                 raw_oids.update(re.findall(r"(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,10}\b", m_field.group(1).upper()))
-            if target not in raw_oids:
-                continue
-            tid = int(href.rsplit("/", 1)[-1])
             status_el = st.select_one(".badge, .ticket-status")
             status = status_el.get_text(" ", strip=True) if status_el else ""
             if not status:
@@ -3317,7 +3331,7 @@ def _find_order_tickets(s: _requests.Session, isolate, oid: str, scan_limit: int
                 w in (subj + " " + body_txt[:600]).lower()
                 for w in ("отзыв", "необъектив", "203")
             )
-            found.append({
+            ticket_obj = {
                 "id": tid,
                 "status": status,
                 "subject": subj,
@@ -3326,7 +3340,14 @@ def _find_order_tickets(s: _requests.Session, isolate, oid: str, scan_limit: int
                 "last_support_author": (last_sup or {}).get("author", ""),
                 "last_support_text": (last_sup or {}).get("text", ""),
                 "url": f"https://support.funpay.com/tickets/{tid}",
-            })
+            }
+            if card_sig:
+                if len(_support_ticket_detail_cache) > 80:
+                    _support_ticket_detail_cache.clear()
+                _support_ticket_detail_cache[tid] = (card_sig, raw_oids, ticket_obj)
+            if target not in raw_oids:
+                continue
+            found.append(ticket_obj)
         except Exception:
             continue
     return found
@@ -3523,6 +3544,21 @@ def _build_review_dispute_transcript(
 
     proof_kw_re = re.compile(r"(скрин|видео|запис|доказательств|подтверд\w*\s+ошибк|пришл\w+|скин\w*)", re.I)
 
+    vision_targets: set[str] = set()
+    if run_vision:
+        for m in reversed(items):
+            img_u = str(getattr(m, "image_link", None) or "").strip()
+            if not img_u or img_u in vcache or img_u in vision_targets:
+                continue
+            aid = getattr(m, "author_id", None)
+            araw = str(getattr(m, "author", None) or "").strip()
+            is_mine = bool((acc and aid == getattr(acc, "id", None)) or (my_name and araw.lower() == my_name))
+            mtype_chk = effective_type(str(getattr(m, "text", None) or ""), getattr(m, "type", enums.MessageTypes.NON_SYSTEM))
+            if mtype_chk is enums.MessageTypes.NON_SYSTEM and not is_mine:
+                vision_targets.add(img_u)
+                if len(vision_targets) >= 2:
+                    break
+
     for m in items:
         txt = " ".join(str(getattr(m, "text", None) or "").split())
         img = str(getattr(m, "image_link", None) or "").strip()
@@ -3549,7 +3585,7 @@ def _build_review_dispute_transcript(
         sig_parts.append(f"{who}|{int(ts)}|{txt[:120]}|{img[:80]}")
         vis_note = ""
         if img:
-            if img not in vcache and run_vision and who == "Покупатель":
+            if img not in vcache and run_vision and who == "Покупатель" and img in vision_targets:
                 try:
                     info = _analyze_chat_screenshot_sync(img)
                     if isinstance(info, dict):
@@ -3932,7 +3968,7 @@ def generate_review_ticket_draft_sync(oid: str, hint: str = "", rec: dict | None
     raw = _llm_post_review_analyst([
         {"role": "system", "content": _REVIEW_MANUAL_WRITER_PROMPT},
         {"role": "user", "content": user_prompt},
-    ])
+    ], fast=True)
     dec = _parse_review_analyst_json(raw or "") or {}
     ticket_body = str(dec.get("ticket_body") or "").strip()
     if len(ticket_body) < 80:
@@ -3975,23 +4011,38 @@ def submit_review_ticket_sync(
     rec: dict | None = None,
 ) -> dict:
     """Формирует (если текст не передан) и отправляет тикет на отзыв (в т.ч. повторно). Возвращает {ticket_id, ...}."""
-    ctx = _resolve_order_chat_context_sync(oid, rec=rec, run_vision=not bool(str(ticket_body or "").strip()))
-    rec_obj = ctx["rec"]
+    clean_oid = str(oid or "").strip().lstrip("#").upper()
     body = str(ticket_body or "").strip()
     verdict = "medium"
     summary = ""
-    if len(body) < 40:
-        draft = generate_review_ticket_draft_sync(ctx["oid"], hint=hint, rec=rec_obj, _ctx=ctx)
-        body = draft["ticket_body"]
-        verdict = draft["verdict"]
-        summary = draft["summary"]
-    tid = _create_review_complaint_ticket(
-        ctx["oid"],
-        body,
-        s=ctx["support_sess"],
-        isolate=ctx["isolate"],
-        allow_recreate=allow_recreate,
-    )
+
+    # Если готовый текст уже передан из Mini App и allow_recreate=True — не тратим время на повторный сбор чата/тикетов
+    if len(body) >= 40 and allow_recreate:
+        rec_obj = rec if isinstance(rec, dict) else _ensure_review_dispute_record(clean_oid)
+        s, isolate = _support_session()
+        tid = _create_review_complaint_ticket(clean_oid, body, s=s, isolate=isolate, allow_recreate=True)
+        buyer = str(rec_obj.get("buyer") or "")
+        stars = rec_obj.get("stars")
+        summary = str(rec_obj.get("last_reason") or "")
+    else:
+        ctx = _resolve_order_chat_context_sync(clean_oid, rec=rec, run_vision=len(body) < 40)
+        rec_obj = ctx["rec"]
+        if len(body) < 40:
+            draft = generate_review_ticket_draft_sync(ctx["oid"], hint=hint, rec=rec_obj, _ctx=ctx)
+            body = draft["ticket_body"]
+            verdict = draft["verdict"]
+            summary = draft["summary"]
+        tid = _create_review_complaint_ticket(
+            ctx["oid"],
+            body,
+            s=ctx["support_sess"],
+            isolate=ctx["isolate"],
+            allow_recreate=allow_recreate,
+        )
+        clean_oid = ctx["oid"]
+        buyer = ctx["buyer"]
+        stars = ctx["stars"]
+
     now = time.time()
     rec_obj["status"] = "ticket_created"
     rec_obj["ticket_id"] = tid
@@ -4005,9 +4056,9 @@ def submit_review_ticket_sync(
     return {
         "created": True,
         "ticket_id": tid,
-        "order_id": ctx["oid"],
-        "buyer": ctx["buyer"],
-        "stars": ctx["stars"],
+        "order_id": clean_oid,
+        "buyer": buyer,
+        "stars": stars,
         "verdict": verdict,
         "summary": summary or rec_obj.get("last_reason") or "",
         "ticket_body": body,

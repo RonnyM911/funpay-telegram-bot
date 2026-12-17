@@ -4464,7 +4464,7 @@
           const d = await api(`/api/reviews/${encodeURIComponent(oid)}/ai-ticket/draft`, {
             method: "POST",
             body: { hint },
-            timeout: 70000,
+            timeout: 90000,
           });
           if (!$("rait-body")) return;
           $("rait-body").value = d.ticket_body || "";

@@ -3646,7 +3646,7 @@ class ManualReviewAiTicketTests(unittest.TestCase):
         )
         llm_prompts = []
 
-        def _fake_llm(msgs):
+        def _fake_llm(msgs, **_kw):
             llm_prompts.append(msgs[-1]["content"])
             return json.dumps({
                 "action": "submit_ticket",

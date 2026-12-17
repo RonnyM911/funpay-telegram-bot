@@ -111,7 +111,9 @@ async function proxyToBot(req, res) {
     path: targetUrl.pathname + targetUrl.search,
     method: req.method,
     headers: outHeaders,
-    timeout: (req.method !== "GET" || /\/(?:analysis|orders|lots\/bulk)/i.test(targetUrl.pathname)) ? 42000 : 22000,
+    timeout: /\/(?:ai-ticket|ai-test)/i.test(targetUrl.pathname)
+      ? 90000
+      : ((req.method !== "GET" || /\/(?:analysis|orders|lots\/bulk)/i.test(targetUrl.pathname)) ? 42000 : 22000),
     agent: isHttps ? httpsAgent : httpAgent,
   };
 
