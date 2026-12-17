@@ -3708,5 +3708,59 @@ class ManualReviewAiTicketTests(unittest.TestCase):
             self.assertNotIn(b"revd:send:GOOD1234", flat_5)
 
 
+class LiveAiReplyGuardsTests(unittest.TestCase):
+    def test_blocks_review_thanks_and_unrelated_samara_and_repeat_loot(self):
+        # 1. «Спасибо за покупку и отзыв» должен резаться при заказе / отзыве / проблеме
+        for bad_reply in (
+            f"{bot.AI_TAG_RU} Спасибо за покупку и отзыв! Приятной игры на сервере Lime!",
+            f"{bot.AI_TAG_RU} Большое спасибо за покупку и отличный отзыв!",
+        ):
+            _, ok1 = bot._ai_verify_reply_rules(bad_reply, "[изображение/скриншот]", has_order=True, block_review_thanks=True)
+            _, ok2 = bot._ai_verify_reply_rules(bad_reply, "оставил отзыв", has_order=True, block_review_thanks=False)
+            self.assertFalse(ok1)
+            self.assertFalse(ok2)
+
+        # 2. «Место регистрации — в Самарской области» не должно пролезать в спор про привязки
+        samara_hall = f"{bot.AI_TAG_RU} Место регистрации — в Самарской области, по привязкам проверьте позже."
+        _, ok_samara = bot._ai_verify_reply_rules(samara_hall, "Так стоп ты сказал привязок нет\nА они есть", has_order=True)
+        self.assertFalse(ok_samara)
+        # Но когда покупатель реально спрашивает про место регистрации — разрешено
+        _, ok_real_reg = bot._ai_verify_reply_rules(f"{bot.AI_TAG_RU} Место регистрации — в Самарской области.", "откуда акк, где зарегистрирован?", has_order=False)
+        self.assertTrue(ok_real_reg)
+
+        # 3. Не повторять «Открой Планшет → Добыча», когда подсказка уже была и жалобы нет
+        hist_with_loot = [
+            {"role": "assistant", "content": "[Авто-сообщение]: 💎 Валюта и опыт с аккаунта лежат в добыче — проверь их сразу после входа.", "is_auto": True},
+        ]
+        _, ok_repeat_loot = bot._ai_verify_reply_rules(
+            f"{bot.AI_TAG_RU} Открой Планшет в игре — там есть раздел «Добыча» (Награды)!",
+            "Двенашка есть 99 есть 75к априла и 55к на балике",
+            has_order=True,
+            recent_msgs=hist_with_loot,
+        )
+        self.assertFalse(ok_repeat_loot)
+
+    def test_routes_binding_complaint_presence_confirm_and_third_party_bot_noise(self):
+        hist_order = [
+            {"role": "user", "content": "[Событие FunPay: Покупатель Deroshop оплатил заказ #CHYKH7G6]", "is_system": True},
+        ]
+        # «привязок нет / А они есть» после покупки должно сразу просить видео + звать продавца
+        res_bind = bot._ai_route_by_rules("Так стоп ты сказал привязок нет\nА они есть", recent_msgs=hist_order, has_order=True)
+        self.assertIsNotNone(res_bind)
+        self.assertTrue(res_bind[1])
+        self.assertIn("видео", res_bind[0].lower())
+        self.assertNotIn("самарск", res_bind[0].lower())
+
+        # «Двенашка есть 99 есть ...» после покупки подтверждает наличие, а не зовёт в Добычу
+        res_ok = bot._ai_route_by_rules("Двенашка есть 99 есть 75к априла и 55к на балике", recent_msgs=hist_order, has_order=True)
+        self.assertIsNotNone(res_ok)
+        self.assertFalse(res_ok[1])
+        self.assertNotIn("добыч", res_ok[0].lower())
+
+        # Автоответчик другого продавца с U+2063 должен тихо игнорироваться
+        third_party = "🐦\nЗдравствуйте, S\u2063a\u2063l\u2063o\u2063m\u2063e\u2063n\u20633\u20630\u20630\u20630! 🖐️\nВам ответит продавец в течении 1-20 минут."
+        self.assertIsNotNone(bot._ai_should_skip_silent(third_party, recent_msgs=hist_order, has_order=True))
+
+
 if __name__ == "__main__":
     unittest.main()
