@@ -698,6 +698,60 @@ def _extract_float(txt: str) -> float | None:
         return None
 
 
+_EN_LAYOUT_CHARS = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`"
+_RU_LAYOUT_CHARS = "йцукенгшщзхъфывапролджэячсмитьбюё"
+_EN_TO_RU_TRANS = str.maketrans(_EN_LAYOUT_CHARS, _RU_LAYOUT_CHARS)
+_RU_TO_EN_TRANS = str.maketrans(_RU_LAYOUT_CHARS, _EN_LAYOUT_CHARS)
+
+
+def _normalize_search_text(text: Any) -> str:
+    return str(text or "").lower().replace("ё", "е")
+
+
+def _swap_keyboard_layout(tok: str) -> str:
+    low = _normalize_search_text(tok)
+    if re.search(r"[а-я]", low):
+        return low.translate(_RU_TO_EN_TRANS)
+    if re.search(r"[a-z]", low):
+        return low.translate(_EN_TO_RU_TRANS)
+    return low
+
+
+def _search_tokens(query: str) -> list[str]:
+    parts = [p.strip() for p in re.split(r"[\s,]+", _normalize_search_text(query)) if p.strip()]
+    out: list[str] = []
+    for p in parts:
+        clean = p.lstrip("#")
+        if clean:
+            out.append(clean)
+    return out
+
+
+def _extract_order_id_query(query: str) -> str:
+    toks = _search_tokens(query)
+    if len(toks) != 1:
+        return ""
+    tok = toks[0].upper()
+    if re.fullmatch(r"[A-Z0-9]{6,10}", tok) and re.search(r"[A-Z]", tok) and re.search(r"\d", tok):
+        return tok
+    return ""
+
+
+def _match_search(haystack: str, query: str) -> bool:
+    toks = _search_tokens(query)
+    if not toks:
+        return True
+    hay = _normalize_search_text(haystack)
+    for tok in toks:
+        if tok in hay:
+            continue
+        sw = _swap_keyboard_layout(tok)
+        if len(sw) >= 2 and sw != tok and sw in hay:
+            continue
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------- #
 #                           Основной сервер Mini App                           #
 # ---------------------------------------------------------------------------- #
@@ -722,6 +776,8 @@ class MiniAppServer:
         self._chat_prefetch_ts: float = 0.0
         self._chat_problem_cache: dict[int, tuple[float, tuple, dict]] = {}
         self._order_review_cache: dict[str, tuple[float, int | None, str]] = {}
+        self._order_lookup_cache: dict[str, tuple[float, dict | None]] = {}
+        self._ticket_search_meta: dict[int, dict[str, str]] = {}
         self._last_good_balance: dict[str, Any] | None = None
         self._live_rev: dict[str, int] = {
             "chats": 1,
@@ -1599,6 +1655,66 @@ class MiniAppServer:
         re.I,
     )
 
+    async def _resolve_order_lookup(self, oid: str) -> dict[str, Any] | None:
+        clean_oid = str(oid or "").strip().lstrip("#").upper()
+        if not clean_oid:
+            return None
+        now = time.time()
+        cached = self._order_lookup_cache.get(clean_oid)
+        if cached:
+            ttl = 300.0 if cached[1] is not None else 60.0
+            if (now - cached[0]) < ttl:
+                return cached[1]
+        res: dict[str, Any] | None = None
+        try:
+            acc = self._acc()
+            o = await asyncio.to_thread(acc.get_order, clean_oid)
+            if o is not None:
+                html_raw = str(getattr(o, "html", None) or "")
+                cid = int(getattr(o, "chat_id", 0) or 0)
+                if not cid and html_raw:
+                    m_cid = (
+                        re.search(r'href=["\'][^"\']*?/chat/\?node=(\d{4,12})', html_raw, re.I)
+                        or re.search(r'data-(?:id|node)=["\'](\d{4,12})["\']', html_raw, re.I)
+                    )
+                    if m_cid:
+                        cid = int(m_cid.group(1))
+                st_obj = getattr(o, "status", None)
+                st_name = (getattr(st_obj, "name", "") or "").lower()
+                parse_entries = self.ctx.get("_parse_sold_order_html")
+                creds: list[dict[str, str]] = []
+                if callable(parse_entries) and html_raw:
+                    try:
+                        parsed_res = parse_entries(html_raw)
+                        parsed_list = parsed_res.get("entries") if isinstance(parsed_res, dict) else parsed_res
+                        for e in (parsed_list or []):
+                            if isinstance(e, dict):
+                                creds.append({
+                                    "nick": str(e.get("nick") or ""),
+                                    "server": str(e.get("server") or ""),
+                                })
+                    except Exception:
+                        pass
+                res = {
+                    "id": clean_oid,
+                    "chat_id": cid,
+                    "buyer": str(getattr(o, "buyer_username", "") or ""),
+                    "buyer_id": int(getattr(o, "buyer_id", 0) or 0),
+                    "description": str(getattr(o, "short_description", None) or getattr(o, "full_description", None) or getattr(o, "description", "") or ""),
+                    "price": float(getattr(o, "sum", None) or getattr(o, "price", 0) or 0),
+                    "currency": str(getattr(o, "currency", "₽") or "₽"),
+                    "date": str(getattr(o, "date", "") or "")[:19],
+                    "state": st_name,
+                    "has_creds": bool(creds),
+                    "creds_preview": (f"{creds[0].get('nick', '')} ({creds[0].get('server', '')})" if creds else ""),
+                }
+        except Exception:
+            res = None
+        if len(self._order_lookup_cache) >= 120:
+            self._order_lookup_cache.clear()
+        self._order_lookup_cache[clean_oid] = (now, res)
+        return res
+
     async def _api_chats(self, query: str, flt: str, force: bool) -> dict:
         raw_chats = await self._cached_swr("chats_list", 5.0, 300.0, self._load_chats_raw, force=force)
         now = time.time()
@@ -1611,20 +1727,62 @@ class MiniAppServer:
         orders_cache = self.ctx.get("orders_acc_cache") or {}
         orders_lock = self.ctx.get("_orders_acc_lock")
 
+        # Индексируем заказы и споры по покупателю/чату, чтобы в Чатах работал поиск по #номеру заказа, нику и отзыву
         unconfirmed_by_buyer: dict[str, int] = {}
+        orders_by_buyer: dict[str, list[dict[str, str]]] = {}
         try:
             if orders_lock:
                 with orders_lock:
-                    o_items = list(orders_cache.values())
+                    o_items = list(orders_cache.items())
             else:
-                o_items = list(orders_cache.values())
-            for r in o_items:
-                if isinstance(r, dict) and str(r.get("status_name") or "").upper() == "PAID":
-                    b_l = str(r.get("buyer") or "").strip().lower()
-                    if b_l:
-                        unconfirmed_by_buyer[b_l] = unconfirmed_by_buyer.get(b_l, 0) + 1
+                o_items = list(orders_cache.items())
+            for k_oid, r in o_items:
+                if not isinstance(r, dict):
+                    continue
+                b_l = str(r.get("buyer") or "").strip().lower()
+                oid_u = str(r.get("order_id") or r.get("id") or k_oid or "").strip().lstrip("#").upper()
+                if str(r.get("status_name") or "").upper() == "PAID" and b_l:
+                    unconfirmed_by_buyer[b_l] = unconfirmed_by_buyer.get(b_l, 0) + 1
+                if b_l and oid_u:
+                    ents = r.get("entries") or []
+                    creds_s = " ".join(
+                        f"{e.get('nick', '')} {e.get('server', '')}"
+                        for e in ents if isinstance(e, dict)
+                    ).strip()
+                    orders_by_buyer.setdefault(b_l, []).append({
+                        "oid": oid_u,
+                        "title": str(r.get("title") or "")[:120],
+                        "creds": creds_s[:160],
+                    })
         except Exception:
             pass
+
+        disputes_by_cid: dict[int, list[dict[str, str]]] = {}
+        disputes_by_buyer: dict[str, list[dict[str, str]]] = {}
+        get_rd = self.ctx.get("get_review_disputes_store")
+        if callable(get_rd):
+            try:
+                rd_store = get_rd() or {}
+                if isinstance(rd_store, dict):
+                    for d_oid, d_rec in rd_store.items():
+                        if not isinstance(d_rec, dict):
+                            continue
+                        clean_d_oid = str(d_rec.get("oid") or d_oid or "").strip().lstrip("#").upper()
+                        if not clean_d_oid:
+                            continue
+                        info = {
+                            "oid": clean_d_oid,
+                            "text": str(d_rec.get("review_text") or "")[:180],
+                            "tid": str(d_rec.get("ticket_id") or ""),
+                        }
+                        d_cid = int(d_rec.get("chat_id") or 0)
+                        if d_cid:
+                            disputes_by_cid.setdefault(d_cid, []).append(info)
+                        d_buyer = str(d_rec.get("buyer") or "").strip().lower()
+                        if d_buyer:
+                            disputes_by_buyer.setdefault(d_buyer, []).append(info)
+            except Exception:
+                pass
 
         # Объединяем свежие чаты из /chat/ с заметками/эскалациями, ушедшими глубже топ-50
         chat_rows = list(raw_chats)
@@ -1664,7 +1822,26 @@ class MiniAppServer:
                     "time": "",
                 })
 
-        q = (query or "").strip().lower()
+        q = (query or "").strip()
+        target_oid = _extract_order_id_query(q)
+        resolved_order: dict[str, Any] | None = None
+        if target_oid:
+            resolved_order = await self._resolve_order_lookup(target_oid)
+            if resolved_order and int(resolved_order.get("chat_id") or 0) > 0:
+                rcid = int(resolved_order["chat_id"])
+                if rcid not in seen_cids:
+                    seen_cids.add(rcid)
+                    rbuyer = str(resolved_order.get("buyer") or "").strip()
+                    rdesc = str(resolved_order.get("description") or "").strip()
+                    chat_rows.append({
+                        "id": rcid,
+                        "name": rbuyer or f"Заказ #{target_oid}",
+                        "avatar": self._chat_avatars.get(rcid, ""),
+                        "last_text": f"Заказ #{target_oid}: {rdesc}"[:140],
+                        "unread": False,
+                        "time": str(resolved_order.get("date") or "")[:16],
+                    })
+
         items = []
         unread_total = 0
         esc_total = 0
@@ -1680,7 +1857,8 @@ class MiniAppServer:
             paused = now < pause_map.get(cid, 0)
             muted = now < mute_map.get(cid, 0)
             banned = bool(is_banned(cid))
-            unconf = unconfirmed_by_buyer.get(str(c.get("name") or "").strip().lower(), 0)
+            b_low = str(c.get("name") or "").strip().lower()
+            unconf = unconfirmed_by_buyer.get(b_low, 0)
             if c.get("unread"):
                 unread_total += 1
             if escalated:
@@ -1713,9 +1891,58 @@ class MiniAppServer:
                 )
                 if not is_open_row:
                     continue
-            if q and q not in row["name"].lower() and q not in str(row.get("last_text") or "").lower() and q != str(cid) \
-                    and q not in (row["note"] or "").lower():
-                continue
+            if q:
+                b_ords = orders_by_buyer.get(b_low, [])
+                d_items = disputes_by_cid.get(cid, []) or (disputes_by_buyer.get(b_low, []) if b_low != "покупатель" else [])
+                extra_parts = [
+                    str(cid),
+                    row.get("name") or "",
+                    row.get("last_text") or "",
+                    row.get("note") or "",
+                    row.get("tag") or "",
+                    row.get("tag_label") or "",
+                    *(f"#{x['oid']} {x['title']} {x['creds']}" for x in b_ords),
+                    *(f"#{d['oid']} {d['text']} #{d['tid']}" for d in d_items),
+                ]
+                is_resolved_here = bool(
+                    resolved_order
+                    and (
+                        (int(resolved_order.get("chat_id") or 0) == cid)
+                        or (
+                            not int(resolved_order.get("chat_id") or 0)
+                            and b_low
+                            and b_low == str(resolved_order.get("buyer") or "").strip().lower()
+                        )
+                    )
+                )
+                if is_resolved_here and resolved_order:
+                    extra_parts.append(f"#{resolved_order['id']} {resolved_order.get('description', '')} {resolved_order.get('creds_preview', '')}")
+                    row["matched_order"] = resolved_order["id"]
+
+                hay = " ".join(x for x in extra_parts if x)
+                matched = _match_search(hay, q)
+                match_snippet = ""
+                if not matched:
+                    cached_m = self._chat_msgs_cache.get(cid)
+                    if cached_m and isinstance(cached_m[1], list):
+                        for cm in reversed(cached_m[1]):
+                            mtxt = str(cm.get("text") or "")
+                            if mtxt and _match_search(mtxt, q):
+                                matched = True
+                                match_snippet = " ".join(mtxt.split())[:110]
+                                break
+                if not matched:
+                    continue
+                row_oids: list[str] = []
+                for src_oid in ([resolved_order["id"]] if is_resolved_here and resolved_order else []) + [x["oid"] for x in b_ords] + [d["oid"] for d in d_items]:
+                    if src_oid and src_oid not in row_oids and _match_search(src_oid, q):
+                        row_oids.append(src_oid)
+                if row_oids:
+                    row["order_ids"] = row_oids[:4]
+                    if not row.get("matched_order"):
+                        row["matched_order"] = row_oids[0]
+                if match_snippet:
+                    row["match_snippet"] = match_snippet
             items.append(row)
         if self._server is not None and not query and flt in ("all", "unread", "open"):
             self._schedule_prefetch_top_chats(raw_chats, limit=8)
@@ -3056,7 +3283,8 @@ class MiniAppServer:
 
     async def _api_orders(self, kind: str, state: str, query: str, start_from: str, force: bool) -> dict:
         acc = self._acc()
-        q = (query or "").strip().lower()
+        q = (query or "").strip()
+        target_oid = _extract_order_id_query(q)
         if kind == "purchases":
             async def _fetch_p():
                 r = await asyncio.to_thread(acc.method, "get", "orders/", {}, {}, False, True)
@@ -3065,7 +3293,13 @@ class MiniAppServer:
             if state:
                 items = [x for x in items if x["state"] == state]
             if q:
-                items = [x for x in items if q in x["id"].lower() or q in x["description"].lower() or q in x["seller"].lower()]
+                items = [
+                    x for x in items
+                    if _match_search(
+                        f"#{x['id']} {x['id']} {x.get('description', '')} {x.get('seller', '')} {x.get('status_text', '')} {x.get('date', '')}",
+                        q,
+                    )
+                ]
             return {"type": "purchases", "orders": items, "next_from": None}
 
         # Sales
@@ -3094,33 +3328,55 @@ class MiniAppServer:
                 "creds_preview": (f"{creds[0].get('nick', '')} ({creds[0].get('server', '')})" if creds and isinstance(creds[0], dict) else ""),
             }
             if q:
-                hay = f"{row['id']} {row['buyer']} {row['description']} {json.dumps(creds, ensure_ascii=False)}".lower()
-                if q not in hay:
+                hay = f"#{row['id']} {row['id']} {row['buyer']} {row['description']} {row['date']} {json.dumps(creds, ensure_ascii=False)}"
+                if not _match_search(hay, q):
                     continue
             out.append(row)
 
-        # Если искали по нику/паролю и на первой странице не нашли — дополняем из orders_acc_cache
+        # Если искали по нику/паролю/#номеру и на первой странице не нашли — дополняем из orders_acc_cache
         if q and not start_from and isinstance(orders_cache, dict):
             seen_ids = {x["id"] for x in out}
             for oid, rec in list(orders_cache.items()):
-                if oid in seen_ids or not isinstance(rec, dict):
+                oid_u = str(oid or "").strip().lstrip("#").upper()
+                if not oid_u or oid_u in seen_ids or not isinstance(rec, dict):
                     continue
-                hay = json.dumps(rec, ensure_ascii=False).lower()
-                if q in hay or q in oid.lower():
+                rec_state = str(rec.get("status_name") or rec.get("status") or "").lower()
+                if st_arg and rec_state and rec_state != st_arg:
+                    continue
+                hay = f"#{oid_u} {oid_u} {json.dumps(rec, ensure_ascii=False)}"
+                if _match_search(hay, q):
                     creds = rec.get("entries") or []
                     out.append({
-                        "id": oid,
+                        "id": oid_u,
                         "date": str(rec.get("date") or ""),
                         "description": str(rec.get("title") or ""),
                         "buyer": str(rec.get("buyer") or ""),
                         "price": rec.get("price") or 0,
                         "currency": "₽",
-                        "state": str(rec.get("status") or "").lower(),
+                        "state": rec_state,
                         "has_creds": bool(creds),
                         "creds_preview": (f"{creds[0].get('nick', '')} ({creds[0].get('server', '')})" if creds and isinstance(creds[0], dict) else ""),
                     })
+                    seen_ids.add(oid_u)
                     if len(out) >= 60:
                         break
+
+        # Если искали конкретный #номер заказа (например старый или не в топ-50) — подгружаем его напрямую через get_order
+        if target_oid and not start_from and all(x.get("id") != target_oid for x in out):
+            resolved = await self._resolve_order_lookup(target_oid)
+            if resolved:
+                if not st_arg or resolved.get("state") == st_arg or not resolved.get("state"):
+                    out.insert(0, {
+                        "id": resolved["id"],
+                        "date": resolved.get("date", ""),
+                        "description": resolved.get("description", ""),
+                        "buyer": resolved.get("buyer", ""),
+                        "price": resolved.get("price", 0),
+                        "currency": resolved.get("currency", "₽"),
+                        "state": resolved.get("state", ""),
+                        "has_creds": resolved.get("has_creds", False),
+                        "creds_preview": resolved.get("creds_preview", ""),
+                    })
         return {"type": "sales", "orders": out, "next_from": nxt}
 
     async def _api_order_detail(self, order_id: str) -> dict:
@@ -3691,11 +3947,64 @@ class MiniAppServer:
             r, _, _ = await self._support_get("https://support.funpay.com/tickets")
             return await asyncio.to_thread(parse_tickets_list_html, r.content.decode("utf-8", "replace"))
         tickets = await self._cached_swr("tickets_list", 10.0, 600.0, _load, force=force)
-        return {"tickets": tickets}
+        rd_meta: dict[int, dict[str, str]] = {}
+        get_rd = self.ctx.get("get_review_disputes_store")
+        if callable(get_rd):
+            try:
+                rd_store = get_rd() or {}
+                if isinstance(rd_store, dict):
+                    for d_oid, d_rec in rd_store.items():
+                        if not isinstance(d_rec, dict):
+                            continue
+                        oid_u = str(d_rec.get("oid") or d_oid or "").strip().lstrip("#").upper()
+                        tids = set()
+                        if d_rec.get("ticket_id"):
+                            tids.add(int(d_rec["ticket_id"]))
+                        for ht in (d_rec.get("ticket_history") or []):
+                            if ht:
+                                tids.add(int(ht))
+                        s_txt = " ".join(
+                            x for x in (
+                                f"#{oid_u}" if oid_u else "",
+                                str(d_rec.get("buyer") or ""),
+                                str(d_rec.get("review_text") or "")[:120],
+                            ) if x
+                        )
+                        for tid_i in tids:
+                            rd_meta[tid_i] = {"order_id": oid_u, "search_text": s_txt}
+            except Exception:
+                pass
+        enriched = []
+        for t in (tickets or []):
+            row = dict(t)
+            tid_i = int(row.get("id") or 0)
+            m_cached = self._ticket_search_meta.get(tid_i) or {}
+            m_rd = rd_meta.get(tid_i) or {}
+            oid_val = m_cached.get("order_id") or m_rd.get("order_id") or ""
+            stxt = " ".join(x for x in (m_cached.get("search_text", ""), m_rd.get("search_text", "")) if x).strip()
+            if oid_val:
+                row["order_id"] = oid_val
+            if stxt:
+                row["search_text"] = stxt[:260]
+            enriched.append(row)
+        return {"tickets": enriched}
 
     async def _api_ticket_detail(self, ticket_id: int) -> dict:
         r, _, _ = await self._support_get(f"https://support.funpay.com/tickets/{ticket_id}")
-        return await asyncio.to_thread(parse_ticket_detail_html, ticket_id, r.content.decode("utf-8", "replace"))
+        detail = await asyncio.to_thread(parse_ticket_detail_html, ticket_id, r.content.decode("utf-8", "replace"))
+        try:
+            oid_val = str(detail.get("order_id") or "").strip().lstrip("#").upper()
+            cm_txt = " ".join(str(c.get("text") or "")[:120] for c in (detail.get("comments") or [])[-2:])
+            auth_txt = " ".join(str(c.get("author") or "") for c in (detail.get("comments") or []))
+            if len(self._ticket_search_meta) >= 80:
+                self._ticket_search_meta.clear()
+            self._ticket_search_meta[int(ticket_id)] = {
+                "order_id": oid_val,
+                "search_text": " ".join(x for x in (oid_val, auth_txt, cm_txt) if x)[:260],
+            }
+        except Exception:
+            pass
+        return detail
 
     async def _api_ticket_attachment(self, url: str) -> dict:
         """Безопасный прокси вложений тикетов support.funpay.com для показа скринов в Mini App."""

@@ -290,6 +290,79 @@
   const btnBack = $("btn-back");
   const tabbar = $("tabbar");
 
+  // Единая нормализация и токен-поиск (без учёта #, ё/е, с поддержкой раскладки EN<->RU и нескольких слов)
+  const _EN_KB = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+  const _RU_KB = "йцукенгшщзхъфывапролджэячсмитьбюё";
+  const _EN_TO_RU = Object.fromEntries([..._EN_KB].map((c, i) => [c, _RU_KB[i]]));
+  const _RU_TO_EN = Object.fromEntries([..._RU_KB].map((c, i) => [c, _EN_KB[i]]));
+  function searchNorm(s) {
+    return String(s == null ? "" : s).toLowerCase().replace(/ё/g, "е");
+  }
+  function swapKbLayout(tok) {
+    const low = searchNorm(tok);
+    if (/[а-я]/.test(low)) return [...low].map((ch) => _RU_TO_EN[ch] || ch).join("");
+    if (/[a-z]/.test(low)) return [...low].map((ch) => _EN_TO_RU[ch] || ch).join("");
+    return low;
+  }
+  function searchTokens(query) {
+    return searchNorm(query).split(/[\s,]+/).map((p) => p.replace(/^#+/, "").trim()).filter(Boolean);
+  }
+  function searchMatch(haystack, query) {
+    const toks = searchTokens(query);
+    if (!toks.length) return true;
+    const hay = searchNorm(haystack);
+    return toks.every((tok) => {
+      if (hay.includes(tok)) return true;
+      const sw = swapKbLayout(tok);
+      return sw.length >= 2 && sw !== tok && hay.includes(sw);
+    });
+  }
+  function searchBoxHtml(id, placeholder, value) {
+    return `
+      <div class="search-wrap">
+        <input id="${id}" class="search-input" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="${esc(placeholder)}" value="${esc(value || "")}" />
+        <button id="${id}-clear" class="search-clear ${value ? "" : "hidden"}" type="button" title="Очистить поиск">✕</button>
+      </div>`;
+  }
+  function bindSearchBox(id, setVal, onInstant, onRemote = null, delayMs = 280) {
+    const inp = $(id);
+    const clr = $(`${id}-clear`);
+    if (!inp) return;
+    let deb = null;
+    const syncClear = (v) => { if (clr) clr.classList.toggle("hidden", !v); };
+    inp.oninput = (e) => {
+      const val = e.target.value;
+      setVal(val);
+      syncClear(val);
+      if (onInstant) onInstant();
+      if (onRemote) {
+        clearTimeout(deb);
+        deb = setTimeout(() => onRemote(), val.trim() ? delayMs : 60);
+      }
+    };
+    inp.onkeydown = (e) => {
+      if (e.key === "Enter" && onRemote) {
+        clearTimeout(deb);
+        onRemote();
+      } else if (e.key === "Escape" && inp.value) {
+        e.preventDefault();
+        if (clr) clr.click();
+      }
+    };
+    if (clr) {
+      clr.onclick = () => {
+        haptic("light");
+        clearTimeout(deb);
+        setVal("");
+        inp.value = "";
+        syncClear("");
+        if (onInstant) onInstant();
+        if (onRemote) onRemote();
+        inp.focus();
+      };
+    }
+  }
+
   const SVG_ICONS = {
     refresh: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
     attach: `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`,
@@ -962,10 +1035,7 @@
     };
     setViewHtml(`
       <div class="sticky-tools">
-        <div class="search-wrap">
-          <input id="chat-q" class="search-input" type="text" placeholder="Поиск чата, текста или заметки..." value="${esc(state.chatQuery)}" />
-          <button id="chat-q-clear" class="search-clear ${state.chatQuery ? "" : "hidden"}" type="button" title="Очистить поиск">✕</button>
-        </div>
+        ${searchBoxHtml("chat-q", "Поиск: ник, #заказ, текст, заметка, метка...", state.chatQuery)}
         <div class="pills pills-wrap">
           <button class="pill ${f === "all" ? "active" : ""}" data-f="all">Все</button>
           <button class="pill ${f === "unread" ? "active" : ""}" data-f="unread">Непрочитанные</button>
@@ -983,23 +1053,7 @@
       </div>
       <div id="chats-list" class="list"><div class="center-msg">Загружаю чаты...</div></div>
     `, true);
-    const qInput = $("chat-q");
-    const qClear = $("chat-q-clear");
-    qInput.oninput = (e) => {
-      state.chatQuery = e.target.value;
-      if (qClear) qClear.classList.toggle("hidden", !state.chatQuery);
-      drawChatsList();
-    };
-    if (qClear) {
-      qClear.onclick = () => {
-        haptic("light");
-        state.chatQuery = "";
-        qInput.value = "";
-        qClear.classList.add("hidden");
-        drawChatsList();
-        qInput.focus();
-      };
-    }
+    bindSearchBox("chat-q", (v) => { state.chatQuery = v; }, drawChatsList, () => loadChats(false), 280);
     const syncChatFilterPills = () => {
       const curF = state.chatFilter;
       const curIsTag = curF.startsWith("tag:");
@@ -1073,7 +1127,9 @@
 
   async function loadChats(force = false, silent = false, manualToast = false) {
     const reqFilter = state.chatFilter;
-    const qTrim = state.chatQuery.trim();
+    const reqQuery = state.chatQuery;
+    const reqSeq = (state.chatLoadSeq = (state.chatLoadSeq || 0) + 1);
+    const qTrim = reqQuery.trim();
     const cKey = `chats:${reqFilter}`;
     const cached = !force && !qTrim ? getCached(cKey) : null;
     if (cached && !silent) {
@@ -1095,20 +1151,21 @@
           return true;
         });
         applyChatsPayload({ ...allSnap, chats: filtered });
-      } else if ($("chats-list") && reqFilter !== "all") {
+      } else if ($("chats-list") && !qTrim && reqFilter !== "all") {
         redrawStable($("chats-list"), `loading:${reqFilter}`, `<div class="center-msg">Загружаю чаты…</div>`);
       }
     }
     try {
-      const data = await api(`/api/chats?filter=${encodeURIComponent(reqFilter)}&q=${encodeURIComponent(state.chatQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
+      const data = await api(`/api/chats?filter=${encodeURIComponent(reqFilter)}&q=${encodeURIComponent(reqQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
       if (!qTrim) setCached(cKey, data);
-      if (state.tab === "chats" && !state.subView && state.chatFilter === reqFilter) {
+      if (reqSeq !== state.chatLoadSeq) return;
+      if (state.tab === "chats" && !state.subView && state.chatFilter === reqFilter && state.chatQuery === reqQuery) {
         applyChatsPayload(data);
       }
       if (manualToast) toast("✅ Чаты обновлены", 1400);
     } catch (e) {
       if (manualToast) toast(`⚠️ Не удалось обновить: ${e.message}`, 3500);
-      if (!silent && !cached && state.chatFilter === reqFilter && $("chats-list")) {
+      if (reqSeq === state.chatLoadSeq && !silent && !cached && state.chatFilter === reqFilter && $("chats-list")) {
         redrawStable($("chats-list"), `err:${Date.now()}`, `<div class="center-msg">⚠️ ${esc(e.message)}</div>`);
       }
     }
@@ -1117,16 +1174,36 @@
   function drawChatsList() {
     const box = $("chats-list");
     if (!box) return;
-    const q = state.chatQuery.trim().toLowerCase();
-    // сервер ищет и по тексту заметки — здесь фильтруем так же, иначе такая строка «теряла» чат
-    const list = state.chats.filter((c) => !q || c.name.toLowerCase().includes(q) || (c.last_text || "").toLowerCase().includes(q) || (c.note || "").toLowerCase().includes(q));
+    const q = state.chatQuery.trim();
+    const list = state.chats.filter((c) => {
+      if (!q) return true;
+      const hay = [
+        c.id,
+        c.name,
+        c.last_text,
+        c.note,
+        c.tag,
+        c.tag_label,
+        c.matched_order,
+        ...(Array.isArray(c.order_ids) ? c.order_ids : []),
+        c.match_snippet,
+      ].filter(Boolean).join(" ");
+      return searchMatch(hay, q);
+    });
     if (!list.length) {
-      redrawStable(box, `none:${state.chatFilter}:${q}`, `<div class="center-msg">Чатов не найдено</div>`);
+      const hintBtn = (q && state.chatFilter !== "all")
+        ? `<div style="margin-top:10px"><button id="chat-search-all" class="chip-btn" type="button">🔎 Искать во «Все»</button></div>`
+        : "";
+      redrawStable(box, `none:${state.chatFilter}:${q}`, `<div class="center-msg">Чатов не найдено${hintBtn}</div>`);
+      if ($("chat-search-all")) {
+        $("chat-search-all").onclick = () => { state.chatFilter = "all"; renderChatsTab(false); };
+      }
       return;
     }
-    const sig = JSON.stringify([q, state.chatFilter, list.map((c) => [c.id, c.name, c.avatar, c.last_text, c.unread, c.time, c.tag, c.tag_label, c.tag_emoji, c.note, c.escalated, c.ai_paused, c.ai_muted, c.banned, c.online, c.online_status, c.unconfirmed])]);
+    const sig = JSON.stringify([q, state.chatFilter, list.map((c) => [c.id, c.name, c.avatar, c.last_text, c.unread, c.time, c.tag, c.tag_label, c.tag_emoji, c.note, c.escalated, c.ai_paused, c.ai_muted, c.banned, c.online, c.online_status, c.unconfirmed, c.matched_order, c.match_snippet])]);
     const changed = redrawStable(box, sig, list.map((c) => {
       const badges = [
+        c.matched_order ? `<span class="tag ok">📦 #${esc(c.matched_order)}</span>` : "",
         noteBadgesHtml(c),
         Number(c.unconfirmed || 0) > 0 ? `<span class="tag pause">⏳ ${Number(c.unconfirmed)} зак.</span>` : "",
         c.online ? `<span class="tag ok">онлайн</span>` : "",
@@ -1135,6 +1212,9 @@
         c.ai_muted ? `<span class="tag muted-t">мут AI</span>` : "",
         c.banned ? `<span class="tag esc">бан</span>` : "",
       ].join("");
+      const snipHtml = (c.match_snippet && c.match_snippet !== c.last_text)
+        ? `<div class="small muted">💬 ${esc(c.match_snippet)}</div>`
+        : "";
       return `
         <div class="chat-row ${c.unread ? "unread" : ""}" data-cid="${c.id}" data-name="${esc(c.name)}" data-av="${esc(c.avatar || "")}">
           <div class="av-box">${renderAvatar(c.name, c.avatar || "", 46)}${c.online ? `<span class="online-dot" title="В сети"></span>` : ""}</div>
@@ -1144,6 +1224,7 @@
               <div class="chat-time">${esc(c.time)}</div>
             </div>
             ${c.note ? `<div class="small chat-note-line">📝 ${esc(c.note)}</div>` : ""}
+            ${snipHtml}
             <div class="chat-bot">
               <div class="chat-preview">${esc(c.last_text || "—")}</div>
               ${c.unread ? `<span class="dot-unread"></span>` : ""}
@@ -2409,7 +2490,7 @@
           <button class="pill ${state.ordersType === "sales" ? "active" : ""}" data-t="sales">💰 Продажи</button>
           <button class="pill ${state.ordersType === "purchases" ? "active" : ""}" data-t="purchases">🛍 Покупки</button>
         </div>
-        <input id="ord-q" class="search-input" type="text" placeholder="Поиск: #номер, ник, пароль, сервер, покупатель..." value="${esc(state.ordersQuery)}" />
+        ${searchBoxHtml("ord-q", "Поиск: #заказ, ник, пароль, сервер, покупатель...", state.ordersQuery)}
         <div class="pills pills-wrap">
           <button class="pill ${state.ordersState === "" ? "active" : ""}" data-s="">Все</button>
           <button class="pill ${state.ordersState === "paid" ? "active" : ""}" data-s="paid">Оплачен</button>
@@ -2419,12 +2500,13 @@
       </div>
       <div id="orders-list"><div class="center-msg">Загружаю заказы...</div></div>
     `, true);
-    let deb;
-    $("ord-q").oninput = (e) => {
-      state.ordersQuery = e.target.value;
-      clearTimeout(deb);
-      deb = setTimeout(() => loadOrders(false), 300);
-    };
+    bindSearchBox(
+      "ord-q",
+      (v) => { state.ordersQuery = v; },
+      () => drawOrdersList($("orders-list")),
+      () => loadOrders(false),
+      280
+    );
     view.querySelectorAll("[data-t]").forEach((b) => {
       b.onclick = () => { state.ordersType = b.dataset.t; renderOrdersTab(false); };
     });
@@ -2438,11 +2520,23 @@
 
   function drawOrdersList(box) {
     if (!box) return;
-    if (!state.ordersList.length) {
-      redrawStable(box, "none", `<div class="center-msg">Заказов не найдено</div>`);
+    const q = state.ordersQuery.trim();
+    const list = (state.ordersList || []).filter((o) => {
+      if (!q) return true;
+      const hay = [o.id, o.description, o.buyer, o.seller, o.date, o.status_text, o.creds_preview].filter(Boolean).join(" ");
+      return searchMatch(hay, q);
+    });
+    if (!list.length) {
+      const hintBtn = (q && state.ordersState !== "")
+        ? `<div style="margin-top:10px"><button id="ord-search-all" class="chip-btn" type="button">🔎 Искать во «Все»</button></div>`
+        : "";
+      redrawStable(box, `none:${state.ordersState}:${q}`, `<div class="center-msg">Заказов не найдено${hintBtn}</div>`);
+      if ($("ord-search-all")) {
+        $("ord-search-all").onclick = () => { state.ordersState = ""; renderOrdersTab(false); };
+      }
       return;
     }
-    const changed = redrawStable(box, JSON.stringify([state.ordersType, state.ordersList]), state.ordersList.map((o) => {
+    const changed = redrawStable(box, JSON.stringify([state.ordersType, q, list]), list.map((o) => {
       const stCls = o.state === "paid" ? "pause" : (o.state === "refunded" ? "esc" : "ok");
       const stLbl = o.status_text || (o.state === "paid" ? "Оплачен" : o.state === "refunded" ? "Возврат" : "Закрыт");
       const who = state.ordersType === "sales" ? o.buyer : o.seller;
@@ -2465,17 +2559,22 @@
   async function loadOrders(force = false, silent = false, manualToast = false) {
     const box = $("orders-list");
     if (!box) return;
-    const qTrim = state.ordersQuery.trim();
-    const cKey = `orders:${state.ordersType}:${state.ordersState}`;
+    const reqType = state.ordersType;
+    const reqState = state.ordersState;
+    const reqQuery = state.ordersQuery;
+    const reqSeq = (state.ordersLoadSeq = (state.ordersLoadSeq || 0) + 1);
+    const qTrim = reqQuery.trim();
+    const cKey = `orders:${reqType}:${reqState}`;
     const cached = !force && !qTrim ? getCached(cKey) : null;
     if (cached && !silent) {
       state.ordersList = cached.orders || [];
       drawOrdersList(box);
     }
     try {
-      const d = await api(`/api/orders?type=${state.ordersType}&state=${state.ordersState}&q=${encodeURIComponent(state.ordersQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
+      const d = await api(`/api/orders?type=${reqType}&state=${reqState}&q=${encodeURIComponent(reqQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
       if (!qTrim) setCached(cKey, d);
-      if (state.tab === "orders" && !state.subView) {
+      if (reqSeq !== state.ordersLoadSeq) return;
+      if (state.tab === "orders" && !state.subView && state.ordersType === reqType && state.ordersState === reqState && state.ordersQuery === reqQuery) {
         state.ordersList = d.orders || [];
         drawOrdersList($("orders-list"));
       }
@@ -2698,7 +2797,7 @@
           <button class="chip-btn success" id="btn-raise-all">⬆️ Поднять все</button>
           <button class="chip-btn" id="btn-bulk-price">💰 Массовая цена (<span id="sel-cnt">${state.lotsSelected.size}</span>)</button>
         </div>
-        <input id="lot-q" class="search-input" type="text" placeholder="Поиск по серверу (Yellow, Black...), нику или ID..." value="${esc(state.lotsQuery)}" />
+        ${searchBoxHtml("lot-q", "Поиск: сервер, лот, #ID, цена, статус...", state.lotsQuery)}
         <div class="pills pills-wrap">
           <button class="pill ${state.lotsState === "all" ? "active" : ""}" data-ls="all">Все</button>
           <button class="pill ${state.lotsState === "active" ? "active" : ""}" data-ls="active">Активные</button>
@@ -2708,7 +2807,7 @@
       </div>
       <div id="lots-list"><div class="center-msg">Загружаю лоты Black Russia...</div></div>
     `, true);
-    $("lot-q").oninput = (e) => { state.lotsQuery = e.target.value; drawLots(); };
+    bindSearchBox("lot-q", (v) => { state.lotsQuery = v; }, drawLots);
     view.querySelectorAll("[data-ls]").forEach((p) => {
       p.onclick = () => { state.lotsState = p.dataset.ls; renderLotsTab(false); };
     });
@@ -2755,13 +2854,31 @@
   function drawLots() {
     const box = $("lots-list");
     if (!box) return;
-    const q = state.lotsQuery.trim().toLowerCase();
+    const q = state.lotsQuery.trim();
     const list = (state.lotsData.lots || []).filter((l) => {
+      if (!q) return true;
       const nTitle = (l.node_title && l.node_title !== "Ваши предложения") ? l.node_title : "Аккаунты Black Russia";
-      return !q || l.title.toLowerCase().includes(q) || l.server.toLowerCase().includes(q) || nTitle.toLowerCase().includes(q) || String(l.id).includes(q);
+      const hay = [
+        l.title,
+        l.server,
+        nTitle,
+        l.id,
+        l.price,
+        l.buyer_price_str,
+        l.amount,
+        l.active ? "активен" : "выкл выключен",
+        l.is_empty ? "пустой 0 шт" : "",
+      ].filter(Boolean).join(" ");
+      return searchMatch(hay, q);
     });
     if (!list.length) {
-      redrawStable(box, `none:${q}`, `<div class="center-msg">Лотов Black Russia не найдено</div>`);
+      const hintBtn = (q && state.lotsState !== "all")
+        ? `<div style="margin-top:10px"><button id="lot-search-all" class="chip-btn" type="button">🔎 Искать во «Все»</button></div>`
+        : "";
+      redrawStable(box, `none:${state.lotsState}:${q}`, `<div class="center-msg">Лотов Black Russia не найдено${hintBtn}</div>`);
+      if ($("lot-search-all")) {
+        $("lot-search-all").onclick = () => { state.lotsState = "all"; renderLotsTab(false); };
+      }
       return;
     }
     const changed = redrawStable(box, JSON.stringify([q, [...state.lotsSelected], list.map((l) => [l.id, l.title, l.price, l.buyer_price_str, l.server, l.node_title, l.amount, l.active, l.is_empty])]), list.map((l) => {
@@ -2940,7 +3057,7 @@
 
     setViewHtml(`
       <div class="sticky-tools no-sticky">
-        <input id="blru-q" class="search-input" type="text" placeholder="Поиск по нику, серверу или заказу..." value="${esc(state.blruQuery)}" />
+        ${searchBoxHtml("blru-q", "Поиск: ник, сервер, #заказ, LVL, цена...", state.blruQuery)}
         <div class="pills pills-wrap">
           <button class="pill ${state.blruFilter === "ready" ? "active" : ""}" data-bf="ready">В очереди (${readyEligible})</button>
           ${skippedCnt ? `<button class="pill ${state.blruFilter === "skipped" ? "active" : ""}" data-bf="skipped">⏸ Не под фильтр (${skippedCnt})</button>` : ""}
@@ -3118,7 +3235,7 @@
         view.querySelectorAll("[data-blf]").forEach((x) => x.classList.toggle("active", x.dataset.blf === state.blruLevelFilter));
       };
     });
-    $("blru-q").oninput = (e) => { state.blruQuery = e.target.value; drawBlruList(data, statusMap); };
+    bindSearchBox("blru-q", (v) => { state.blruQuery = v; }, () => drawBlruList(data, statusMap));
 
     view.querySelectorAll("[data-alvl]").forEach((b) => {
       b.onclick = async () => {
@@ -3580,7 +3697,25 @@
       paused: { label: "Пауза", cls: "pause" },
       error: { label: "Ошибка", cls: "esc" },
     };
-    const q = state.blruQuery.trim().toLowerCase();
+    const q = state.blruQuery.trim();
+    const blruMatch = (a) => {
+      if (!q) return true;
+      const hay = [
+        a.nickname,
+        a.server,
+        a.offer_id,
+        a.order_id,
+        a.buyer,
+        a.level ? `${a.level} lvl ${a.level} ур` : "lvl ?",
+        a.money_str,
+        a.property_str,
+        a.price != null ? `${a.price} ₽` : "",
+        a.note,
+        a.error,
+        a.status,
+      ].filter(Boolean).join(" ");
+      return searchMatch(hay, q);
+    };
     const list = (data.accounts || []).filter((a) => {
       if (state.blruFilter === "other") {
         if (!["paused", "error", "refunded"].includes(a.status)) return false;
@@ -3595,19 +3730,27 @@
       if (state.blruLevelFilter !== "all" && Number(a.level || 0) !== Number(state.blruLevelFilter)) {
         return false;
       }
-      if (!q) return true;
-      return (
-        a.nickname.toLowerCase().includes(q)
-        || a.server.toLowerCase().includes(q)
-        || String(a.offer_id || "").includes(q)
-        || String(a.order_id || "").toLowerCase().includes(q)
-      );
+      return blruMatch(a);
     });
     if (!list.length) {
-      const emptyMsg = state.blruFilter === "ready"
-        ? "Очередь пуста — новые аккаунты с ПК попадут сюда сами и выставятся автоматически"
-        : (state.blruFilter === "skipped" ? "Все аккаунты из очереди проходят фильтр" : "Нет аккаунтов в этой категории");
-      redrawStable(box, `none:${emptyMsg}`, `<div class="center-msg">${emptyMsg}</div>`);
+      const allMatches = q ? (data.accounts || []).filter(blruMatch).length : 0;
+      const emptyMsg = q
+        ? (allMatches && (state.blruFilter !== "all" || state.blruLevelFilter !== "all")
+          ? `В этой вкладке не найдено (во «Все»: ${allMatches})<div style="margin-top:10px"><button id="blru-search-all" class="chip-btn" type="button">🔎 Показать во «Все»</button></div>`
+          : "Аккаунтов по запросу не найдено")
+        : (state.blruFilter === "ready"
+          ? "Очередь пуста — новые аккаунты с ПК попадут сюда сами и выставятся автоматически"
+          : (state.blruFilter === "skipped" ? "Все аккаунты из очереди проходят фильтр" : "Нет аккаунтов в этой категории"));
+      redrawStable(box, `none:${state.blruFilter}:${state.blruLevelFilter}:${q}:${allMatches}`, `<div class="center-msg">${emptyMsg}</div>`);
+      if ($("blru-search-all")) {
+        $("blru-search-all").onclick = () => {
+          state.blruFilter = "all";
+          state.blruLevelFilter = "all";
+          view.querySelectorAll("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === "all"));
+          view.querySelectorAll("[data-blf]").forEach((x) => x.classList.toggle("active", x.dataset.blf === "all"));
+          drawBlruList(data, statusMap);
+        };
+      }
       return;
     }
     const changed = redrawStable(box, JSON.stringify(list), list.map((a) => {
@@ -4233,8 +4376,8 @@
     const filtered = all.filter((t) => {
       if (flt !== "all" && ticketStatusBucket(t.status) !== flt) return false;
       if (q) {
-        const hay = `${t.id} ${t.subject || ""} ${t.status || ""} ${t.updated || ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        const hay = [t.id, t.subject, t.status, t.updated, t.order_id, t.search_text].filter(Boolean).join(" ");
+        if (!searchMatch(hay, q)) return false;
       }
       return true;
     });
@@ -4244,7 +4387,13 @@
       return;
     }
     if (!filtered.length) {
-      redrawStable(box, `empty:${flt}:${q}`, `<div class="center-msg">В этом фильтре заявок нет<br><span class="small muted">Нажми «Все (${all.length})» или очисти поиск.</span></div>`);
+      const allBtn = flt !== "all"
+        ? `<div style="margin-top:10px"><button id="t-search-all" class="chip-btn" type="button">🔎 Показать во «Все (${all.length})»</button></div>`
+        : "";
+      redrawStable(box, `empty:${flt}:${q}`, `<div class="center-msg">Заявок не найдено${allBtn}</div>`);
+      if ($("t-search-all")) {
+        $("t-search-all").onclick = () => { state.ticketsFilter = "all"; drawTicketsList(box); };
+      }
       return;
     }
     const sig = JSON.stringify([flt, q, filtered]);
@@ -4257,6 +4406,7 @@
             <div class="ticket-id-wrap">
               <span class="card-title mono">#${t.id}</span>
               <span class="tag ${stCls}">${esc(t.status)}</span>
+              ${t.order_id ? `<span class="tag ok">#${esc(t.order_id)}</span>` : ""}
             </div>
             <div class="ticket-date">${esc(t.updated || "")}</div>
           </div>
@@ -4285,31 +4435,12 @@
     if (typeof state.ticketsQuery !== "string") state.ticketsQuery = "";
     setViewHtml(`
       <div class="sticky-tools">
-        <div class="search-wrap">
-          <input id="t-q" class="search-input" type="text" placeholder="Поиск: #номер тикета или тема..." value="${esc(state.ticketsQuery)}" />
-          <button id="t-q-clear" class="search-clear ${state.ticketsQuery ? "" : "hidden"}" type="button" title="Очистить">✕</button>
-        </div>
+        ${searchBoxHtml("t-q", "Поиск: #тикет, #заказ, тема, покупатель...", state.ticketsQuery)}
         <div id="tickets-pills" class="pills pills-wrap"></div>
       </div>
       <div id="tickets-list" class="list"><div class="center-msg">Загружаю заявки...</div></div>
     `, true);
-    const tInput = $("t-q");
-    const tClear = $("t-q-clear");
-    tInput.oninput = (e) => {
-      state.ticketsQuery = e.target.value;
-      if (tClear) tClear.classList.toggle("hidden", !state.ticketsQuery);
-      drawTicketsList($("tickets-list"));
-    };
-    if (tClear) {
-      tClear.onclick = () => {
-        haptic("light");
-        state.ticketsQuery = "";
-        tInput.value = "";
-        tClear.classList.add("hidden");
-        drawTicketsList($("tickets-list"));
-        tInput.focus();
-      };
-    }
+    bindSearchBox("t-q", (v) => { state.ticketsQuery = v; }, () => drawTicketsList($("tickets-list")));
     await loadTickets(force);
     startLiveRefresh(() => loadTickets(false, true), LIVE.tickets, typingGuard, onTab("tickets"));
   }

@@ -3880,6 +3880,86 @@ class ManualReviewAiTicketTests(unittest.TestCase):
         self.assertEqual(rec["status"], "resolved")
         self.assertEqual(create_calls, [])
 
+    def test_chats_orders_and_tickets_search_improvements(self):
+        import asyncio
+        import webapp_server as ws
+
+        class _AccStub:
+            id = 11552367
+            username = "Salomen3000"
+
+            def request_chats(self):
+                return [
+                    SimpleNamespace(id=9001, name="Покупатель", last_message_text="ну привет", unread=False, html=""),
+                    SimpleNamespace(id=9002, name="Darkgg2903", last_message_text="аккаунт LIME топ", unread=False, html=""),
+                ]
+
+            def method(self, m, url, headers=None, data=None, raise_not_200=False, is_fp=True):
+                return SimpleNamespace(status_code=200, content=b"<div></div>")
+
+            def get_sells(self, *args, **kwargs):
+                return None, [
+                    SimpleNamespace(
+                        id="OLD11111",
+                        date="2026-12-17 19:00:00",
+                        description="Black Russia Orange",
+                        buyer_username="OtherBuyer",
+                        price=25,
+                        currency="₽",
+                        status=SimpleNamespace(name="closed"),
+                    )
+                ]
+
+            def get_order(self, oid):
+                if oid == "T6X7T2YC":
+                    return SimpleNamespace(
+                        id="T6X7T2YC",
+                        chat_id=9001,
+                        buyer_username="Покупатель",
+                        description="Black Russia, 30 ₽",
+                        price=30,
+                        currency="₽",
+                        date="2026-12-16 02:46:00",
+                        status=SimpleNamespace(name="closed"),
+                        html='<a href="/chat/?node=9001">chat</a>',
+                    )
+                return None
+
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: _AccStub(),
+            "get_review_disputes_store": lambda: {
+                "ALPC9PAB": {"oid": "ALPC9PAB", "buyer": "Darkgg2903", "ticket_id": 16885199, "review_text": "не работает акк"},
+            },
+            "orders_acc_cache": {},
+        })
+        srv._store_chat_msgs_cache(9002, [{"text": "секретное слово биба", "author": "Darkgg2903"}], 1, "Darkgg2903")
+
+        # 1. Поиск в чатах по #номеру заказа (как на скрине #T6X7T2YC) -> находит чат #9001 через get_order fallback
+        res_oid = asyncio.run(srv._api_chats("#T6X7T2YC", "all", False))
+        self.assertEqual([c["id"] for c in res_oid["chats"]], [9001])
+        self.assertEqual(res_oid["chats"][0]["matched_order"], "T6X7T2YC")
+
+        # 2. Поиск в чатах с перепутанной раскладкой ("вфклпп дшьу" == "darkgg lime")
+        res_kb = asyncio.run(srv._api_chats("вфклпп дшьу", "all", False))
+        self.assertEqual([c["id"] for c in res_kb["chats"]], [9002])
+
+        # 3. Поиск по более старому сообщению в кэше переписки чата
+        res_msg = asyncio.run(srv._api_chats("биба", "all", False))
+        self.assertEqual([c["id"] for c in res_msg["chats"]], [9002])
+        self.assertIn("биба", res_msg["chats"][0]["match_snippet"])
+
+        # 4. Поиск в заказах по #T6X7T2YC (даже если нет на 1-й странице get_sells) -> находит с # префиксом
+        ord_res = asyncio.run(srv._api_orders("sales", "", "#T6X7T2YC", "", False))
+        self.assertEqual([o["id"] for o in ord_res["orders"]], ["T6X7T2YC"])
+
+        # 5. Обогащение тикетов order_id / search_text из review_disputes для поиска в Запросах
+        srv._cache["tickets_list"] = (10**12, [
+            {"id": 16885199, "title": "Заявка #16885199", "subject": "Пожаловаться на отзыв покупателя", "status": "Решена", "updated": "сегодня"},
+        ])
+        t_res = asyncio.run(srv._api_tickets_list(False))
+        self.assertEqual(t_res["tickets"][0]["order_id"], "ALPC9PAB")
+        self.assertIn("Darkgg2903", t_res["tickets"][0]["search_text"])
+
 
 class LiveAiReplyGuardsTests(unittest.TestCase):
     def test_blocks_review_thanks_and_unrelated_samara_and_repeat_loot(self):

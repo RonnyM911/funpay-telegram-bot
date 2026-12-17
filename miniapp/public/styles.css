@@ -438,6 +438,7 @@ html, body {
   font-size: 14px; outline: none; transition: border-color .15s ease, box-shadow .15s ease;
 }
 .search-input::placeholder { color: var(--hint); }
+.search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .search-wrap { position: relative; display: flex; align-items: center; }
 .search-wrap .search-input { padding-right: 34px; }
