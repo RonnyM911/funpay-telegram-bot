@@ -2,3 +2,7 @@ FunPayAPI
 telethon>=1.36
 TelethonFakeTLS
 python-dotenv
+requests
+requests-toolbelt
+beautifulsoup4
+Pillow

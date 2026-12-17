@@ -10579,8 +10579,12 @@ def is_ignored_bot_user(name: str | None, author_id: int | None = None) -> bool:
 #                    AI-автоответчик покупателям (LLM)                          #
 # ---------------------------------------------------------------------------- #
 
+AI_SELLER_NAME = os.getenv("AI_SELLER_NAME", "").strip()
+AI_REG_LOCATION = os.getenv("AI_REG_LOCATION", "").strip()
+AI_REG_LOCATION_EN = os.getenv("AI_REG_LOCATION_EN", "").strip()
+
 AI_SYSTEM_PROMPT = (
-    "Ты — AI-помощник продавца Salomen3000 на площадке FunPay.\n"
+    "Ты — AI-помощник продавца на площадке FunPay.\n"
     "ГЛАВНОЕ: отвечай КОРОТКО (1–2 простые фразы), вежливым живым языком (НИКОГДА не пиши «Поясни», «освободить вещь» и не смешивай английские слова вроде 'order #...').\n"
     "ЯЗЫК (КРИТИЧНО): Если покупатель пишет по-русски или называет латиницей сервер Black Russia (Pink, Red, Gold, Sochi, Penza и т.д.) / вставляет название лота — отвечай СТРОГО НА РУССКОМ. На английском отвечай ТОЛЬКО если покупатель сам пишет фразы на английском.\n"
     "ПРАВИЛО ОСТОРОЖНОСТИ (КРИТИЧНО): НИКОГДА не отвечай категорично («да, точно», «нет, точно нету») и НЕ давай 100% гарантий на вопросы про скрытые детали конкретного аккаунта (промокоды, ютуб-промо, привязки, история нарушений/банов, донат, конкретные машины/скины и т.д.)! На разных аккаунтах бывает по-разному (где-то не вводились/пусто, где-то уже могли быть) — отвечай уклончиво и безопасно для продавца, чтобы покупатель не мог использовать категоричное «нет/да» в споре.\n"
@@ -10624,8 +10628,12 @@ AI_SYSTEM_PROMPT = (
     "- «на акке меньше денег / 3 лвл вместо 4 / где баланс?» -> «Проверь Планшет → «Добыча» (Награды) в игре — вирты, XP для уровня и вещи обычно лежат там! Если там пусто — скинь видео с момента покупки на YouTube/Диск, позову продавца.» [NEED_SELLER]\n"
     "- НИКОГДА не пиши «Добычу вы уже проверили», если сам покупатель прямо не написал, что уже проверил «Добычу» и там пусто!\n"
     "- «рег / рег данные / место/город/область/страна регистрации, где зарегистрирован аккаунт, откуда аккаунт, провайдер?» -> "
-    "Отвечай спокойно и коротко БЕЗ [NEED_SELLER]: «Место регистрации — в Самарской области.» (если спрашивают провайдера — добавь, что точный провайдер заранее не фиксируется; не выдумывай конкретный город или провайдера).\n"
-    "- «дата регистрации, возраст аккаунта, родная почта, какая именно машина/скины сверх заголовка, скриншот до покупки, бронь, торг/скидка?» -> "
+    + (
+        f"Отвечай спокойно и коротко БЕЗ [NEED_SELLER]: «Место регистрации — {AI_REG_LOCATION}.» (если спрашивают провайдера — добавь, что точный провайдер заранее не фиксируется; не выдумывай конкретный город или провайдера).\n"
+        if AI_REG_LOCATION else
+        "Отвечай спокойно и коротко БЕЗ [NEED_SELLER]: «Точный регион, город и провайдер регистрации по всем аккаунтам заранее не фиксируются.» (никогда не выдумывай город, область или провайдера!).\n"
+    )
+    + "- «дата регистрации, возраст аккаунта, родная почта, какая именно машина/скины сверх заголовка, скриншот до покупки, бронь, торг/скидка?» -> "
     "ДО ПОКУПКИ: отвечай спокойно и вежливо БЕЗ [NEED_SELLER]! Торга и скидок нет, цены фиксированные. "
     "Через автовыдачу 24/7 уходит случайный аккаунт из базы под описание лота: дата регистрации, точный возраст, не указанные в лоте детали, доп. скриншоты и бронь до оплаты не проверяются и не делаются — всё, что гарантируется, указано в названии и описании лота.\n\n"
     "- Если диалог идёт конструктивно (покупатель задаёт разные или новые вопросы) — спокойно общайся и помогай дальше без ограничений.\n\n"
@@ -11843,8 +11851,8 @@ _RE_AI_SELF_PREFIX = re.compile(
     r"\[[^\]]*(?:ии|ai|нейросет|помощник|bot)[^\]]*\]"
     r"|🤖\s*(?:ИИ-помощник|AI\s*Assistant|Помощник|Бот)\s*[:\-—]?"
     r"|(?:ИИ-помощник|AI\s*Assistant|Нейросеть|Бот)\s*[:\-—]"
-    r"|Здравствуйте!\s*Я\s*нейросеть-помощник\s*продавца\s*Salomen3000\.?"
-    r"|Hi!\s*I'?m\s*Salomen3000'?s\s*AI\s*assistant\.?"
+    r"|Здравствуйте!\s*Я\s*нейросеть-помощник\s*продавца\s+[^\s.?!,]+\.?"
+    r"|Hi!\s*I'?m\s+[^\s.?!,]+'?s\s*AI\s*assistant\.?"
     r")+\s*",
     re.I,
 )
@@ -12687,23 +12695,39 @@ def _ai_route_by_rules(
     if not pasted_card and not _RE_BUYER_DISPUTE.search(txt) and _RE_BUYER_REG_LOCATION.search(txt):
         asks_presale_other = (not has_order_ctx or was_conf) and bool(_RE_BUYER_PRESALE_NO_CHECK.search(txt))
         asks_provider = bool(re.search(r"провайдер", txt, re.I))
+        reg_ru = (AI_REG_LOCATION or "").strip()
+        reg_en = (AI_REG_LOCATION_EN or reg_ru).strip()
         if is_en:
-            loc_str = (
-                "Registration location is Samara Oblast (Russia); exact ISP/provider is not tracked in advance."
-                if asks_provider else
-                "Registration location is Samara Oblast (Russia)."
-            )
+            if reg_en:
+                loc_str = (
+                    f"Registration location is {reg_en}; exact ISP/provider is not tracked in advance."
+                    if asks_provider else
+                    f"Registration location is {reg_en}."
+                )
+            else:
+                loc_str = (
+                    "Exact registration city/region and ISP are not tracked in advance."
+                    if asks_provider else
+                    "Exact registration city/region is not tracked in advance."
+                )
             body = (
                 f"{loc_str} All accounts are delivered automatically 24/7 — exact registration date, extra screenshots, or reservations before payment are not provided."
                 if asks_presale_other else
                 loc_str
             )
         else:
-            loc_str = (
-                "Место регистрации — в Самарской области, точный провайдер заранее не фиксируется."
-                if asks_provider else
-                "Место регистрации — в Самарской области."
-            )
+            if reg_ru:
+                loc_str = (
+                    f"Место регистрации — {reg_ru}, точный провайдер заранее не фиксируется."
+                    if asks_provider else
+                    f"Место регистрации — {reg_ru}."
+                )
+            else:
+                loc_str = (
+                    "Точный регион/город регистрации и провайдер заранее не фиксируются."
+                    if asks_provider else
+                    "Точный регион/город регистрации заранее не фиксируется."
+                )
             body = (
                 f"{loc_str} Все аккаунты выдаются автоматически 24/7 — точная дата регистрации, доп. скриншоты и бронь до оплаты не делаются, всё гарантированное указано в названии и описании нужного лота!"
                 if asks_presale_other else
@@ -13447,7 +13471,16 @@ async def ai_reply_task(
                     and (escalated_active or _RE_BUYER_DISPUTE.search(buyer_last) or _RE_ORDER_PROBLEM_HINT.search(buyer_last))
                     and not re.search(r"(?:куплю\s+ещ|ещ[её]\s+один|другой\s+лот|в\s+наличии)", buyer_last, re.I)
                 )
-                sys_prompt = AI_SYSTEM_PROMPT + ("" if skip_catalog else _shop_context_snippet())
+                seller_nick_hdr = AI_SELLER_NAME or (getattr(acc, "username", None) or "").strip()
+                base_prompt = (
+                    AI_SYSTEM_PROMPT.replace(
+                        "Ты — AI-помощник продавца на площадке FunPay.",
+                        f"Ты — AI-помощник продавца {seller_nick_hdr} на площадке FunPay.",
+                        1,
+                    )
+                    if seller_nick_hdr else AI_SYSTEM_PROMPT
+                )
+                sys_prompt = base_prompt + ("" if skip_catalog else _shop_context_snippet())
                 if substantive_cnt >= 2:
                     sys_prompt += (
                         "\n[СЕРИЯ СООБЩЕНИЙ: Покупатель отправил несколько сообщений подряд — "

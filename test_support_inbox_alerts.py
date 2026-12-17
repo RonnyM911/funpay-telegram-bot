@@ -1975,28 +1975,39 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertEqual(bad_code, "")
 
         # 2) Предпродажные и постпродажные вопросы про место регистрации, дату рег и торг — без [NEED_SELLER]
-        for msg_loc, has_ord in (
-            ("Какое место регистрации?", False),
-            ("Где аккаунт зарегистрирован?", False),
-            ("Подскажи город регистрации", True),
-            ("Где регался акк?", True),
-            ("Откуда аккаунт?", False),
-        ):
-            r_loc = bot._ai_route_by_rules(msg_loc, has_order=has_ord)
-            self.assertIsNotNone(r_loc, msg=msg_loc)
-            self.assertFalse(r_loc[1], msg=msg_loc)
-            self.assertIn("самарской области", r_loc[0].lower(), msg=msg_loc)
+        # По умолчанию (без AI_REG_LOCATION) личный регион не утекает наружу
+        r_loc_default = bot._ai_route_by_rules("Какое место регистрации?", has_order=False)
+        self.assertIsNotNone(r_loc_default)
+        self.assertFalse(r_loc_default[1])
+        self.assertNotIn("самар", r_loc_default[0].lower())
+        r_loc_en_default = bot._ai_route_by_rules("Where was the account registered?", has_order=True)
+        self.assertIsNotNone(r_loc_en_default)
+        self.assertNotIn("samara", r_loc_en_default[0].lower())
 
-        r_loc_en = bot._ai_route_by_rules("Where was the account registered?", has_order=True)
-        self.assertIsNotNone(r_loc_en)
-        self.assertFalse(r_loc_en[1])
-        self.assertIn("samara oblast", r_loc_en[0].lower())
+        with patch.object(bot, "AI_REG_LOCATION", "в Самарской области"), \
+             patch.object(bot, "AI_REG_LOCATION_EN", "Samara Oblast (Russia)"):
+            for msg_loc, has_ord in (
+                ("Какое место регистрации?", False),
+                ("Где аккаунт зарегистрирован?", False),
+                ("Подскажи город регистрации", True),
+                ("Где регался акк?", True),
+                ("Откуда аккаунт?", False),
+            ):
+                r_loc = bot._ai_route_by_rules(msg_loc, has_order=has_ord)
+                self.assertIsNotNone(r_loc, msg=msg_loc)
+                self.assertFalse(r_loc[1], msg=msg_loc)
+                self.assertIn("самарской области", r_loc[0].lower(), msg=msg_loc)
 
-        r_reg = bot._ai_route_by_rules("Какая дата регистрации и город?", has_order=False)
-        self.assertIsNotNone(r_reg)
-        self.assertFalse(r_reg[1])
-        self.assertIn("самарской области", r_reg[0].lower())
-        self.assertIn("дата регистрации", r_reg[0].lower())
+            r_loc_en = bot._ai_route_by_rules("Where was the account registered?", has_order=True)
+            self.assertIsNotNone(r_loc_en)
+            self.assertFalse(r_loc_en[1])
+            self.assertIn("samara oblast", r_loc_en[0].lower())
+
+            r_reg = bot._ai_route_by_rules("Какая дата регистрации и город?", has_order=False)
+            self.assertIsNotNone(r_reg)
+            self.assertFalse(r_reg[1])
+            self.assertIn("самарской области", r_reg[0].lower())
+            self.assertIn("дата регистрации", r_reg[0].lower())
 
         r_date = bot._ai_route_by_rules("Какая дата регистрации аккаунта?", has_order=False)
         self.assertIsNotNone(r_date)
@@ -2076,16 +2087,18 @@ class TestMiniAppFixes(unittest.TestCase):
         self.assertFalse(r_where_loot[1])
         self.assertIn("планшет", r_where_loot[0].lower())
 
-        r_reg_slang = bot._ai_route_by_rules("рег", has_order=True)
-        self.assertIsNotNone(r_reg_slang)
-        self.assertFalse(r_reg_slang[1])
-        self.assertIn("самарской области", r_reg_slang[0].lower())
+        with patch.object(bot, "AI_REG_LOCATION", "в Самарской области"), \
+             patch.object(bot, "AI_REG_LOCATION_EN", "Samara Oblast (Russia)"):
+            r_reg_slang = bot._ai_route_by_rules("рег", has_order=True)
+            self.assertIsNotNone(r_reg_slang)
+            self.assertFalse(r_reg_slang[1])
+            self.assertIn("самарской области", r_reg_slang[0].lower())
 
-        r_prov = bot._ai_route_by_rules("я про место где регали\nпровайдер", has_order=True)
-        self.assertIsNotNone(r_prov)
-        self.assertFalse(r_prov[1])
-        self.assertIn("самарской области", r_prov[0].lower())
-        self.assertIn("провайдер", r_prov[0].lower())
+            r_prov = bot._ai_route_by_rules("я про место где регали\nпровайдер", has_order=True)
+            self.assertIsNotNone(r_prov)
+            self.assertFalse(r_prov[1])
+            self.assertIn("самарской области", r_prov[0].lower())
+            self.assertIn("провайдер", r_prov[0].lower())
 
         r_days = bot._ai_route_by_rules("Сколько аккаунту дней?", has_order=False)
         self.assertIsNotNone(r_days)
