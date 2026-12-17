@@ -337,7 +337,17 @@
       if (onInstant) onInstant();
       if (onRemote) {
         clearTimeout(deb);
-        deb = setTimeout(() => onRemote(), val.trim() ? delayMs : 60);
+        if (!val.trim()) onRemote();
+        else deb = setTimeout(() => onRemote(), delayMs);
+      }
+    };
+    inp.onsearch = () => {
+      if (!inp.value && onRemote) {
+        clearTimeout(deb);
+        setVal("");
+        syncClear("");
+        if (onInstant) onInstant();
+        onRemote();
       }
     };
     inp.onkeydown = (e) => {
@@ -1113,7 +1123,13 @@
     startLiveRefresh(() => loadChats(false, true), LIVE.chats, typingGuard, onTab("chats"));
   }
 
-  function applyChatsPayload(data) {
+  function applyChatsPayload(data, fromQuery = "") {
+    const isSearch = Boolean(String(fromQuery || "").trim());
+    state.chatsSearchResult = isSearch;
+    if (!isSearch && data && Array.isArray(data.chats)) {
+      state.chatsFullByFilter = state.chatsFullByFilter || {};
+      state.chatsFullByFilter[state.chatFilter] = data;
+    }
     state.chats = data.chats || [];
     const b = $("badge-chats");
     if (b) {
@@ -1133,7 +1149,7 @@
     const cKey = `chats:${reqFilter}`;
     const cached = !force && !qTrim ? getCached(cKey) : null;
     if (cached && !silent) {
-      applyChatsPayload(cached);
+      applyChatsPayload(cached, "");
     } else if (!silent) {
       // Мгновенное переключение фильтра поверх уже загруженного chats:all без показа чужих чатов от предыдущего фильтра
       const allSnap = getCached("chats:all");
@@ -1150,7 +1166,7 @@
           }
           return true;
         });
-        applyChatsPayload({ ...allSnap, chats: filtered });
+        applyChatsPayload({ ...allSnap, chats: filtered }, "");
       } else if ($("chats-list") && !qTrim && reqFilter !== "all") {
         redrawStable($("chats-list"), `loading:${reqFilter}`, `<div class="center-msg">Загружаю чаты…</div>`);
       }
@@ -1160,7 +1176,7 @@
       if (!qTrim) setCached(cKey, data);
       if (reqSeq !== state.chatLoadSeq) return;
       if (state.tab === "chats" && !state.subView && state.chatFilter === reqFilter && state.chatQuery === reqQuery) {
-        applyChatsPayload(data);
+        applyChatsPayload(data, reqQuery);
       }
       if (manualToast) toast("✅ Чаты обновлены", 1400);
     } catch (e) {
@@ -1175,6 +1191,13 @@
     const box = $("chats-list");
     if (!box) return;
     const q = state.chatQuery.trim();
+    if (!q && state.chatsSearchResult) {
+      const snap = (state.chatsFullByFilter && state.chatsFullByFilter[state.chatFilter]) || getCached(`chats:${state.chatFilter}`);
+      if (snap && Array.isArray(snap.chats)) {
+        state.chats = snap.chats;
+        state.chatsSearchResult = false;
+      }
+    }
     const list = state.chats.filter((c) => {
       if (!q) return true;
       const hay = [
@@ -2521,6 +2544,14 @@
   function drawOrdersList(box) {
     if (!box) return;
     const q = state.ordersQuery.trim();
+    const cKey = `orders:${state.ordersType}:${state.ordersState}`;
+    if (!q && state.ordersSearchResult) {
+      const snap = (state.ordersFullByKey && state.ordersFullByKey[cKey]) || getCached(cKey);
+      if (snap && Array.isArray(snap.orders)) {
+        state.ordersList = snap.orders;
+        state.ordersSearchResult = false;
+      }
+    }
     const list = (state.ordersList || []).filter((o) => {
       if (!q) return true;
       const hay = [o.id, o.description, o.buyer, o.seller, o.date, o.status_text, o.creds_preview].filter(Boolean).join(" ");
@@ -2567,14 +2598,22 @@
     const cKey = `orders:${reqType}:${reqState}`;
     const cached = !force && !qTrim ? getCached(cKey) : null;
     if (cached && !silent) {
+      state.ordersSearchResult = false;
+      state.ordersFullByKey = state.ordersFullByKey || {};
+      state.ordersFullByKey[cKey] = cached;
       state.ordersList = cached.orders || [];
       drawOrdersList(box);
     }
     try {
       const d = await api(`/api/orders?type=${reqType}&state=${reqState}&q=${encodeURIComponent(reqQuery)}&refresh=${force ? 1 : 0}`, { timeout: silent ? 20000 : 45000 });
-      if (!qTrim) setCached(cKey, d);
+      if (!qTrim) {
+        setCached(cKey, d);
+        state.ordersFullByKey = state.ordersFullByKey || {};
+        state.ordersFullByKey[cKey] = d;
+      }
       if (reqSeq !== state.ordersLoadSeq) return;
       if (state.tab === "orders" && !state.subView && state.ordersType === reqType && state.ordersState === reqState && state.ordersQuery === reqQuery) {
+        state.ordersSearchResult = Boolean(qTrim);
         state.ordersList = d.orders || [];
         drawOrdersList($("orders-list"));
       }
