@@ -3,6 +3,7 @@ const path = require("path");
 const http = require("http");
 const https = require("https");
 const zlib = require("zlib");
+const crypto = require("crypto");
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -10,12 +11,27 @@ const MAX_BODY_BYTES = 4.4 * 1024 * 1024;
 const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 16, maxFreeSockets: 8 });
 const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 16, maxFreeSockets: 8, maxCachedSessions: 32 });
 
+function computeFrontendRev() {
+  try {
+    const h = crypto.createHash("sha1");
+    for (const fname of ["index.html", "app.js", "styles.css"]) {
+      const fpath = path.join(PUBLIC_DIR, fname);
+      if (fs.existsSync(fpath)) h.update(fs.readFileSync(fpath));
+    }
+    return h.digest("hex").slice(0, 12);
+  } catch (_) {
+    return String(Date.now());
+  }
+}
+const FRONTEND_REV = computeFrontendRev();
+
 function sendCompressed(req, res, statusCode, contentType, cacheControl, bodyBuf) {
   const buf = Buffer.isBuffer(bodyBuf) ? bodyBuf : Buffer.from(String(bodyBuf || ""), "utf8");
   const ae = String(req.headers["accept-encoding"] || "");
   const isCompressible = /text|javascript|json|css|svg/i.test(contentType);
   res.statusCode = statusCode;
   res.setHeader("Content-Type", contentType);
+  res.setHeader("X-Miniapp-Rev", FRONTEND_REV);
   if (cacheControl) res.setHeader("Cache-Control", cacheControl);
   if (isCompressible && buf.length > 512 && /\bgzip\b/i.test(ae)) {
     zlib.gzip(buf, { level: 6 }, (err, gz) => {
@@ -69,6 +85,7 @@ async function proxyToBot(req, res) {
   if (!backendRaw || !proxySecret) {
     res.statusCode = 500;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("X-Miniapp-Rev", FRONTEND_REV);
     res.end(JSON.stringify({ ok: false, error: "Proxy env vars (BACKEND_URL / PROXY_SECRET) not configured" }));
     return;
   }
@@ -80,6 +97,7 @@ async function proxyToBot(req, res) {
     } catch (err) {
       res.statusCode = err.message === "PAYLOAD_TOO_LARGE" ? 413 : 400;
       res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("X-Miniapp-Rev", FRONTEND_REV);
       res.end(JSON.stringify({ ok: false, error: err.message }));
       return;
     }
@@ -164,6 +182,8 @@ async function proxyToBot(req, res) {
         settled = true;
         res.statusCode = 502;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Miniapp-Rev", FRONTEND_REV);
         res.end(
           JSON.stringify({
             ok: false,
@@ -278,6 +298,17 @@ const server = http.createServer(async (req, res) => {
     res.end("ok");
     return;
   }
+  if (pathname === "/miniapp-version") {
+    sendCompressed(
+      req,
+      res,
+      200,
+      "application/json; charset=utf-8",
+      "no-store",
+      Buffer.from(JSON.stringify({ ok: true, rev: FRONTEND_REV }), "utf8")
+    );
+    return;
+  }
   if (pathname === "/telegram-web-app.js") {
     await serveTelegramSdk(req, res);
     return;
@@ -290,6 +321,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`FunPay Mini App listening on 0.0.0.0:${PORT}`);
+  console.log(`FunPay Mini App listening on 0.0.0.0:${PORT} (rev=${FRONTEND_REV})`);
   setTimeout(() => { warmTelegramSdk().catch(() => {}); }, 50);
 });

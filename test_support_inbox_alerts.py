@@ -3960,6 +3960,14 @@ class ManualReviewAiTicketTests(unittest.TestCase):
         self.assertEqual(t_res["tickets"][0]["order_id"], "ALPC9PAB")
         self.assertIn("Darkgg2903", t_res["tickets"][0]["search_text"])
 
+        # 6. boot_id в /api/live/pulse уникален на каждом рестарте сервера
+        p1 = srv._api_live_pulse()
+        srv2 = ws.MiniAppServer({"get_acc": lambda: _AccStub()})
+        p2 = srv2._api_live_pulse()
+        self.assertTrue(p1.get("boot_id"))
+        self.assertTrue(p2.get("boot_id"))
+        self.assertNotEqual(p1["boot_id"], p2["boot_id"])
+
 
 class LiveAiReplyGuardsTests(unittest.TestCase):
     def test_blocks_review_thanks_and_unrelated_samara_and_repeat_loot(self):

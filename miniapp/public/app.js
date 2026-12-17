@@ -46,6 +46,13 @@
     activeChatLoaded: false,
     activeChatLoadError: "",
     activeChatNote: null,
+    frontendRev: "",
+    pendingReloadRev: "",
+    lastBootId: "",
+    botOffline: false,
+    bootFailed: false,
+    pulseFailCount: 0,
+    savedTopSub: "",
     analysis: null,
     analysisFilter: "all",
     analysisScroll: 0,
@@ -469,6 +476,53 @@
     ta.remove();
   }
 
+  let revCheckBusy = false;
+  function maybePerformPendingReload() {
+    const rev = state.pendingReloadRev;
+    if (!rev) return;
+    if (typingGuard() || (typeof orderDraftGuard === "function" && orderDraftGuard())) return;
+    try {
+      if (sessionStorage.getItem("fp_reload_attempted_rev") === rev) {
+        state.pendingReloadRev = "";
+        return;
+      }
+      sessionStorage.setItem("fp_reload_attempted_rev", rev);
+    } catch (_) {}
+    state.pendingReloadRev = "";
+    invalidateCachePrefix("");
+    toast("🔄 Обновляю Mini App...", 1500);
+    setTimeout(() => {
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.set("_rv", rev);
+        window.location.replace(u.toString());
+      } catch (_) {
+        window.location.reload();
+      }
+    }, 250);
+  }
+  function checkFrontendRev(rev) {
+    const r = String(rev || "").trim();
+    if (!r) return;
+    if (!state.frontendRev) {
+      state.frontendRev = r;
+      return;
+    }
+    if (r === state.frontendRev || state.pendingReloadRev === r || revCheckBusy) return;
+    revCheckBusy = true;
+    fetch("/miniapp-version", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((j) => {
+        const confirmed = String((j && j.rev) || "").trim();
+        if (confirmed && confirmed !== state.frontendRev) {
+          state.pendingReloadRev = confirmed;
+          maybePerformPendingReload();
+        }
+      })
+      .catch(() => {})
+      .finally(() => { revCheckBusy = false; });
+  }
+
   async function api(path, opts = {}) {
     const method = (opts.method || "GET").toUpperCase();
     const isIdempotent = method === "GET" || method === "HEAD";
@@ -491,6 +545,7 @@
           cache: "no-store",
           signal: ctrl ? ctrl.signal : undefined,
         });
+        checkFrontendRev(res.headers && res.headers.get ? res.headers.get("x-miniapp-rev") : "");
         const text = await res.text();
         let json;
         try { json = JSON.parse(text); } catch (_) {
@@ -5904,6 +5959,7 @@
     };
 
     api("/api/bootstrap").then((b) => {
+      state.bootFailed = false;
       if (b && typeof b === "object") b.balance = preserveBalance(b.balance, cachedBoot?.balance);
       state.bootstrap = b;
       setCached("bootstrap", b);
@@ -5918,6 +5974,7 @@
         topSub.textContent = b.username ? `${b.username} • в реальном времени` : "в реальном времени";
       }
     }).catch((e) => {
+      state.bootFailed = true;
       if (!state.bootstrap) toast(`⚠️ ${e.message}`, 4000);
     });
 
@@ -5960,12 +6017,59 @@
       if (state.tab === "more") return state.moreSub === "bot" ? ["bot"] : ["profile"];
       return [];
     };
+    const refreshAfterBotRestart = (bootChanged) => {
+      invalidateCachePrefix("");
+      if (topSub && state.savedTopSub && topSub.textContent === "🔄 Бот перезапускается...") {
+        topSub.textContent = state.savedTopSub;
+      }
+      toast(bootChanged ? "🟢 Бот перезапущен — данные обновлены" : "🟢 Связь с ботом восстановлена", 2200);
+      api("/api/bootstrap", { timeout: 15000 }).then((b) => {
+        if (!b || typeof b !== "object") return;
+        state.bootstrap = b;
+        setCached("bootstrap", b);
+        if (b.profile && typeof b.profile === "object") applyFreshProfileSnap(b.profile);
+        if (state.tab === "chats" && !state.subView && topSub) {
+          topSub.textContent = `${b.username} • ${Math.round(b.balance?.rub || 0)} ₽`;
+        } else if (state.tab === "more" && !state.subView && topSub) {
+          topSub.textContent = b.username ? `${b.username} • в реальном времени` : "в реальном времени";
+        }
+      }).catch(() => {});
+      api("/api/blru/state", { timeout: 10000 }).then((bs) => {
+        state.blruState = bs;
+        setCached("blru:state", bs);
+        updateBlruBadge(bs);
+      }).catch(() => {});
+      if (state.subView) {
+        if (state.subView.type === "chat" && state.activeChatId) refreshActiveChat(false, true);
+        else if (state.subView.type === "order") openOrderDetail(state.subView.orderId, true);
+        else if (state.subView.type === "ticket") openTicketDetail(state.subView.ticketId, true);
+        else if (state.subView.type === "analysis") openAnalysis(true);
+      } else {
+        if (state.tab === "chats") loadChats(true, false);
+        else if (state.tab === "orders") loadOrders(true, false);
+        else if (state.tab === "lots") loadLots(true, false);
+        else if (state.tab === "blru") renderBlruQueueView(true);
+        else if (state.tab === "tickets") loadTickets(true, false);
+        else if (state.tab === "more") renderMoreTab(true);
+      }
+    };
+
     const runPulse = async () => {
+      maybePerformPendingReload();
       if (pulseBusy || document.hidden) return;
       pulseBusy = true;
       try {
         const p = await api("/api/live/pulse", { timeout: 4500 });
         if (!p || !p.rev) return;
+        const wasOffline = state.botOffline;
+        state.botOffline = false;
+        state.pulseFailCount = 0;
+
+        const newBoot = String(p.boot_id || "").trim();
+        const bootChanged = Boolean(state.lastBootId && newBoot && newBoot !== state.lastBootId);
+        const recovered = Boolean(wasOffline || (state.bootFailed && newBoot));
+        if (newBoot) state.lastBootId = newBoot;
+
         if (typeof p.unread_total === "number") {
           const b = $("badge-chats");
           if (b) {
@@ -5983,6 +6087,12 @@
               eb.classList.remove("hidden");
             } else eb.classList.add("hidden");
           }
+        }
+        if (bootChanged || recovered) {
+          state.bootFailed = false;
+          state.lastRevs = p.rev;
+          refreshAfterBotRestart(bootChanged);
+          return;
         }
         const prev = state.lastRevs;
         state.lastRevs = p.rev;
@@ -6006,7 +6116,20 @@
           state.liveRun();
         }
       } catch (_) {
-        // Пульс молчит при кратковременных сбоях сети
+        state.pulseFailCount = (state.pulseFailCount || 0) + 1;
+        if (state.pulseFailCount >= 2 && !state.botOffline) {
+          state.botOffline = true;
+          if (topSub && topSub.textContent !== "🔄 Бот перезапускается...") {
+            state.savedTopSub = topSub.textContent;
+            topSub.textContent = "🔄 Бот перезапускается...";
+          }
+        }
+        if (state.pulseFailCount % 3 === 0) {
+          fetch("/miniapp-version", { cache: "no-store" })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((j) => { if (j && j.rev) checkFrontendRev(j.rev); })
+            .catch(() => {});
+        }
       } finally {
         pulseBusy = false;
       }

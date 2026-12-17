@@ -23,6 +23,7 @@ import ssl
 import string
 import time
 import urllib.parse
+import uuid
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -766,6 +767,7 @@ class MiniAppServer:
         self._jobs: dict[str, dict] = {}
         self._server: asyncio.AbstractServer | None = None
         self._started_at = time.time()
+        self._boot_id = uuid.uuid4().hex[:12]
         self._support_sess: tuple[float, Any, Any] | None = None
         self._prewarm_task: asyncio.Task | None = None
         self._chat_avatars: dict[int, str] = {}
@@ -1231,6 +1233,7 @@ class MiniAppServer:
             acc = self._acc()
             return 200, {
                 "ok": True,
+                "boot_id": self._boot_id,
                 "uptime": int(time.time() - self._started_at),
                 "funpay_user": getattr(acc, "username", None) if acc else None,
             }
@@ -4539,6 +4542,7 @@ class MiniAppServer:
                 pass
 
         return {
+            "boot_id": self._boot_id,
             "rev": dict(self._live_rev),
             "all": self._live_all,
             "bot_running": True,
