@@ -3168,7 +3168,7 @@ def _llm_post_review_analyst(messages: list) -> str | None:
             "Authorization": f"Bearer {GEMINI_API_KEY}",
         }
         candidates = [model]
-        for fb in (_GEMINI_DEFAULT_VISION_MODEL, "gemini-3.5-flash-lite"):
+        for fb in (_GEMINI_DEFAULT_VISION_MODEL, "gemini-3.5-flash-lite", "gemini-2.5-flash"):
             if fb and fb not in candidates:
                 candidates.append(fb)
         last_err = None
@@ -3179,19 +3179,35 @@ def _llm_post_review_analyst(messages: list) -> str | None:
                 "reasoning_effort": "medium",
                 "temperature": 0.1,
             }
+            for attempt in range(2):
+                try:
+                    r = _requests.post(_GEMINI_OPENAI_CHAT_URL, json=payload, headers=headers, timeout=(8, 45))
+                    if r.status_code == 404:
+                        last_err = RuntimeError(f"Gemini review model 404: {cur_m}")
+                        break
+                    if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                        time.sleep(1.2)
+                        continue
+                    r.raise_for_status()
+                    j = r.json()
+                    content = ((j.get("choices") or [{}])[0].get("message") or {}).get("content")
+                    txt = str(content or "").strip()
+                    if txt:
+                        return txt
+                    break
+                except Exception as e:
+                    last_err = e
+                    if attempt == 0 and any(k in str(e).lower() for k in ("503", "502", "504", "429", "timed out", "timeout")):
+                        time.sleep(1.2)
+                        continue
+                    break
+        if LLM_API_KEY:
             try:
-                r = _requests.post(_GEMINI_OPENAI_CHAT_URL, json=payload, headers=headers, timeout=(8, 45))
-                if r.status_code == 404:
-                    last_err = RuntimeError(f"Gemini review model 404: {cur_m}")
-                    continue
-                r.raise_for_status()
-                j = r.json()
-                content = ((j.get("choices") or [{}])[0].get("message") or {}).get("content")
-                txt = str(content or "").strip()
-                if txt:
-                    return txt
-            except Exception as e:
-                last_err = e
+                fb_txt = _llm_request(messages)
+                if fb_txt:
+                    return fb_txt
+            except Exception:
+                pass
         if last_err:
             raise last_err
         return None
