@@ -1465,10 +1465,98 @@ def _order_paid_ts(order) -> float | None:
         return None
 
 
+class _FunPayTLSAdapter(_requests.adapters.HTTPAdapter):
+    """HTTPAdapter с защитой от SSLEOFError (OpenSSL 3 unexpected EOF) и ретраями на GET."""
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        try:
+            ctx = ssl.create_default_context()
+            ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0x80)
+            pool_kwargs["ssl_context"] = ctx
+        except Exception:
+            pass
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def _extract_created_ticket_id_from_response(
+    r2,
+    old_ids: set[int] | None = None,
+    s=None,
+    isolate=None,
+    oid_hint: str = "",
+) -> tuple[int | None, bool]:
+    """Извлекает ID созданного тикета из URL/JSON ответа support.funpay.com и проверяет флаг подтверждённой отправки."""
+    m_url = re.search(r"/tickets/(\d+)(?:[/?#]|$)", str(getattr(r2, "url", "") or ""))
+    if m_url:
+        return int(m_url.group(1)), True
+
+    r2_txt = ""
+    try:
+        r2_txt = r2.content.decode("utf-8", "replace")
+    except Exception:
+        r2_txt = str(getattr(r2, "text", "") or "")
+
+    confirmed_sent = False
+    try:
+        j_ok = json.loads(r2_txt)
+    except ValueError:
+        j_ok = None
+
+    if isinstance(j_ok, dict):
+        act = j_ok.get("action") if isinstance(j_ok.get("action"), dict) else {}
+        for cand_tid in (j_ok.get("id"), j_ok.get("ticket_id"), act.get("id"), act.get("ticket_id")):
+            if str(cand_tid or "").isdigit():
+                return int(cand_tid), True
+        for cand_url in (j_ok.get("redirect"), j_ok.get("url"), act.get("redirect"), act.get("url")):
+            m_u = re.search(r"/tickets/(\d+)", str(cand_url or ""))
+            if m_u:
+                return int(m_u.group(1)), True
+        for cand_msg in (act.get("message"), j_ok.get("message")):
+            msg_s = str(cand_msg or "")
+            m_msg = re.search(r"#(\d{5,})", msg_s)
+            if m_msg:
+                return int(m_msg.group(1)), True
+            if any(w in msg_s.lower() for w in ("отправлена", "создана", "принята")):
+                confirmed_sent = True
+
+    if s is not None and callable(isolate) and isinstance(old_ids, set):
+        for wait_sec in (0.0, 0.8):
+            if wait_sec:
+                time.sleep(wait_sec)
+            try:
+                new_ids = _ticket_list_ids(s, isolate)
+                created = new_ids - old_ids
+                if created:
+                    return max(created), True
+            except Exception:
+                pass
+        if confirmed_sent and oid_hint:
+            try:
+                found_tid = _find_any_ticket_for_order(s, isolate, oid_hint)
+                if found_tid:
+                    return found_tid, True
+            except Exception:
+                pass
+    return None, confirmed_sent
+
+
 def _support_session() -> tuple[_requests.Session, callable]:
     """Создаёт авторизованную через SSO сессию support.funpay.com."""
     ua = USER_AGENT or DEFAULT_UA
     s = _requests.Session()
+    try:
+        from urllib3.util.retry import Retry
+        retry_cfg = Retry(
+            total=3,
+            connect=3,
+            read=3,
+            backoff_factor=0.35,
+            allowed_methods=frozenset(["GET", "HEAD", "OPTIONS"]),
+            raise_on_status=False,
+        )
+        s.mount("https://", _FunPayTLSAdapter(max_retries=retry_cfg))
+    except Exception:
+        s.mount("https://", _FunPayTLSAdapter())
     s.headers.update({"user-agent": ua, "accept": "text/html,application/xhtml+xml",
                       "accept-language": "ru,en;q=0.9"})
     s.cookies.set("golden_key", acc.golden_key, domain="funpay.com")
@@ -1481,17 +1569,20 @@ def _support_session() -> tuple[_requests.Session, callable]:
                 s.cookies.clear(c.domain, c.path, c.name)
 
     url = "https://funpay.com/support/sso?return_to=/tickets"
-    for _ in range(4):
+    for _ in range(5):
         sp = urlsplit(url)
         isolate(sp.netloc)
         r = None
-        for tls_try in range(2):
+        for tls_try in range(4):
             try:
-                r = s.get(url, timeout=15, allow_redirects=False)
+                req_kw = {"timeout": 15, "allow_redirects": False}
+                if tls_try >= 2:
+                    req_kw["headers"] = {"Connection": "close"}
+                r = s.get(url, **req_kw)
                 break
             except (_requests.exceptions.SSLError, _requests.exceptions.ConnectionError, _requests.exceptions.Timeout):
-                if tls_try == 0:
-                    time.sleep(0.6)
+                if tls_try < 3:
+                    time.sleep(0.45 * (tls_try + 1))
                     continue
                 raise
         loc = r.headers.get("location", "") if r is not None else ""
@@ -2110,21 +2201,19 @@ def send_support_ticket(
     s.headers["referer"] = "https://support.funpay.com/tickets/new/1"
     isolate("support.funpay.com")
     r2 = s.post("https://support.funpay.com/tickets/create/1", data=data, timeout=15)
-    if r2.status_code != 200:
+    if r2.status_code not in (200, 201, 302, 303):
         raise RuntimeError(f"тикет не создан (HTTP {r2.status_code})")
-    try:
-        err = json.loads(r2.content.decode("utf-8", "replace")).get("error")
-    except ValueError:
-        err = None
+    r2_txt = r2.content.decode("utf-8", "replace")
+    err = _extract_support_form_error(r2_txt)
     if err:
         raise RuntimeError(f"поддержка отклонила заявку: {err}")
 
-    # подтверждение: в списке заявок появился новый ID
-    new_ids = _ticket_list_ids(s, isolate)
-    created = new_ids - old_ids
-    if not created:
+    tid, _ = _extract_created_ticket_id_from_response(
+        r2, old_ids=old_ids, s=s, isolate=isolate, oid_hint=(clean_orders[0][0] if clean_orders else "")
+    )
+    if not tid:
         raise RuntimeError("тикет не появился в списке заявок")
-    return max(created)
+    return tid
 
 
 REMINDER_MAX_PER_ORDER = int(os.getenv("REMINDER_MAX_PER_ORDER", "2"))
@@ -3525,36 +3614,13 @@ def _create_review_complaint_ticket(
                 continue
             raise RuntimeError(f"поддержка отклонила заявку: {err}")
 
-        # Надёжный прямой путь: редирект на созданный тикет /tickets/<id>
-        m_url_tid = re.search(r"/tickets/(\d+)(?:[/?#]|$)", str(getattr(r2, "url", "") or ""))
-        if m_url_tid:
-            return int(m_url_tid.group(1))
-
-        # Дополнительно проверяем JSON {"id": ...} или {"redirect": "/tickets/..."}
-        try:
-            j_ok = json.loads(r2_txt)
-            if isinstance(j_ok, dict):
-                j_tid = j_ok.get("id") or j_ok.get("ticket_id")
-                if str(j_tid or "").isdigit():
-                    return int(j_tid)
-                j_redir = str(j_ok.get("redirect") or j_ok.get("url") or "")
-                m_j = re.search(r"/tickets/(\d+)", j_redir)
-                if m_j:
-                    return int(m_j.group(1))
-        except ValueError:
-            pass
-
-        new_ids = _ticket_list_ids(s, isolate)
-        created = new_ids - old_ids
-        if created:
-            return max(created)
-
-        # Короткая пауза на случай задержки появления в индексе /tickets
-        time.sleep(0.7)
-        new_ids2 = _ticket_list_ids(s, isolate)
-        created2 = new_ids2 - old_ids
-        if created2:
-            return max(created2)
+        tid, confirmed_sent = _extract_created_ticket_id_from_response(
+            r2, old_ids=old_ids, s=s, isolate=isolate, oid_hint=clean_oid
+        )
+        if tid:
+            return tid
+        if confirmed_sent:
+            raise RuntimeError("заявка принята поддержкой, но ID тикета пока не отобразился (проверь список тикетов, дубль не отправлен)")
 
         log.warning(
             "Tickets create/1 returned no ID (attempt=%d, oid=%s): status=%s url=%s snippet=%.350s",
@@ -3798,12 +3864,17 @@ def _resolve_order_chat_context_sync(oid: str, rec: dict | None = None, run_visi
     if cur_stars is not None:
         rec_obj["stars"] = int(cur_stars)
 
-    s, isolate = _support_session()
-    if hasattr(s, "get"):
-        order_tickets = _find_order_tickets(s, isolate, clean_oid, scan_limit=25)
-    else:
-        legacy_tid = _find_any_ticket_for_order(s, isolate, clean_oid)
-        order_tickets = ([{"id": legacy_tid, "status": "Открыта", "subject": "Отзыв", "is_review_ticket": True, "last_support_text": "", "comments": []}] if legacy_tid else [])
+    s, isolate = None, None
+    order_tickets: list[dict] = []
+    try:
+        s, isolate = _support_session()
+        if hasattr(s, "get"):
+            order_tickets = _find_order_tickets(s, isolate, clean_oid, scan_limit=25)
+        else:
+            legacy_tid = _find_any_ticket_for_order(s, isolate, clean_oid)
+            order_tickets = ([{"id": legacy_tid, "status": "Открыта", "subject": "Отзыв", "is_review_ticket": True, "last_support_text": "", "comments": []}] if legacy_tid else [])
+    except Exception as e:
+        log.warning("Не удалось загрузить тикеты support.funpay.com по #%s: %s", clean_oid, e)
 
     msgs: list = []
     if chat_id:

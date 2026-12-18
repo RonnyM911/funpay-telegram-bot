@@ -3968,6 +3968,112 @@ class ManualReviewAiTicketTests(unittest.TestCase):
         self.assertTrue(p2.get("boot_id"))
         self.assertNotEqual(p1["boot_id"], p2["boot_id"])
 
+    def test_create_ticket_extracts_nested_action_url_and_draft_survives_sso_ssl_error(self):
+        import json as _json
+        import requests as _req
+
+        class _FakeResp:
+            status_code = 200
+            url = "https://support.funpay.com/tickets/create/1"
+
+            def __init__(self, payload):
+                self.content = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        tid, confirmed = bot._extract_created_ticket_id_from_response(
+            _FakeResp({"action": {"message": "Ваша заявка отправлена.", "url": "/tickets/16895834"}}),
+            old_ids=set(),
+        )
+        self.assertEqual(tid, 16895834)
+        self.assertTrue(confirmed)
+
+        # Черновик ИИ не должен падать, если /support/sso временно отдал SSLError
+        fake_order = SimpleNamespace(
+            review=SimpleNamespace(stars=1, text="Бан по причин bot", reply=None),
+            html='<div class="chat chat-float" data-id="299235169"></div>',
+            chat_id=None,
+            buyer_username="SellNode",
+            buyer_id=18738384,
+            status=SimpleNamespace(name="CLOSED"),
+            short_description="SARATOV 3 LVL",
+        )
+        fake_acc = SimpleNamespace(
+            get_order=lambda oid: fake_order,
+            get_chat_history_full=lambda cid, buyer: [],
+        )
+        with patch.object(bot, "acc", fake_acc), \
+             patch.object(bot, "_support_session", side_effect=_req.exceptions.SSLError("EOF")):
+            ctx = bot._resolve_order_chat_context_sync("PVZK7DK4", run_vision=False)
+        self.assertEqual(ctx["chat_id"], 299235169)
+        self.assertEqual(ctx["tickets"], [])
+
+    def test_old_buyer_search_in_chats_and_orders_uses_disputes_and_buyer_sells(self):
+        import asyncio
+        import webapp_server as ws
+
+        class _AccOldBuyer:
+            id = 11552367
+            username = "Salomen3000"
+
+            def request_chats(self):
+                return [
+                    SimpleNamespace(id=1111, name="RecentUser", last_message_text="привет", unread=False, html=""),
+                ]
+
+            def get_sells(self, start_from=None, include_paid=True, include_closed=True, include_refunded=True,
+                          exclude_ids=None, id=None, buyer=None, state=None, **kw):
+                if buyer and buyer.lower() == "sellnode":
+                    return None, [
+                        SimpleNamespace(
+                            id="QPTR3SXR",
+                            date="2026-12-04 15:22:00",
+                            description="Black Russia Saratov",
+                            buyer_username="SellNode",
+                            price=20,
+                            currency="₽",
+                            status=SimpleNamespace(name="CLOSED"),
+                        ),
+                        SimpleNamespace(
+                            id="PVZK7DK4",
+                            date="2026-11-02 23:59:00",
+                            description="Black Russia Saratov 3 LVL",
+                            buyer_username="SellNode",
+                            price=30,
+                            currency="₽",
+                            status=SimpleNamespace(name="CLOSED"),
+                        ),
+                    ]
+                return None, []
+
+            def get_order(self, oid):
+                if oid in ("PVZK7DK4", "QPTR3SXR"):
+                    return SimpleNamespace(
+                        id=oid,
+                        chat_id=None,
+                        buyer_username="SellNode",
+                        buyer_id=18738384,
+                        short_description="Saratov 3 LVL",
+                        price=30,
+                        currency="₽",
+                        date="2026-11-02 23:59:00",
+                        status=SimpleNamespace(name="CLOSED"),
+                        html='<div class="chat chat-float mb35" data-id="299235169"></div>',
+                    )
+                return None
+
+        srv = ws.MiniAppServer({
+            "get_acc": lambda: _AccOldBuyer(),
+            "get_review_disputes_store": lambda: {
+                "PVZK7DK4": {"oid": "PVZK7DK4", "chat_id": 299235169, "buyer": "SellNode", "review_text": "Бан по причин bot"},
+            },
+            "orders_acc_cache": {},
+        })
+
+        chats_res = asyncio.run(srv._api_chats("SellNode", "all", False))
+        self.assertEqual([c["id"] for c in chats_res["chats"]], [299235169])
+
+        orders_res = asyncio.run(srv._api_orders("sales", "", "SellNode", "", False))
+        self.assertEqual({o["id"] for o in orders_res["orders"]}, {"QPTR3SXR", "PVZK7DK4"})
+
 
 class LiveAiReplyGuardsTests(unittest.TestCase):
     def test_blocks_review_thanks_and_unrelated_samara_and_repeat_loot(self):

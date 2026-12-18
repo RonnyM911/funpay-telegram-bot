@@ -1057,19 +1057,25 @@ class MiniAppServer:
         return s, isolate
 
     async def _support_get(self, url: str):
-        s, isolate = await self._get_support_sess(False)
-        try:
-            isolate("support.funpay.com")
-            r = await asyncio.to_thread(s.get, url, timeout=15)
-        except Exception:
-            s, isolate = await self._get_support_sess(True)
-            isolate("support.funpay.com")
-            r = await asyncio.to_thread(s.get, url, timeout=15)
-        if r.status_code in (401, 403) or "funpay.com/account/login" in str(getattr(r, "url", "")):
-            s, isolate = await self._get_support_sess(True)
-            isolate("support.funpay.com")
-            r = await asyncio.to_thread(s.get, url, timeout=15)
-        return r, s, isolate
+        last_err = None
+        for attempt in range(3):
+            s, isolate = await self._get_support_sess(attempt > 0)
+            try:
+                isolate("support.funpay.com")
+                r = await asyncio.to_thread(s.get, url, timeout=15)
+                if r.status_code in (401, 403) or "funpay.com/account/login" in str(getattr(r, "url", "")):
+                    self._support_sess = None
+                    s, isolate = await self._get_support_sess(True)
+                    isolate("support.funpay.com")
+                    r = await asyncio.to_thread(s.get, url, timeout=15)
+                return r, s, isolate
+            except Exception as e:
+                last_err = e
+                self._support_sess = None
+                if attempt < 2:
+                    await asyncio.sleep(0.35 * (attempt + 1))
+                    continue
+                raise last_err
 
     async def stop(self):
         if self._prewarm_task is not None and not self._prewarm_task.done():
@@ -1676,12 +1682,16 @@ class MiniAppServer:
                 html_raw = str(getattr(o, "html", None) or "")
                 cid = int(getattr(o, "chat_id", 0) or 0)
                 if not cid and html_raw:
-                    m_cid = (
-                        re.search(r'href=["\'][^"\']*?/chat/\?node=(\d{4,12})', html_raw, re.I)
-                        or re.search(r'data-(?:id|node)=["\'](\d{4,12})["\']', html_raw, re.I)
-                    )
-                    if m_cid:
-                        cid = int(m_cid.group(1))
+                    for pat in (
+                        r'href=["\'][^"\']*?/chat/\?node=(\d{4,12})',
+                        r'<div[^>]+class=["\'][^"\']*\bchat(?:-float)?\b[^"\']*["\'][^>]+data-(?:id|node)=["\'](\d{4,12})["\']',
+                        r'data-node=["\'](\d{4,12})["\']',
+                        r'data-id=["\'](\d{4,12})["\']',
+                    ):
+                        m_cid = re.search(pat, html_raw, re.I)
+                        if m_cid:
+                            cid = int(m_cid.group(1))
+                            break
                 st_obj = getattr(o, "status", None)
                 st_name = (getattr(st_obj, "name", "") or "").lower()
                 parse_entries = self.ctx.get("_parse_sold_order_html")
@@ -1775,13 +1785,14 @@ class MiniAppServer:
                             continue
                         info = {
                             "oid": clean_d_oid,
+                            "buyer": str(d_rec.get("buyer") or "").strip(),
                             "text": str(d_rec.get("review_text") or "")[:180],
                             "tid": str(d_rec.get("ticket_id") or ""),
                         }
                         d_cid = int(d_rec.get("chat_id") or 0)
                         if d_cid:
                             disputes_by_cid.setdefault(d_cid, []).append(info)
-                        d_buyer = str(d_rec.get("buyer") or "").strip().lower()
+                        d_buyer = info["buyer"].lower()
                         if d_buyer:
                             disputes_by_buyer.setdefault(d_buyer, []).append(info)
             except Exception:
@@ -1826,6 +1837,22 @@ class MiniAppServer:
                 })
 
         q = (query or "").strip()
+        # При непустом поиске подключаем также чаты из споров по отзывам (например старые покупки)
+        if q:
+            for d_cid, d_list in disputes_by_cid.items():
+                if d_cid not in seen_cids and d_list:
+                    seen_cids.add(d_cid)
+                    first_d = d_list[0]
+                    d_b = first_d.get("buyer") or (self.ctx.get("chat_names") or {}).get(d_cid) or f"Chat #{d_cid}"
+                    chat_rows.append({
+                        "id": d_cid,
+                        "name": d_b,
+                        "avatar": self._chat_avatars.get(d_cid, ""),
+                        "last_text": f"Отзыв #{first_d['oid']}: {first_d.get('text', '')}"[:140],
+                        "unread": False,
+                        "time": "",
+                    })
+
         target_oid = _extract_order_id_query(q)
         resolved_order: dict[str, Any] | None = None
         if target_oid:
@@ -1844,6 +1871,44 @@ class MiniAppServer:
                         "unread": False,
                         "time": str(resolved_order.get("date") or "")[:16],
                     })
+
+        # Если ищут старого покупателя по нику (напр. SellNode) — добираем его чат через FunPay get_sells(buyer=...)
+        if q and not target_oid and re.fullmatch(r"@?[A-Za-z0-9_.-]{3,32}", q):
+            buyer_q = q.lstrip("@")
+            has_local_buyer = any(
+                _match_search(f"{c.get('name', '')} {c.get('last_text', '')}", buyer_q)
+                for c in chat_rows
+            )
+            if not has_local_buyer:
+                try:
+                    acc = self._acc()
+                    if acc:
+                        _, b_sells = await self._cached_swr(
+                            f"sells_buyer:{buyer_q.lower()}:None",
+                            30.0,
+                            300.0,
+                            lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, buyer_q, None),
+                        )
+                        if b_sells:
+                            first_s = b_sells[0]
+                            s_oid = str(getattr(first_s, "id", "") or "").upper()
+                            if s_oid:
+                                b_ord = await self._resolve_order_lookup(s_oid)
+                                if b_ord and int(b_ord.get("chat_id") or 0) > 0:
+                                    bcid = int(b_ord["chat_id"])
+                                    resolved_order = b_ord
+                                    if bcid not in seen_cids:
+                                        seen_cids.add(bcid)
+                                        chat_rows.append({
+                                            "id": bcid,
+                                            "name": b_ord.get("buyer") or buyer_q,
+                                            "avatar": self._chat_avatars.get(bcid, ""),
+                                            "last_text": f"Заказ #{s_oid}: {b_ord.get('description', '')}"[:140],
+                                            "unread": False,
+                                            "time": str(b_ord.get("date") or "")[:16],
+                                        })
+                except Exception:
+                    pass
 
         items = []
         unread_total = 0
@@ -3364,6 +3429,73 @@ class MiniAppServer:
                     if len(out) >= 60:
                         break
 
+        # Если искали старого покупателя по нику (напр. SellNode) — добираем всю историю его заказов с FunPay
+        if q and not start_from and not target_oid and re.fullmatch(r"@?[A-Za-z0-9_.-]{2,32}", q):
+            buyer_q = q.lstrip("@")
+            try:
+                _, b_orders = await self._cached_swr(
+                    f"sells_buyer:{buyer_q.lower()}:{st_arg}",
+                    30.0,
+                    300.0,
+                    lambda: asyncio.to_thread(acc.get_sells, None, True, True, True, None, None, buyer_q, st_arg),
+                )
+                seen_ids = {x["id"] for x in out}
+                for o in (b_orders or []):
+                    oid = str(getattr(o, "id", "") or "").upper()
+                    if not oid or oid in seen_ids:
+                        continue
+                    st_obj = getattr(o, "status", None)
+                    st_name = (getattr(st_obj, "name", "") or "").lower()
+                    cached = orders_cache.get(oid) if isinstance(orders_cache, dict) else None
+                    creds = (cached.get("entries") or []) if isinstance(cached, dict) else []
+                    out.append({
+                        "id": oid,
+                        "date": str(getattr(o, "date", "") or "")[:19],
+                        "description": str(getattr(o, "description", "") or ""),
+                        "buyer": str(getattr(o, "buyer_username", "") or ""),
+                        "price": float(getattr(o, "price", 0) or 0),
+                        "currency": str(getattr(o, "currency", "₽") or "₽"),
+                        "state": st_name,
+                        "has_creds": bool(creds),
+                        "creds_preview": (f"{creds[0].get('nick', '')} ({creds[0].get('server', '')})" if creds and isinstance(creds[0], dict) else ""),
+                    })
+                    seen_ids.add(oid)
+            except Exception:
+                pass
+
+        # Дополняем совпадениями из споров по отзывам (например если старый заказ не в топ-50)
+        if q and not start_from:
+            get_rd = self.ctx.get("get_review_disputes_store")
+            if callable(get_rd):
+                try:
+                    rd_store = get_rd() or {}
+                    seen_ids = {x["id"] for x in out}
+                    if isinstance(rd_store, dict):
+                        for d_oid, d_rec in rd_store.items():
+                            if not isinstance(d_rec, dict):
+                                continue
+                            clean_d_oid = str(d_rec.get("oid") or d_oid or "").strip().lstrip("#").upper()
+                            if not clean_d_oid or clean_d_oid in seen_ids:
+                                continue
+                            hay_d = f"#{clean_d_oid} {clean_d_oid} {d_rec.get('buyer', '')} {d_rec.get('review_text', '')}"
+                            if _match_search(hay_d, q):
+                                r_ord = await self._resolve_order_lookup(clean_d_oid)
+                                if r_ord and (not st_arg or r_ord.get("state") == st_arg or not r_ord.get("state")):
+                                    out.append({
+                                        "id": r_ord["id"],
+                                        "date": r_ord.get("date", ""),
+                                        "description": r_ord.get("description", ""),
+                                        "buyer": r_ord.get("buyer", ""),
+                                        "price": r_ord.get("price", 0),
+                                        "currency": r_ord.get("currency", "₽"),
+                                        "state": r_ord.get("state", ""),
+                                        "has_creds": r_ord.get("has_creds", False),
+                                        "creds_preview": r_ord.get("creds_preview", ""),
+                                    })
+                                    seen_ids.add(clean_d_oid)
+                except Exception:
+                    pass
+
         # Если искали конкретный #номер заказа (например старый или не в топ-50) — подгружаем его напрямую через get_order
         if target_oid and not start_from and all(x.get("id") != target_oid for x in out):
             resolved = await self._resolve_order_lookup(target_oid)
@@ -4188,10 +4320,28 @@ class MiniAppServer:
         if html_errs:
             raise RuntimeError(f"Поддержка отклонила заявку: {'; '.join(html_errs)[:300]}")
         m_tid_url = re.search(r"/tickets/(\d+)(?:[/?#]|$)", str(getattr(r2, "url", "") or ""))
-        new_ids = await asyncio.to_thread(old_ids_fn, s, isolate) if callable(old_ids_fn) else set()
-        created = new_ids - old_ids
+        tid = int(m_tid_url.group(1)) if m_tid_url else None
+        if not tid:
+            try:
+                j_ok = json.loads(r2_txt)
+                if isinstance(j_ok, dict):
+                    act = j_ok.get("action") if isinstance(j_ok.get("action"), dict) else {}
+                    for cand_u in (j_ok.get("redirect"), j_ok.get("url"), act.get("redirect"), act.get("url")):
+                        m_ju = re.search(r"/tickets/(\d+)", str(cand_u or ""))
+                        if m_ju:
+                            tid = int(m_ju.group(1))
+                            break
+                    if not tid:
+                        m_jm = re.search(r"#(\d{5,})", str(act.get("message") or j_ok.get("message") or ""))
+                        if m_jm:
+                            tid = int(m_jm.group(1))
+            except ValueError:
+                pass
+        if not tid:
+            new_ids = await asyncio.to_thread(old_ids_fn, s, isolate) if callable(old_ids_fn) else set()
+            created = new_ids - old_ids
+            tid = max(created) if created else None
         self._invalidate("tickets_list")
-        tid = int(m_tid_url.group(1)) if m_tid_url else (max(created) if created else None)
         return {"created": True, "ticket_id": tid}
 
     async def _api_review_ai_ticket_draft(self, order_id: str, body: dict) -> dict:

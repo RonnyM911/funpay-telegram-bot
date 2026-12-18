@@ -4821,7 +4821,8 @@
           $("rait-regen").disabled = false;
           $("rait-send").disabled = false;
         } catch (e) {
-          if ($("rait-meta")) $("rait-meta").innerHTML = `⚠️ Ошибка генерации: ${esc(e.message)}`;
+          if ($("rait-meta")) $("rait-meta").innerHTML = `⚠️ Ошибка генерации: ${esc(e.message)}<div class="small muted" style="margin-top:4px">Нажми «🔄 Переписать ИИ» или введи текст ниже вручную.</div>`;
+          if ($("rait-body") && !$("rait-body").value) $("rait-body").placeholder = "Не удалось сгенерировать автоматически — нажми «🔄 Переписать ИИ» или введи текст вручную...";
           if ($("rait-regen")) $("rait-regen").disabled = false;
           if ($("rait-send")) $("rait-send").disabled = false;
         }
