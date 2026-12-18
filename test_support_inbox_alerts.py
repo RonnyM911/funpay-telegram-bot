@@ -4006,6 +4006,20 @@ class ManualReviewAiTicketTests(unittest.TestCase):
         self.assertEqual(ctx["chat_id"], 299235169)
         self.assertEqual(ctx["tickets"], [])
 
+    def test_tls_adapter_classes_do_not_shadow_each_other(self):
+        import inspect
+        import re as _re
+
+        src = inspect.getsource(bot)
+        names = _re.findall(r"^class (_\w*TLSAdapter)\(", src, _re.M)
+        self.assertEqual(len(names), len(set(names)), f"duplicate adapter class names: {names}")
+        # Адаптер из patch_account_method принимает ssl-контекст позиционно
+        import ssl as _ssl
+        adapter = bot._FunPayTLSAdapter(_ssl.create_default_context(), pool_connections=2, pool_maxsize=2)
+        self.assertIsNotNone(adapter)
+        sup = bot._SupportTLSAdapter()
+        self.assertIsNotNone(sup)
+
     def test_old_buyer_search_in_chats_and_orders_uses_disputes_and_buyer_sells(self):
         import asyncio
         import webapp_server as ws

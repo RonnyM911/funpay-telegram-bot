@@ -1465,8 +1465,8 @@ def _order_paid_ts(order) -> float | None:
         return None
 
 
-class _FunPayTLSAdapter(_requests.adapters.HTTPAdapter):
-    """HTTPAdapter с защитой от SSLEOFError (OpenSSL 3 unexpected EOF) и ретраями на GET."""
+class _SupportTLSAdapter(_requests.adapters.HTTPAdapter):
+    """HTTPAdapter для support.funpay.com с защитой от SSLEOFError (OpenSSL 3 unexpected EOF) и ретраями на GET."""
 
     def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
         try:
@@ -1554,9 +1554,9 @@ def _support_session() -> tuple[_requests.Session, callable]:
             allowed_methods=frozenset(["GET", "HEAD", "OPTIONS"]),
             raise_on_status=False,
         )
-        s.mount("https://", _FunPayTLSAdapter(max_retries=retry_cfg))
+        s.mount("https://", _SupportTLSAdapter(max_retries=retry_cfg))
     except Exception:
-        s.mount("https://", _FunPayTLSAdapter())
+        s.mount("https://", _SupportTLSAdapter())
     s.headers.update({"user-agent": ua, "accept": "text/html,application/xhtml+xml",
                       "accept-language": "ru,en;q=0.9"})
     s.cookies.set("golden_key", acc.golden_key, domain="funpay.com")
